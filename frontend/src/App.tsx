@@ -33,6 +33,8 @@ const FeynmanHistory = lazy(() => import('./pages/FeynmanHistory'))
 const FeynmanNew = lazy(() => import('./pages/FeynmanNew'))
 const Schedule = lazy(() => import('./pages/Schedule'))
 const Assignments = lazy(() => import('./pages/Assignments'))
+const Desk = lazy(() => import('./pages/Desk'))
+const DeskCamera = lazy(() => import('./pages/DeskCamera'))
 
 const navItems = [
   { to: '/', label: '今日', icon: '🏠', end: true },
@@ -43,6 +45,7 @@ const navItems = [
   { to: '/mistakes', label: '错题本', icon: '📓' },
   { to: '/essays', label: '作文', icon: '📝' },
   { to: '/scan', label: '扫试卷', icon: '📸' },
+  { to: '/desk', label: '下一笔', icon: '🖋️' },
   { to: '/practice', label: '训练', icon: '🏋️' },
   { to: '/trends', label: '成绩趋势', icon: '📈' },
   { to: '/plan', label: '计划', icon: '📅' },
@@ -99,6 +102,24 @@ export default function App() {
     <Routes>
       <Route path="/login" element={<PublicOnly><Login /></PublicOnly>} />
       <Route path="/register" element={<PublicOnly><Register /></PublicOnly>} />
+      <Route
+        path="/desk"
+        element={
+          <Protected>
+            <Suspense fallback={<PageLoading />}>
+              <Desk />
+            </Suspense>
+          </Protected>
+        }
+      />
+      <Route
+        path="/desk/camera"
+        element={
+          <Suspense fallback={<PageLoading />}>
+            <DeskCamera />
+          </Suspense>
+        }
+      />
       <Route path="/*" element={<Protected><Shell /></Protected>} />
     </Routes>
   )

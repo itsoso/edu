@@ -1,0 +1,1087 @@
+"""跨 Gunicorn 多 Worker 共享的纯内存 tmpfs 伴学会话存储与状态机 (下一笔 v2.0).
+
+隐私与多进程并发设计原则:
+- Linux 生产环境使用 /dev/shm/edu_desk_ephemeral.db (纯内存 tmpfs, 绝不落磁盘, 重启即消失);
+  本地 macOS 开发/测试使用临时目录隔离文件 (chmod 0600).
+- 所有图片字节 (clean_frame, draft_frames) 与后台预解蓝图 (problem_blueprint) 绝不写入持久化 edu.db,
+  也不打印到日志; 暂停、换题、结束会话或超时后立即 DELETE 清除.
+- 每次状态变更递增 state_version, 任一 Gunicorn worker 产生的更新都能在 <1s 内通过有界 SSE 推给 iPad.
+- 所有写操作使用 SQLite BEGIN IMMEDIATE 原子事务, 避免多 worker 竞态 (一次性配对码重复消费 / 过期提示覆盖).
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import secrets
+import sqlite3
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+PAIR_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+PAIR_CODE_TTL_SEC = 10 * 60       # 一次性配对码 10 分钟失效
+SESSION_TTL_SEC = 4 * 3600        # 4 小时无活动自动清理
+INVITE_COOLDOWN_SEC = 3 * 60      # 拒绝/忽略后至少 3 分钟不再询问
+STALL_WINDOW_SEC = 150            # 近 2.5 分钟无实质新增笔迹视为停滞候选
+SLEEP_GUARD_HOUR = 22             # 22:00 后自动收紧单题上限
+SLEEP_GUARD_LATE_MIN = 9          # 睡眠守护模式下默认收尾时间 (分钟)
+MAX_HINTS_PER_PROBLEM = 2
+MAX_DRAFT_FRAMES = 3
+
+PRESET_MINUTES: dict[str, tuple[int, int]] = {
+    "standard": (4, 10),   # 常规/中档题: 4m 保护, 10m 收尾提醒
+    "challenge": (6, 14),  # 压轴/综合题: 6m 保护, 14m 收尾提醒
+}
+
+EPHEMERAL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS desk_sessions (
+    session_id      TEXT PRIMARY KEY,
+    owner_user_id   INTEGER NOT NULL,
+    pair_code       TEXT,
+    ended           INTEGER NOT NULL DEFAULT 0,
+    state_version   INTEGER NOT NULL DEFAULT 1,
+    last_event_type TEXT    NOT NULL DEFAULT 'init',
+    updated_at      REAL    NOT NULL,
+    payload_json    TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_desk_sessions_owner ON desk_sessions(owner_user_id, ended);
+CREATE INDEX IF NOT EXISTS idx_desk_sessions_pair  ON desk_sessions(pair_code);
+
+CREATE TABLE IF NOT EXISTS desk_frames (
+    session_id  TEXT    NOT NULL,
+    problem_id  TEXT    NOT NULL,
+    kind        TEXT    NOT NULL,  -- 'clean' | 'draft'
+    seq         INTEGER NOT NULL,
+    data        BLOB    NOT NULL,
+    PRIMARY KEY (session_id, problem_id, kind, seq)
+);
+"""
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _is_sleep_guard_time(
+    now_dt: dt.datetime | None = None, enabled: bool = True, hour: int = SLEEP_GUARD_HOUR
+) -> bool:
+    if not enabled:
+        return False
+    cur = now_dt or dt.datetime.now()
+    return cur.hour >= hour or cur.hour < 5
+
+
+def default_runtime_db_path() -> Path:
+    explicit = os.environ.get("EDU_DESK_RUNTIME_DB", "").strip()
+    if explicit:
+        return Path(explicit)
+    if os.environ.get("EDU_TEST_MODE") == "1":
+        return Path(tempfile.gettempdir()) / f"edu_desk_test_{os.getpid()}.db"
+    shm = Path("/dev/shm")
+    if shm.is_dir() and os.access(shm, os.W_OK):
+        return shm / "edu_desk_ephemeral.db"
+    return Path(tempfile.gettempdir()) / "edu_desk_ephemeral.db"
+
+
+@dataclass
+class ProblemState:
+    problem_id: str
+    label: str = "第 1 题"
+    preset: str = "standard"
+    early_min: int = 4
+    late_min: int = 10
+    started_at: float = field(default_factory=_now)
+    active_elapsed_sec: float = 0.0
+    last_tick_at: float = field(default_factory=_now)
+
+    has_clean_frame: bool = False
+    draft_frame_count: int = 0
+    draft_seq: int = 0
+    draft_revision: int = 0
+    last_progress_at: float = field(default_factory=_now)
+    erase_events: int = 0
+
+    problem_extract: dict[str, Any] | None = None
+    blueprint: dict[str, Any] | None = None
+    blueprint_status: str = "idle"
+    last_draft_analysis: dict[str, Any] | None = None
+    cached_draft_revision: int = -1
+    last_preanalyze_at: float = 0.0
+
+    hints_given: list[dict[str, Any]] = field(default_factory=list)
+    misread_count: int = 0
+    invite_count: int = 0
+    pending_invite: dict[str, Any] | None = None
+    cooldown_until: float = 0.0
+    late_reminded: bool = False
+    early_slip_reminded: bool = False
+    last_request_seq: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "problem_id": self.problem_id,
+            "label": self.label,
+            "preset": self.preset,
+            "early_min": self.early_min,
+            "late_min": self.late_min,
+            "started_at": self.started_at,
+            "active_elapsed_sec": self.active_elapsed_sec,
+            "last_tick_at": self.last_tick_at,
+            "has_clean_frame": self.has_clean_frame,
+            "draft_frame_count": self.draft_frame_count,
+            "draft_seq": self.draft_seq,
+            "draft_revision": self.draft_revision,
+            "last_progress_at": self.last_progress_at,
+            "erase_events": self.erase_events,
+            "problem_extract": self.problem_extract,
+            "blueprint": self.blueprint,
+            "blueprint_status": self.blueprint_status,
+            "last_draft_analysis": self.last_draft_analysis,
+            "cached_draft_revision": self.cached_draft_revision,
+            "last_preanalyze_at": self.last_preanalyze_at,
+            "hints_given": self.hints_given,
+            "misread_count": self.misread_count,
+            "invite_count": self.invite_count,
+            "pending_invite": self.pending_invite,
+            "cooldown_until": self.cooldown_until,
+            "late_reminded": self.late_reminded,
+            "early_slip_reminded": self.early_slip_reminded,
+            "last_request_seq": self.last_request_seq,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "ProblemState":
+        return cls(**{k: d[k] for k in cls.__dataclass_fields__ if k in d})
+
+    def wipe_ephemeral(self) -> None:
+        self.has_clean_frame = False
+        self.draft_frame_count = 0
+        self.blueprint = None
+        self.last_draft_analysis = None
+        self.cached_draft_revision = -1
+        self.pending_invite = None
+
+
+@dataclass
+class DeskSession:
+    session_id: str
+    owner_user_id: int
+    experiment_mode: str = "A_timer"
+    sleep_guard_enabled: bool = True
+    sleep_guard_hour: int = SLEEP_GUARD_HOUR
+    created_at: float = field(default_factory=_now)
+    updated_at: float = field(default_factory=_now)
+
+    pair_code: str = ""
+    pair_code_expires_at: float = 0.0
+    camera_token: str | None = None
+    camera_connected: bool = False
+    camera_last_seen: float = 0.0
+    camera_client: str = ""
+
+    paused: bool = False
+    occluded: bool = False
+    ended: bool = False
+    problem_seq: int = 0
+    state_version: int = 1
+    last_event_type: str = "init"
+    problem: ProblemState | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "owner_user_id": self.owner_user_id,
+            "experiment_mode": self.experiment_mode,
+            "sleep_guard_enabled": self.sleep_guard_enabled,
+            "sleep_guard_hour": self.sleep_guard_hour,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "pair_code": self.pair_code,
+            "pair_code_expires_at": self.pair_code_expires_at,
+            "camera_token": self.camera_token,
+            "camera_connected": self.camera_connected,
+            "camera_last_seen": self.camera_last_seen,
+            "camera_client": self.camera_client,
+            "paused": self.paused,
+            "occluded": self.occluded,
+            "ended": self.ended,
+            "problem_seq": self.problem_seq,
+            "state_version": self.state_version,
+            "last_event_type": self.last_event_type,
+            "problem": self.problem.to_dict() if self.problem else None,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "DeskSession":
+        prob_d = d.get("problem")
+        fields = {k: d[k] for k in cls.__dataclass_fields__ if k in d and k != "problem"}
+        fields["problem"] = ProblemState.from_dict(prob_d) if isinstance(prob_d, dict) else None
+        return cls(**fields)
+
+    def effective_elapsed_sec(self, now_ts: float | None = None) -> float:
+        if not self.problem:
+            return 0.0
+        now_ts = now_ts or _now()
+        if self.paused or self.occluded or self.ended:
+            return self.problem.active_elapsed_sec
+        return self.problem.active_elapsed_sec + max(0.0, now_ts - self.problem.last_tick_at)
+
+    def sync_clock(self, now_ts: float | None = None) -> float:
+        if not self.problem:
+            return 0.0
+        now_ts = now_ts or _now()
+        if not (self.paused or self.occluded or self.ended):
+            self.problem.active_elapsed_sec += max(0.0, now_ts - self.problem.last_tick_at)
+        self.problem.last_tick_at = now_ts
+        return self.problem.active_elapsed_sec
+
+    def effective_late_min(self, now_dt: dt.datetime | None = None) -> int:
+        base = self.problem.late_min if self.problem else 10
+        if _is_sleep_guard_time(now_dt, self.sleep_guard_enabled, self.sleep_guard_hour):
+            return min(base, SLEEP_GUARD_LATE_MIN)
+        return base
+
+    def public_problem_view(
+        self, now_ts: float | None = None, now_dt: dt.datetime | None = None
+    ) -> dict[str, Any] | None:
+        """面向学生的安全视图: 绝对不包含 blueprint / internal_solution / final_answer_tokens."""
+        p = self.problem
+        if not p:
+            return None
+        extract_pub = None
+        if p.problem_extract:
+            extract_pub = {
+                "topic_tag": p.problem_extract.get("topic_tag", ""),
+                "difficulty_tier": p.problem_extract.get("difficulty_tier", p.preset),
+                "problem_text": p.problem_extract.get("problem_text", ""),
+                "given_conditions": p.problem_extract.get("given_conditions", []),
+                "target_question": p.problem_extract.get("target_question", ""),
+                "condition_regions": p.problem_extract.get("condition_regions", []),
+                "legible": bool(p.problem_extract.get("legible", True)),
+            }
+        return {
+            "problem_id": p.problem_id,
+            "label": p.label,
+            "preset": p.preset,
+            "early_min": p.early_min,
+            "late_min": p.late_min,
+            "effective_late_min": self.effective_late_min(now_dt),
+            "elapsed_sec": int(self.effective_elapsed_sec(now_ts)),
+            "has_clean_frame": p.has_clean_frame,
+            "draft_frame_count": p.draft_frame_count,
+            "draft_revision": p.draft_revision,
+            "draft_analysis_warm": (
+                p.last_draft_analysis is not None and p.cached_draft_revision == p.draft_revision
+            ),
+            "blueprint_status": p.blueprint_status,
+            "problem_extract": extract_pub,
+            "hints_given": list(p.hints_given),
+            "hints_used": len(p.hints_given),
+            "max_hints": MAX_HINTS_PER_PROBLEM,
+            "misread_count": p.misread_count,
+            "pending_invite": p.pending_invite,
+            "late_reminded": p.late_reminded,
+        }
+
+    def public_state(
+        self, now_ts: float | None = None, now_dt: dt.datetime | None = None
+    ) -> dict[str, Any]:
+        now_ts = now_ts or _now()
+        sleep_active = _is_sleep_guard_time(now_dt, self.sleep_guard_enabled, self.sleep_guard_hour)
+        return {
+            "session_id": self.session_id,
+            "experiment_mode": self.experiment_mode,
+            "sleep_guard_enabled": self.sleep_guard_enabled,
+            "sleep_guard_hour": self.sleep_guard_hour,
+            "sleep_guard_active": sleep_active,
+            "pair_code": self.pair_code if (self.pair_code and now_ts < self.pair_code_expires_at) else None,
+            "pair_code_expires_in": max(0, int(self.pair_code_expires_at - now_ts)) if self.pair_code else 0,
+            "camera_connected": self.camera_connected,
+            "camera_client": self.camera_client,
+            "paused": self.paused,
+            "occluded": self.occluded,
+            "ended": self.ended,
+            "state_version": self.state_version,
+            "problem": self.public_problem_view(now_ts, now_dt),
+        }
+
+
+class DeskSessionStore:
+    """线程安全且跨 Gunicorn 多 Worker 共享的 RAM-tmpfs SQLite 伴学会话管理器."""
+
+    def __init__(self, db_path: Path | None = None):
+        self._lock = threading.RLock()
+        self._db_path = db_path or default_runtime_db_path()
+        self._initialized = False
+
+    def _ensure_init_locked(self) -> None:
+        if self._initialized and self._db_path.exists():
+            return
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self._db_path, timeout=5.0, isolation_level=None)
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = OFF")  # 纯易失内存 tmpfs, 零刷盘延迟
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.executescript(EPHEMERAL_SCHEMA)
+        finally:
+            conn.close()
+        try:
+            os.chmod(self._db_path, 0o600)
+        except OSError:
+            pass
+        self._initialized = True
+
+    @contextmanager
+    def _tx(self, write: bool = True):
+        with self._lock:
+            self._ensure_init_locked()
+            conn = sqlite3.connect(self._db_path, timeout=5.0, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 5000")
+            try:
+                conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                yield conn
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def _load(self, conn: sqlite3.Connection, session_id: str) -> DeskSession | None:
+        row = conn.execute(
+            "SELECT payload_json FROM desk_sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        if not row:
+            return None
+        return DeskSession.from_dict(json.loads(row["payload_json"]))
+
+    def _save(self, conn: sqlite3.Connection, s: DeskSession, event_type: str | None = None) -> None:
+        if event_type:
+            s.state_version += 1
+            s.last_event_type = event_type
+        pair_val = s.pair_code if (s.pair_code and not s.ended) else None
+        conn.execute(
+            """INSERT INTO desk_sessions
+               (session_id, owner_user_id, pair_code, ended, state_version, last_event_type, updated_at, payload_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(session_id) DO UPDATE SET
+                   pair_code = excluded.pair_code,
+                   ended = excluded.ended,
+                   state_version = excluded.state_version,
+                   last_event_type = excluded.last_event_type,
+                   updated_at = excluded.updated_at,
+                   payload_json = excluded.payload_json""",
+            (
+                s.session_id,
+                s.owner_user_id,
+                pair_val,
+                1 if s.ended else 0,
+                s.state_version,
+                s.last_event_type,
+                s.updated_at,
+                json.dumps(s.to_dict(), ensure_ascii=False),
+            ),
+        )
+
+    def _cleanup_expired(self, conn: sqlite3.Connection, now_ts: float) -> None:
+        cutoff = now_ts - SESSION_TTL_SEC
+        expired = [
+            r["session_id"]
+            for r in conn.execute(
+                "SELECT session_id FROM desk_sessions WHERE updated_at < ?", (cutoff,)
+            ).fetchall()
+        ]
+        for sid in expired:
+            conn.execute("DELETE FROM desk_frames WHERE session_id = ?", (sid,))
+            conn.execute("DELETE FROM desk_sessions WHERE session_id = ?", (sid,))
+
+    def _gen_pair_code(self, conn: sqlite3.Connection) -> str:
+        for _ in range(20):
+            code = "".join(secrets.choice(PAIR_CODE_ALPHABET) for _ in range(6))
+            if not conn.execute(
+                "SELECT 1 FROM desk_sessions WHERE pair_code = ?", (code,)
+            ).fetchone():
+                return code
+        return secrets.token_hex(4).upper()
+
+    def _sid(self, session_or_id: DeskSession | str) -> str:
+        return session_or_id.session_id if isinstance(session_or_id, DeskSession) else str(session_or_id)
+
+    def clear_all(self) -> None:
+        with self._tx(write=True) as conn:
+            conn.execute("DELETE FROM desk_frames")
+            conn.execute("DELETE FROM desk_sessions")
+
+    def get_state_version(self, session_id: str, owner_user_id: int) -> tuple[int, str, dict[str, Any]] | None:
+        """供有界 SSE 读取跨 worker 最新版本号与公开状态."""
+        with self._tx(write=False) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id:
+                return None
+            return s.state_version, s.last_event_type, s.public_state()
+
+    # -------- 会话生命周期 --------
+
+    def create_session(
+        self,
+        owner_user_id: int,
+        experiment_mode: str = "A_timer",
+        sleep_guard_enabled: bool = True,
+        sleep_guard_hour: int = SLEEP_GUARD_HOUR,
+    ) -> DeskSession:
+        now_ts = _now()
+        mode = experiment_mode if experiment_mode in ("A_timer", "B_vision") else "A_timer"
+        with self._tx(write=True) as conn:
+            self._cleanup_expired(conn, now_ts)
+            # 结束该学生之前的未关闭会话
+            rows = conn.execute(
+                "SELECT session_id FROM desk_sessions WHERE owner_user_id = ? AND ended = 0",
+                (owner_user_id,),
+            ).fetchall()
+            for r in rows:
+                old = self._load(conn, r["session_id"])
+                if old:
+                    self._end_session_in_tx(conn, old)
+
+            sid = f"desk_{secrets.token_urlsafe(12)}"
+            code = self._gen_pair_code(conn)
+            s = DeskSession(
+                session_id=sid,
+                owner_user_id=owner_user_id,
+                experiment_mode=mode,
+                sleep_guard_enabled=bool(sleep_guard_enabled),
+                sleep_guard_hour=max(18, min(23, int(sleep_guard_hour))),
+                created_at=now_ts,
+                updated_at=now_ts,
+                pair_code=code,
+                pair_code_expires_at=now_ts + PAIR_CODE_TTL_SEC,
+            )
+            self._save(conn, s, "session_created")
+            return s
+
+    def refresh_pair_code(self, session_id: str, owner_user_id: int) -> DeskSession | None:
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended:
+                return None
+            s.pair_code = self._gen_pair_code(conn)
+            s.pair_code_expires_at = now_ts + PAIR_CODE_TTL_SEC
+            s.updated_at = now_ts
+            self._save(conn, s, "pair_code_refreshed")
+            return s
+
+    def pair_camera(self, code: str, client_kind: str = "web") -> dict[str, Any] | None:
+        """原子消费一次性配对码 (跨多 worker 绝不重复消费)."""
+        now_ts = _now()
+        norm = (code or "").strip().upper()
+        if not norm:
+            return None
+        with self._tx(write=True) as conn:
+            self._cleanup_expired(conn, now_ts)
+            row = conn.execute(
+                "SELECT session_id FROM desk_sessions WHERE pair_code = ? AND ended = 0",
+                (norm,),
+            ).fetchone()
+            if not row:
+                return None
+            s = self._load(conn, row["session_id"])
+            if not s or s.ended or now_ts >= s.pair_code_expires_at:
+                if s:
+                    s.pair_code = ""
+                    self._save(conn, s)
+                return None
+            s.pair_code = ""
+            s.pair_code_expires_at = 0.0
+            s.camera_token = secrets.token_urlsafe(32)
+            s.camera_connected = True
+            s.camera_last_seen = now_ts
+            s.camera_client = (client_kind or "web")[:24]
+            s.updated_at = now_ts
+            self._save(conn, s, "camera_paired")
+            return {
+                "session_id": s.session_id,
+                "camera_token": s.camera_token,
+                "experiment_mode": s.experiment_mode,
+                "problem": s.public_problem_view(now_ts),
+            }
+
+    def get_session_for_student(self, session_id: str, owner_user_id: int) -> DeskSession | None:
+        with self._tx(write=False) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id:
+                return None
+            return s
+
+    def verify_camera_token(self, session_id: str, token: str | None) -> DeskSession | None:
+        if not token:
+            return None
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.ended or not s.camera_token:
+                return None
+            if secrets.compare_digest(s.camera_token, token):
+                s.camera_last_seen = _now()
+                s.camera_connected = True
+                self._save(conn, s)
+                return s
+            return None
+
+    def _end_session_in_tx(self, conn: sqlite3.Connection, s: DeskSession) -> None:
+        s.ended = True
+        s.paused = True
+        s.camera_connected = False
+        s.camera_token = None
+        s.pair_code = ""
+        s.pair_code_expires_at = 0.0
+        if s.problem:
+            s.problem.wipe_ephemeral()
+        conn.execute("DELETE FROM desk_frames WHERE session_id = ?", (s.session_id,))
+        self._save(conn, s, "session_ended")
+
+    def end_session(self, session_id: str, owner_user_id: int) -> bool:
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id:
+                return False
+            self._end_session_in_tx(conn, s)
+            return True
+
+    # -------- 题目切换与暂停 --------
+
+    def start_problem(
+        self,
+        session_id: str,
+        owner_user_id: int,
+        label: str = "",
+        preset: str = "standard",
+        early_min: int | None = None,
+        late_min: int | None = None,
+    ) -> DeskSession | None:
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended:
+                return None
+            conn.execute("DELETE FROM desk_frames WHERE session_id = ?", (session_id,))
+            s.problem_seq += 1
+            chosen_preset = preset if preset in PRESET_MINUTES else "standard"
+            def_early, def_late = PRESET_MINUTES[chosen_preset]
+            e_min = max(2, min(12, int(early_min))) if early_min is not None else def_early
+            l_min = max(e_min + 2, min(25, int(late_min))) if late_min is not None else def_late
+            prob_label = (label or "").strip()[:24] or f"第 {s.problem_seq} 题"
+            s.problem = ProblemState(
+                problem_id=f"p_{s.problem_seq}_{secrets.token_hex(4)}",
+                label=prob_label,
+                preset=chosen_preset,
+                early_min=e_min,
+                late_min=l_min,
+                started_at=now_ts,
+                last_tick_at=now_ts,
+                last_progress_at=now_ts,
+            )
+            s.paused = False
+            s.occluded = False
+            s.updated_at = now_ts
+            self._save(conn, s, "problem_started")
+            return s
+
+    def set_paused(self, session_id: str, owner_user_id: int, paused: bool) -> DeskSession | None:
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended:
+                return None
+            s.sync_clock(now_ts)
+            s.paused = bool(paused)
+            if s.problem:
+                if s.paused:
+                    conn.execute(
+                        "DELETE FROM desk_frames WHERE session_id = ? AND kind = 'draft'",
+                        (session_id,),
+                    )
+                    s.problem.draft_frame_count = 0
+                    s.problem.last_draft_analysis = None
+                    s.problem.cached_draft_revision = -1
+                    s.problem.pending_invite = None
+                    s.problem.draft_revision += 1
+                else:
+                    s.problem.last_tick_at = now_ts
+                    s.problem.last_progress_at = now_ts
+            s.updated_at = now_ts
+            self._save(conn, s, "paused" if s.paused else "resumed")
+            return s
+
+    def dismiss_invite(self, session_id: str, owner_user_id: int) -> DeskSession | None:
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended or not s.problem:
+                return None
+            s.problem.pending_invite = None
+            s.problem.cooldown_until = now_ts + INVITE_COOLDOWN_SEC
+            s.updated_at = now_ts
+            self._save(conn, s, "invite_dismissed")
+            return s
+
+    def withdraw_last_hint(self, session_id: str, owner_user_id: int) -> DeskSession | None:
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended or not s.problem:
+                return None
+            if s.problem.hints_given:
+                s.problem.hints_given.pop()
+            s.problem.misread_count += 1
+            s.problem.pending_invite = None
+            s.problem.draft_revision += 1
+            s.updated_at = now_ts
+            self._save(conn, s, "hint_withdrawn")
+            return s
+
+    # -------- 帧与预解状态更新 --------
+
+    def set_clean_frame(self, session: DeskSession | str, image_bytes: bytes) -> tuple[str, int] | None:
+        now_ts = _now()
+        sid = self._sid(session)
+        with self._tx(write=True) as conn:
+            s = self._load(conn, sid)
+            if not s or s.ended or s.paused:
+                return None
+            if s.problem is None:
+                s.problem_seq += 1
+                s.problem = ProblemState(
+                    problem_id=f"p_{s.problem_seq}_{secrets.token_hex(4)}",
+                    label=f"第 {s.problem_seq} 题",
+                    started_at=now_ts,
+                    last_tick_at=now_ts,
+                    last_progress_at=now_ts,
+                )
+            p = s.problem
+            conn.execute(
+                "DELETE FROM desk_frames WHERE session_id = ? AND kind = 'clean'", (sid,)
+            )
+            conn.execute(
+                "INSERT INTO desk_frames (session_id, problem_id, kind, seq, data) VALUES (?, ?, 'clean', 1, ?)",
+                (sid, p.problem_id, sqlite3.Binary(image_bytes)),
+            )
+            p.has_clean_frame = True
+            p.blueprint = None
+            p.problem_extract = None
+            p.blueprint_status = "extracting"
+            p.draft_revision += 1
+            s.updated_at = now_ts
+            self._save(conn, s, "clean_frame_locked")
+            return p.problem_id, p.draft_revision
+
+    def update_problem_extract(self, session_id: str, problem_id: str, extract: dict[str, Any]) -> bool:
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.ended or s.paused or not s.problem or s.problem.problem_id != problem_id:
+                return False
+            s.problem.problem_extract = extract
+            s.problem.blueprint_status = "solving"
+            s.updated_at = _now()
+            self._save(conn, s, "problem_extracted")
+            return True
+
+    def update_blueprint(
+        self, session_id: str, problem_id: str, blueprint: dict[str, Any] | None, ok: bool
+    ) -> bool:
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.ended or not s.problem or s.problem.problem_id != problem_id:
+                return False
+            s.problem.blueprint = blueprint if ok else None
+            s.problem.blueprint_status = "ready" if ok else "failed"
+            s.updated_at = _now()
+            self._save(conn, s, "blueprint_ready" if ok else "blueprint_failed")
+            return True
+
+    def push_draft_frame(
+        self, session: DeskSession | str, image_bytes: bytes, has_new_stroke: bool = True
+    ) -> int | None:
+        now_ts = _now()
+        sid = self._sid(session)
+        with self._tx(write=True) as conn:
+            s = self._load(conn, sid)
+            if not s or s.ended or s.paused or not s.problem:
+                return None
+            p = s.problem
+            p.draft_seq += 1
+            conn.execute(
+                "INSERT INTO desk_frames (session_id, problem_id, kind, seq, data) VALUES (?, ?, 'draft', ?, ?)",
+                (sid, p.problem_id, p.draft_seq, sqlite3.Binary(image_bytes)),
+            )
+            # 仅保留最近 MAX_DRAFT_FRAMES 张草稿图
+            conn.execute(
+                """DELETE FROM desk_frames
+                   WHERE session_id = ? AND problem_id = ? AND kind = 'draft'
+                     AND seq NOT IN (
+                         SELECT seq FROM desk_frames
+                         WHERE session_id = ? AND problem_id = ? AND kind = 'draft'
+                         ORDER BY seq DESC LIMIT ?
+                     )""",
+                (sid, p.problem_id, sid, p.problem_id, MAX_DRAFT_FRAMES),
+            )
+            p.draft_frame_count = conn.execute(
+                "SELECT COUNT(*) FROM desk_frames WHERE session_id = ? AND problem_id = ? AND kind = 'draft'",
+                (sid, p.problem_id),
+            ).fetchone()[0]
+            p.draft_revision += 1
+            if has_new_stroke:
+                p.last_progress_at = now_ts
+                p.pending_invite = None
+            s.occluded = False
+            s.updated_at = now_ts
+            self._save(conn, s, "draft_updated")
+            return p.draft_revision
+
+    def get_clean_frame_bytes(self, session_id: str, owner_user_id: int) -> bytes | None:
+        with self._tx(write=False) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended or not s.problem:
+                return None
+            row = conn.execute(
+                "SELECT data FROM desk_frames WHERE session_id = ? AND problem_id = ? AND kind = 'clean' ORDER BY seq DESC LIMIT 1",
+                (session_id, s.problem.problem_id),
+            ).fetchone()
+            return bytes(row["data"]) if row else None
+
+    def get_latest_draft_frame_bytes(self, session_id: str, owner_user_id: int) -> bytes | None:
+        with self._tx(write=False) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended or s.paused or not s.problem:
+                return None
+            row = conn.execute(
+                "SELECT data FROM desk_frames WHERE session_id = ? AND problem_id = ? AND kind = 'draft' ORDER BY seq DESC LIMIT 1",
+                (session_id, s.problem.problem_id),
+            ).fetchone()
+            return bytes(row["data"]) if row else None
+
+    def claim_draft_preanalyze(
+        self, session: DeskSession | str, min_interval_sec: float = 25.0, now_ts: float | None = None
+    ) -> dict[str, Any] | None:
+        now_ts = now_ts or _now()
+        sid = self._sid(session)
+        with self._tx(write=True) as conn:
+            s = self._load(conn, sid)
+            if not s or s.ended or s.paused or s.occluded or not s.problem:
+                return None
+            p = s.problem
+            if p.draft_frame_count <= 0:
+                return None
+            if (now_ts - p.last_preanalyze_at) < min_interval_sec:
+                return None
+            clean_row = conn.execute(
+                "SELECT data FROM desk_frames WHERE session_id = ? AND problem_id = ? AND kind = 'clean' ORDER BY seq DESC LIMIT 1",
+                (sid, p.problem_id),
+            ).fetchone()
+            draft_rows = conn.execute(
+                "SELECT data FROM desk_frames WHERE session_id = ? AND problem_id = ? AND kind = 'draft' ORDER BY seq DESC LIMIT 2",
+                (sid, p.problem_id),
+            ).fetchall()
+            if not draft_rows:
+                return None
+            p.last_preanalyze_at = now_ts
+            self._save(conn, s)
+            return {
+                "session_id": s.session_id,
+                "problem_id": p.problem_id,
+                "draft_revision": p.draft_revision,
+                "clean_frame_bytes": bytes(clean_row["data"]) if clean_row else None,
+                "draft_frames": [bytes(r["data"]) for r in reversed(draft_rows)],
+                "problem_extract": dict(p.problem_extract) if p.problem_extract else {},
+            }
+
+    def store_draft_preanalysis(
+        self,
+        session_id: str,
+        problem_id: str,
+        revision: int,
+        analysis: dict[str, Any],
+        now_ts: float | None = None,
+    ) -> bool:
+        now_ts = now_ts or _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.ended or s.paused or not s.problem:
+                return False
+            p = s.problem
+            if p.problem_id != problem_id or p.draft_revision != revision:
+                return False
+            p.last_draft_analysis = analysis
+            p.cached_draft_revision = revision
+            s.updated_at = now_ts
+
+            slip = analysis.get("suspected_copy_or_sign_error") or {}
+            elapsed = s.effective_elapsed_sec(now_ts)
+            if (
+                isinstance(slip, dict)
+                and slip.get("found") is True
+                and not s.occluded
+                and elapsed >= 120
+                and not p.early_slip_reminded
+                and not p.pending_invite
+                and len(p.hints_given) < MAX_HINTS_PER_PROBLEM
+                and now_ts >= p.cooldown_until
+            ):
+                p.early_slip_reminded = True
+                line_ref = str(slip.get("line_ref") or "").strip()[:16]
+                msg = (
+                    f"{line_ref} 有个数字或符号细节，要核对一下吗？"
+                    if line_ref
+                    else "草稿前面有个数字或符号细节，要核对一下吗？"
+                )
+                p.pending_invite = {
+                    "kind": "copy_slip",
+                    "message": msg,
+                    "created_at": int(now_ts * 1000),
+                }
+                self._save(conn, s, "invite_ready")
+            else:
+                self._save(conn, s, "draft_analyzed")
+            return True
+
+    # -------- 端侧观察状态机 (潜 Trigger) --------
+
+    def record_observation(
+        self,
+        session: DeskSession | str,
+        event: str,
+        now_ts: float | None = None,
+        now_dt: dt.datetime | None = None,
+    ) -> dict[str, Any]:
+        now_ts = now_ts or _now()
+        sid = self._sid(session)
+        with self._tx(write=True) as conn:
+            s = self._load(conn, sid)
+            if not s or s.ended or s.paused or not s.problem:
+                return {"action": "noop", "reason": "inactive"}
+
+            p = s.problem
+            s.sync_clock(now_ts)
+            s.updated_at = now_ts
+
+            if event in ("hand_occluded", "paper_moved"):
+                s.occluded = True
+                self._save(conn, s, "occluded")
+                return {"action": "freeze", "reason": event}
+
+            if event == "new_stroke":
+                s.occluded = False
+                p.last_progress_at = now_ts
+                p.pending_invite = None
+                p.draft_revision += 1
+                self._save(conn, s, "progress_detected")
+                return {"action": "progress"}
+
+            if event == "visible":
+                if s.occluded:
+                    s.occluded = False
+                    p.last_tick_at = now_ts
+                    self._save(conn, s, "visible_restored")
+
+            if event == "repeated_erase":
+                s.occluded = False
+                p.erase_events += 1
+
+            if s.occluded:
+                self._save(conn, s)
+                return {"action": "freeze", "reason": "occluded"}
+
+            elapsed = s.effective_elapsed_sec(now_ts)
+            late_sec = s.effective_late_min(now_dt) * 60
+            early_sec = p.early_min * 60
+
+            if elapsed >= late_sec and not p.late_reminded:
+                p.late_reminded = True
+                p.pending_invite = {
+                    "kind": "time_check",
+                    "message": "留一点时间给后面的题，这题有新方向了吗？",
+                    "created_at": int(now_ts * 1000),
+                }
+                self._save(conn, s, "invite_ready")
+                return {"action": "invite", "kind": "time_check"}
+
+            if elapsed < early_sec:
+                self._save(conn, s)
+                return {"action": "protect", "elapsed_sec": int(elapsed)}
+
+            if p.pending_invite or len(p.hints_given) >= MAX_HINTS_PER_PROBLEM or now_ts < p.cooldown_until:
+                self._save(conn, s)
+                return {"action": "quiet"}
+
+            if p.invite_count == 0:
+                stalled_sec = now_ts - p.last_progress_at
+                should_invite = (
+                    s.experiment_mode == "A_timer"
+                    or stalled_sec >= STALL_WINDOW_SEC
+                    or p.erase_events >= 2
+                )
+                if should_invite:
+                    p.invite_count += 1
+                    p.pending_invite = {
+                        "kind": "hint_invite",
+                        "message": "要一点提示吗？",
+                        "created_at": int(now_ts * 1000),
+                    }
+                    self._save(conn, s, "invite_ready")
+                    return {"action": "invite", "kind": "hint_invite"}
+
+            self._save(conn, s)
+            return {"action": "quiet"}
+
+    # -------- 提示请求快照与提交 (跨 worker 原子防竞态) --------
+
+    def snapshot_for_hint(
+        self,
+        session_id: str,
+        owner_user_id: int,
+        problem_id: str | None,
+        request_seq: int,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended:
+                return None, "session_not_found"
+            if s.paused:
+                return None, "session_paused"
+            p = s.problem
+            if not p:
+                return None, "no_active_problem"
+            if problem_id and p.problem_id != problem_id:
+                return None, "problem_mismatch"
+            if request_seq and request_seq <= p.last_request_seq:
+                return None, "duplicate_request_seq"
+            if len(p.hints_given) >= MAX_HINTS_PER_PROBLEM:
+                return None, "hint_limit_reached"
+
+            if request_seq:
+                p.last_request_seq = request_seq
+                self._save(conn, s)
+
+            clean_row = conn.execute(
+                "SELECT data FROM desk_frames WHERE session_id = ? AND problem_id = ? AND kind = 'clean' ORDER BY seq DESC LIMIT 1",
+                (session_id, p.problem_id),
+            ).fetchone()
+            draft_rows = conn.execute(
+                "SELECT data FROM desk_frames WHERE session_id = ? AND problem_id = ? AND kind = 'draft' ORDER BY seq ASC",
+                (session_id, p.problem_id),
+            ).fetchall()
+
+            return {
+                "session_id": s.session_id,
+                "problem_id": p.problem_id,
+                "draft_revision": p.draft_revision,
+                "clean_frame_bytes": bytes(clean_row["data"]) if clean_row else None,
+                "draft_frames": [bytes(r["data"]) for r in draft_rows],
+                "problem_extract": dict(p.problem_extract) if p.problem_extract else {},
+                "blueprint": dict(p.blueprint) if p.blueprint else None,
+                "cached_draft_analysis": (
+                    dict(p.last_draft_analysis)
+                    if (p.last_draft_analysis and p.cached_draft_revision == p.draft_revision)
+                    else None
+                ),
+                "previous_hints": [h["question"] for h in p.hints_given],
+                "next_level": min(MAX_HINTS_PER_PROBLEM, len(p.hints_given) + 1),
+            }, None
+
+    def commit_hint_if_fresh(
+        self,
+        session_id: str,
+        owner_user_id: int,
+        expected_problem_id: str,
+        expected_revision: int,
+        result: dict[str, Any],
+    ) -> tuple[bool, dict[str, Any]]:
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended or s.paused or not s.problem:
+                return False, {"action": "stale_discarded", "reason": "inactive_or_paused", "revision": expected_revision}
+            p = s.problem
+            if p.problem_id != expected_problem_id or p.draft_revision != expected_revision:
+                return False, {
+                    "action": "stale_discarded",
+                    "reason": "draft_or_problem_changed",
+                    "revision": p.draft_revision,
+                }
+
+            action = result.get("action", "ask_question")
+            p.pending_invite = None
+            if action == "ask_question":
+                if len(p.hints_given) >= MAX_HINTS_PER_PROBLEM:
+                    return False, {"action": "limit_reached", "revision": p.draft_revision}
+                entry = {
+                    "level": result["hint_level"],
+                    "question": result["question"],
+                    "reason_tag": result.get("reason_tag", ""),
+                    "region": result.get("region"),
+                    "show_clean_diagram": bool(result.get("show_clean_diagram", False)),
+                    "source": result.get("source", "qwen"),
+                    "ts": int(_now() * 1000),
+                }
+                p.hints_given.append(entry)
+                result["hints_used"] = len(p.hints_given)
+                result["max_hints"] = MAX_HINTS_PER_PROBLEM
+                event_name = "hint_delivered"
+            else:
+                result["hints_used"] = len(p.hints_given)
+                result["max_hints"] = MAX_HINTS_PER_PROBLEM
+                event_name = "hint_response"
+
+            result["revision"] = p.draft_revision
+            s.updated_at = _now()
+            self._save(conn, s, event_name)
+            return True, result
+
+    def finish_problem_snapshot(self, session_id: str, owner_user_id: int) -> dict[str, Any] | None:
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or not s.problem:
+                return None
+            elapsed = int(s.sync_clock(now_ts))
+            p = s.problem
+            extract = p.problem_extract or {}
+            blueprint = p.blueprint or {}
+            snap = {
+                "experiment_mode": s.experiment_mode,
+                "problem_label": p.label,
+                "topic_tag": extract.get("topic_tag", ""),
+                "problem_text": extract.get("problem_text", ""),
+                "duration_sec": elapsed,
+                "hints_count": len(p.hints_given),
+                "misread_count": p.misread_count,
+                "transfer_prompt": blueprint.get("transfer_prompt", ""),
+            }
+            conn.execute("DELETE FROM desk_frames WHERE session_id = ?", (session_id,))
+            p.wipe_ephemeral()
+            s.problem = None
+            s.paused = False
+            s.occluded = False
+            s.updated_at = now_ts
+            self._save(conn, s, "problem_finished")
+            return snap
+
+    def set_problem_elapsed_for_test(self, session_id: str, owner_user_id: int, elapsed_sec: float) -> None:
+        """仅供单元测试推进活跃计时."""
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if s and s.owner_user_id == owner_user_id and s.problem:
+                s.problem.active_elapsed_sec = float(elapsed_sec)
+                self._save(conn, s)
+
+
+# 全局单例
+desk_store = DeskSessionStore()

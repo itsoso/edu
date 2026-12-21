@@ -1,0 +1,611 @@
+"""下一笔 (Desk Copilot) 完整单元测试: 权限隔离、双机配对、Qwen+Gemini 流水线、防泄题与竞态丢弃."""
+from __future__ import annotations
+
+import datetime as dt
+from io import BytesIO
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def clean_desk_store():
+    from desk_store import desk_store
+    from desk_models import reset_desk_clients
+
+    desk_store.clear_all()
+    reset_desk_clients()
+    yield
+    desk_store.clear_all()
+    reset_desk_clients()
+
+
+def _create_student_and_session(client, helpers, username="liyan", mode="A_timer"):
+    student = helpers.register_student(client, username=username)
+    resp = client.post(
+        "/api/desk/sessions",
+        json={"experiment_mode": mode, "sleep_guard_enabled": True, "sleep_guard_hour": 22},
+    )
+    assert resp.status_code == 201, resp.get_json()
+    return student, resp.get_json()
+
+
+def test_student_only_and_multi_tenant_isolation(client, helpers):
+    student = helpers.register_student(client, username="alice")
+    sess = client.post("/api/desk/sessions", json={}).get_json()
+    sid = sess["session_id"]
+
+    # 家长无法创建或读取实时伴学会话 (隐私边界)
+    helpers.logout(client)
+    resp = helpers.register_parent(client, student["join_code"], username="dad")
+    assert resp.status_code == 200
+    assert client.post("/api/desk/sessions", json={}).status_code == 403
+    assert client.get(f"/api/desk/sessions/{sid}").status_code == 403
+    assert client.get("/api/desk/logs").status_code == 403
+
+    # 另一名学生无法读取或操作 alice 的会话
+    helpers.logout(client)
+    helpers.register_student(client, username="bob")
+    assert client.get(f"/api/desk/sessions/{sid}").status_code == 404
+    assert client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第1题"}).status_code == 404
+    assert client.post("/api/desk/hint", json={"session_id": sid}).status_code == 404
+
+
+def test_pairing_code_single_use_and_revoked_on_end(client, helpers):
+    _, sess = _create_student_and_session(client, helpers)
+    sid = sess["session_id"]
+    code = sess["pair_code"]
+    assert code and len(code) == 6
+
+    # 模拟未登录的 iPhone 相机消费一次性配对码
+    pair_resp = client.post("/api/desk/pair", json={"code": code, "client": "ios-native"})
+    assert pair_resp.status_code == 200
+    paired = pair_resp.get_json()
+    assert paired["session_id"] == sid
+    cam_token = paired["camera_token"]
+    assert cam_token
+
+    # 配对码一次性作废, 不能二次复用
+    assert client.post("/api/desk/pair", json={"code": code}).status_code == 404
+
+    # 凭 camera_token 可访问相机状态
+    status_resp = client.get(
+        f"/api/desk/sessions/{sid}/camera-status",
+        headers={"X-Desk-Camera-Token": cam_token},
+    )
+    assert status_resp.status_code == 200
+
+    # 结束会话后, camera_token 立即失效
+    assert client.post(f"/api/desk/sessions/{sid}/end").status_code == 200
+    assert (
+        client.get(
+            f"/api/desk/sessions/{sid}/camera-status",
+            headers={"X-Desk-Camera-Token": cam_token},
+        ).status_code
+        == 401
+    )
+
+
+def test_t0_qwen_vision_and_gemini_presolve_never_leaks_blueprint(client, helpers, monkeypatch):
+    import routes.desk as desk_route
+
+    _, sess = _create_student_and_session(client, helpers)
+    sid = sess["session_id"]
+    pair = client.post("/api/desk/pair", json={"code": sess["pair_code"]}).get_json()
+    cam_token = pair["camera_token"]
+
+    submitted = {}
+
+    def fake_submit(fn, *args, **kwargs):
+        submitted["fn"] = fn
+        submitted["args"] = args
+        submitted["kwargs"] = kwargs
+
+    monkeypatch.setattr(desk_route, "bg_submit", fake_submit)
+
+    class FakeQwenVision:
+        model = "qwen3.6-plus"
+
+        def configured(self):
+            return True
+
+        def extract_problem(self, clean_bytes, problem_label=""):
+            assert clean_bytes == b"clean-jpg-bytes"
+            return {
+                "legible": True,
+                "confidence": 0.95,
+                "unclear_parts": [],
+                "subject": "数学",
+                "topic_tag": "二次函数最值",
+                "difficulty_tier": "standard",
+                "problem_text": "已知 y = x^2 - 6x + 5, 当 0 <= x <= 2 时求 y 的最小值。",
+                "given_conditions": ["y = x^2 - 6x + 5", "0 <= x <= 2"],
+                "target_question": "求 y 的最小值",
+                "diagram_topology": "开口向上抛物线",
+                "condition_regions": [{"label": "0 <= x <= 2", "bbox": [0.4, 0.1, 0.7, 0.2]}],
+            }
+
+    class FakeGeminiSolver:
+        model = "gemini-4-neon"
+        hint_model = "gemini-4-hydrogen"
+        protocol = "openai"
+
+        def configured(self):
+            return True
+
+        def presolve_blueprint(self, extract):
+            assert extract["topic_tag"] == "二次函数最值"
+            return {
+                "solvable": True,
+                "internal_solution": "配方 y=(x-3)^2-4, 区间 [0,2] 在对称轴左侧单调递减, 最小值 y(2)=-3",
+                "final_answer_tokens": ["-3", "y(2)=-3"],
+                "forbidden_constructions": [],
+                "key_conditions": ["0 <= x <= 2"],
+                "common_traps": ["直接取顶点 x=3"],
+                "socratic_checkpoints": [],
+                "transfer_prompt": "次日变式：若 4 <= x <= 6，先画出位置再写最小值。",
+            }
+
+    monkeypatch.setattr(desk_route, "get_desk_vision", lambda: FakeQwenVision())
+    monkeypatch.setattr(desk_route, "get_desk_solver", lambda: FakeGeminiSolver())
+
+    # 相机定格干净原题帧 (T0)
+    up = client.post(
+        f"/api/desk/sessions/{sid}/clean-frame",
+        data={"file": (BytesIO(b"clean-jpg-bytes"), "clean.jpg")},
+        content_type="multipart/form-data",
+        headers={"X-Desk-Camera-Token": cam_token},
+    )
+    assert up.status_code == 202
+    assert submitted["fn"].__name__ == "_run_t0_presolve_bg"
+
+    # 执行后台 T0 预解任务
+    submitted["fn"](*submitted["args"], **submitted["kwargs"])
+
+    # 获取会话状态: 必须显示 blueprint_status=ready, 但严禁泄露 internal_solution 或 final_answer_tokens!
+    state = client.get(f"/api/desk/sessions/{sid}").get_json()
+    prob = state["problem"]
+    assert prob["blueprint_status"] == "ready"
+    assert prob["has_clean_frame"] is True
+    assert prob["problem_extract"]["topic_tag"] == "二次函数最值"
+    raw_json = str(state)
+    assert "internal_solution" not in raw_json
+    assert "final_answer_tokens" not in raw_json
+    assert "y(2)=-3" not in raw_json
+
+    # 学生本人可以拉取内存干净原图
+    img_resp = client.get(f"/api/desk/sessions/{sid}/clean-frame")
+    assert img_resp.status_code == 200
+    assert img_resp.data == b"clean-jpg-bytes"
+
+
+def test_tn_hint_pipeline_max_two_and_anti_spoiler_guard(client, helpers, monkeypatch):
+    import routes.desk as desk_route
+    from desk_store import desk_store
+
+    _, sess = _create_student_and_session(client, helpers)
+    sid = sess["session_id"]
+    p_resp = client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 22 题", "preset": "challenge"})
+    pid = p_resp.get_json()["problem"]["problem_id"]
+
+    # 直接写入干净图 + 预解蓝图 + 草稿图
+    s_obj = desk_store.get_session_for_student(sid, 1)
+    desk_store.set_clean_frame(s_obj, b"clean-img")
+    desk_store.update_problem_extract(
+        sid,
+        pid,
+        {
+            "topic_tag": "相似三角形",
+            "problem_text": "DE // BC, AD:DB=2:1, S_DBCE=20, 求 S_ADE",
+            "given_conditions": ["DE // BC", "AD:DB=2:1", "S_DBCE=20"],
+            "target_question": "求 S_ADE",
+            "condition_regions": [{"label": "AD:DB=2:1", "bbox": [0.1, 0.2, 0.4, 0.3]}],
+            "legible": True,
+        },
+    )
+    desk_store.update_blueprint(
+        sid,
+        pid,
+        {
+            "internal_solution": "AD:AB=2:3, 面积比 4:9, 故 S_ADE=16",
+            "final_answer_tokens": ["16", "选B"],
+            "forbidden_constructions": ["连接OC"],
+            "key_conditions": ["AD:DB=2:1"],
+        },
+        ok=True,
+    )
+    desk_store.push_draft_frame(s_obj, b"draft-1")
+
+    class FakeQwen:
+        def configured(self):
+            return True
+
+        def analyze_draft(self, **_kw):
+            return {
+                "legible": True,
+                "occluded": False,
+                "confidence": 0.92,
+                "clarification_question": None,
+                "written_steps": ["△ADE ~ △ABC", "AD/DB = 2/1"],
+                "latest_step": "AD/DB = 2/1",
+                "diagram_markings": [],
+                "repeated_pattern": "重复写 AD/DB=2/1",
+                "suspected_copy_or_sign_error": {"found": False, "line_ref": "", "detail": ""},
+                "progress_state": "repeating",
+            }
+
+    hint_outputs = iter(
+        [
+            # Hint 1: 正常不剧透
+            {
+                "action": "ask_question",
+                "question": "你写的 AD 和 DB，是两个三角形的对应边吗？",
+                "reason_tag": "check_condition",
+                "highlight_label": None,
+                "show_clean_diagram": False,
+            },
+            # Hint 2: 故意泄露答案 16 -> 应被确定性防泄题拦截并降级安全模板
+            {
+                "action": "ask_question",
+                "question": "面积比 4:9，算出来是不是等于 16？",
+                "reason_tag": "switch_representation",
+                "highlight_label": "AD:DB=2:1",
+                "show_clean_diagram": True,
+            },
+        ]
+    )
+
+    class FakeGemini:
+        def configured(self):
+            return True
+
+        def generate_hint(self, **_kw):
+            return next(hint_outputs)
+
+        def check_spoiler_llm(self, *_a, **_kw):
+            return True, "ok"
+
+    monkeypatch.setattr(desk_route, "get_desk_vision", lambda: FakeQwen())
+    monkeypatch.setattr(desk_route, "get_desk_solver", lambda: FakeGemini())
+
+    # 第 1 条提示
+    r1 = client.post("/api/desk/hint", json={"session_id": sid, "problem_id": pid, "request_seq": 1})
+    assert r1.status_code == 200
+    d1 = r1.get_json()
+    assert d1["action"] == "ask_question"
+    assert d1["question"] == "你写的 AD 和 DB，是两个三角形的对应边吗？"
+    assert d1["hints_used"] == 1
+    assert d1["source"] == "gemini_solver"
+
+    # 第 2 条提示 (泄露 16 -> 触发防泄题降级)
+    r2 = client.post("/api/desk/hint", json={"session_id": sid, "problem_id": pid, "request_seq": 2})
+    assert r2.status_code == 200
+    d2 = r2.get_json()
+    assert d2["source"] == "fallback_guard"
+    assert "16" not in d2["question"]
+    assert d2["hints_used"] == 2
+
+    # 第 3 条提示被硬上限拦截
+    r3 = client.post("/api/desk/hint", json={"session_id": sid, "problem_id": pid, "request_seq": 3})
+    assert r3.status_code == 409
+    assert r3.get_json()["error"] == "hint_limit_reached"
+
+    # 点“看错了”撤回第 2 条提示后, hints_used 变回 1 且记录 misread_count=1
+    m_resp = client.post(f"/api/desk/sessions/{sid}/misread")
+    assert m_resp.status_code == 200
+    assert m_resp.get_json()["problem"]["hints_used"] == 1
+    assert m_resp.get_json()["problem"]["misread_count"] == 1
+
+
+def test_stale_hint_discarded_when_student_writes_new_stroke_mid_flight(client, helpers, monkeypatch):
+    import routes.desk as desk_route
+    from desk_store import desk_store
+
+    _, sess = _create_student_and_session(client, helpers)
+    sid = sess["session_id"]
+    pid = client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 18 题"}).get_json()["problem"]["problem_id"]
+    s_obj = desk_store.get_session_for_student(sid, 1)
+    desk_store.push_draft_frame(s_obj, b"draft-old")
+
+    class FakeQwen:
+        def configured(self):
+            return True
+
+        def analyze_draft(self, **_kw):
+            # 模拟在模型推理期间, 学生自己突然想通并落笔写了新步骤!
+            desk_store.push_draft_frame(s_obj, b"draft-new", has_new_stroke=True)
+            return {"legible": True, "occluded": False, "confidence": 0.9, "progress_state": "stalled"}
+
+    class FakeGemini:
+        def configured(self):
+            return True
+
+        def generate_hint(self, **_kw):
+            return {"action": "ask_question", "question": "过期的提示问题？"}
+
+        def check_spoiler_llm(self, *_a, **_kw):
+            return True, "ok"
+
+    monkeypatch.setattr(desk_route, "get_desk_vision", lambda: FakeQwen())
+    monkeypatch.setattr(desk_route, "get_desk_solver", lambda: FakeGemini())
+
+    resp = client.post("/api/desk/hint", json={"session_id": sid, "problem_id": pid, "request_seq": 1})
+    assert resp.status_code == 409
+    assert resp.get_json()["action"] == "stale_discarded"
+    # 确认没有记入 hints_used
+    assert client.get(f"/api/desk/sessions/{sid}").get_json()["problem"]["hints_used"] == 0
+
+
+def test_pause_wipes_draft_frames_and_near_done_holds(client, helpers, monkeypatch):
+    import routes.desk as desk_route
+    from desk_store import desk_store
+
+    _, sess = _create_student_and_session(client, helpers)
+    sid = sess["session_id"]
+    pid = client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 19 题"}).get_json()["problem"]["problem_id"]
+    s_obj = desk_store.get_session_for_student(sid, 1)
+    desk_store.push_draft_frame(s_obj, b"draft-a")
+    assert desk_store.get_session_for_student(sid, 1).problem.draft_frame_count == 1
+
+    # 暂停必须立刻清空草稿帧
+    p_resp = client.post(f"/api/desk/sessions/{sid}/pause", json={"paused": True})
+    assert p_resp.status_code == 200
+    assert desk_store.get_session_for_student(sid, 1).problem.draft_frame_count == 0
+    assert client.get(f"/api/desk/sessions/{sid}/draft-frame").status_code == 404
+
+    # 恢复后测试 near_done -> hold
+    client.post(f"/api/desk/sessions/{sid}/pause", json={"paused": False})
+    desk_store.push_draft_frame(s_obj, b"draft-almost-done")
+
+    class FakeQwen:
+        def configured(self):
+            return True
+
+        def analyze_draft(self, **_kw):
+            return {"legible": True, "occluded": False, "confidence": 0.95, "progress_state": "near_done"}
+
+    class FakeGemini:
+        def configured(self):
+            return True
+
+    monkeypatch.setattr(desk_route, "get_desk_vision", lambda: FakeQwen())
+    monkeypatch.setattr(desk_route, "get_desk_solver", lambda: FakeGemini())
+
+    r = client.post("/api/desk/hint", json={"session_id": sid, "problem_id": pid, "request_seq": 1})
+    assert r.status_code == 200
+    assert r.get_json()["action"] == "hold"
+    assert r.get_json()["hints_used"] == 0
+
+
+def test_observation_rules_occlusion_cooldown_and_sleep_guard():
+    from desk_store import desk_store
+
+    s = desk_store.create_session(owner_user_id=99, experiment_mode="B_vision", sleep_guard_enabled=True, sleep_guard_hour=22)
+    s = desk_store.start_problem(s.session_id, 99, label="压轴23", preset="challenge")  # 6m early, 14m late
+    t0 = s.problem.started_at
+    daytime = dt.datetime(2026, 12, 21, 20, 30)
+    nighttime = dt.datetime(2026, 12, 21, 22, 15)
+
+    # 1. 前 6 分钟保护期不打扰
+    assert desk_store.record_observation(s, "idle_tick", now_ts=t0 + 240, now_dt=daytime)["action"] == "protect"
+
+    # 2. 手部遮挡冻结计时与判断
+    assert desk_store.record_observation(s, "hand_occluded", now_ts=t0 + 250, now_dt=daytime)["action"] == "freeze"
+    assert desk_store.record_observation(s, "idle_tick", now_ts=t0 + 600, now_dt=daytime)["action"] == "freeze"
+    # 恢复可见时, 遮挡期间的 350 秒不计入有效答题时间!
+    desk_store.record_observation(s, "visible", now_ts=t0 + 600, now_dt=daytime)
+    s_latest = desk_store.get_session_for_student(s.session_id, 99)
+    assert int(s_latest.effective_elapsed_sec(t0 + 600)) == 250
+
+    # 3. 到达第 6.5 分钟且近 3 分钟无进展 -> 触发首次邀请
+    out = desk_store.record_observation(s, "idle_tick", now_ts=t0 + 750, now_dt=daytime)  # elapsed = 400s (>360s)
+    assert out == {"action": "invite", "kind": "hint_invite"}
+
+    # 4. 选择继续 -> 冷却期安静
+    desk_store.dismiss_invite(s.session_id, 99)
+    assert desk_store.record_observation(s, "idle_tick", now_ts=t0 + 800, now_dt=daytime)["action"] == "quiet"
+
+    # 5. 22:15 睡眠守护模式: 原本 14 分钟的压轴题自动收紧到 9 分钟 (540s) 提醒收尾!
+    out_night = desk_store.record_observation(s, "idle_tick", now_ts=t0 + 910, now_dt=nighttime)  # elapsed = 560s (>540s)
+    assert out_night == {"action": "invite", "kind": "time_check"}
+
+
+def test_finish_problem_explicit_save_to_mistakes_and_transfer_check(client, helpers):
+    from desk_store import desk_store
+
+    _, sess = _create_student_and_session(client, helpers, mode="B_vision")
+    sid = sess["session_id"]
+    pid = client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 23 题"}).get_json()["problem"]["problem_id"]
+    s_obj = desk_store.get_session_for_student(sid, 1)
+    desk_store.set_clean_frame(s_obj, b"img-data")
+    desk_store.update_problem_extract(
+        sid, pid, {"topic_tag": "圆与相似", "problem_text": "圆 O 切线证明题", "legible": True}
+    )
+
+    # 1. 不勾选 save_to_mistakes 时绝不自动写入错题本
+    r_no = client.post(
+        f"/api/desk/sessions/{sid}/finish-problem",
+        json={"parked": False, "save_to_mistakes": False},
+    )
+    assert r_no.status_code == 200
+    assert r_no.get_json()["saved_mistake_id"] is None
+    assert client.get("/api/mistakes").get_json() == []
+    # 结束后原图立刻从内存清空
+    assert client.get(f"/api/desk/sessions/{sid}/clean-frame").status_code == 404
+
+    # 2. 第二题显式勾选“收进错题本”, 写入学生自写的卡点但绝不填答案
+    pid2 = client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 24 题"}).get_json()["problem"]["problem_id"]
+    desk_store.update_problem_extract(
+        sid, pid2, {"topic_tag": "二次函数动点", "problem_text": "求三角形最大面积", "legible": True}
+    )
+    r_yes = client.post(
+        f"/api/desk/sessions/{sid}/finish-problem",
+        json={
+            "parked": True,
+            "park_note": "我已知道设点坐标，还没弄懂怎样用铅垂高表示面积。",
+            "save_to_mistakes": True,
+        },
+    )
+    assert r_yes.status_code == 200
+    log_id = r_yes.get_json()["log_id"]
+    mid = r_yes.get_json()["saved_mistake_id"]
+    assert mid is not None
+
+    mistakes = client.get("/api/mistakes").get_json()
+    assert len(mistakes) == 1
+    assert mistakes[0]["id"] == mid
+    assert mistakes[0]["correct_answer"] == ""
+    assert mistakes[0]["solution_steps"] == ""
+    assert "铅垂高" in mistakes[0]["wrong_answer"]
+
+    # 3. 次日迁移检验打卡
+    t_resp = client.patch(f"/api/desk/logs/{log_id}/transfer", json={"transfer_status": "step1_ok"})
+    assert t_resp.status_code == 200
+    logs = client.get("/api/desk/logs").get_json()
+    assert len(logs) == 2
+    assert logs[0]["transfer_status"] == "step1_ok"
+
+    # 4. 两周 A/B 实验汇总统计接口
+    stats = client.get("/api/desk/stats?days=14").get_json()
+    assert stats["overall"]["count"] == 2
+    assert stats["B_vision"]["count"] == 2
+    assert stats["B_vision"]["parked_count"] == 1
+    assert stats["B_vision"]["transfer_checked"] == 1
+    assert stats["B_vision"]["transfer_pass_rate"] == 1.0
+    assert stats["A_timer"]["count"] == 0
+
+
+def test_draft_preanalyze_cache_hit_and_copy_slip_nudge(client, helpers, monkeypatch):
+    import routes.desk as desk_route
+    from desk_store import desk_store
+
+    _, sess = _create_student_and_session(client, helpers, mode="B_vision")
+    sid = sess["session_id"]
+    pid = client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 20 题"}).get_json()["problem"]["problem_id"]
+
+    # 模拟已答题 3 分钟 (超过 2 分钟前置抄错提醒门槛)
+    desk_store.set_problem_elapsed_for_test(sid, 1, 180.0)
+
+    submitted = []
+    monkeypatch.setattr(desk_route, "bg_submit", lambda fn, *a, **kw: submitted.append((fn, a, kw)))
+
+    vision_calls = {"count": 0}
+
+    class FakeQwen:
+        def configured(self):
+            return True
+
+        def analyze_draft(self, **_kw):
+            vision_calls["count"] += 1
+            return {
+                "legible": True,
+                "occluded": False,
+                "confidence": 0.94,
+                "clarification_question": None,
+                "written_steps": ["y = x^2 + 6x + 5"],
+                "latest_step": "y = x^2 + 6x + 5",
+                "diagram_markings": [],
+                "repeated_pattern": None,
+                "suspected_copy_or_sign_error": {
+                    "found": True,
+                    "line_ref": "第 1 行",
+                    "detail": "负号抄成正号",
+                },
+                "progress_state": "stalled",
+            }
+
+    class FakeGemini:
+        def configured(self):
+            return True
+
+        def generate_hint(self, **_kw):
+            return {"action": "ask_question", "question": "对照题干核查一下第 1 行的符号？", "reason_tag": "check_sign"}
+
+        def check_spoiler_llm(self, *_a, **_kw):
+            return True, "ok"
+
+    monkeypatch.setattr(desk_route, "get_desk_vision", lambda: FakeQwen())
+    monkeypatch.setattr(desk_route, "get_desk_solver", lambda: FakeGemini())
+
+    # 上传草稿帧应触发后台预分析任务
+    up = client.post(
+        f"/api/desk/sessions/{sid}/draft-frame",
+        data={"file": (BytesIO(b"draft-jpeg-bytes"), "draft.jpg")},
+        content_type="multipart/form-data",
+    )
+    assert up.status_code == 200
+    assert up.get_json()["preanalyze_queued"] is True
+    assert len(submitted) == 1
+
+    # 拉取内存草稿预览帧用于“看错了”框选
+    df_resp = client.get(f"/api/desk/sessions/{sid}/draft-frame")
+    assert df_resp.status_code == 200
+    assert df_resp.data == b"draft-jpeg-bytes"
+
+    # 运行后台预分析 -> 缓存命中 + 触发 copy_slip 轻提醒
+    fn, args, kwargs = submitted[0]
+    fn(*args, **kwargs)
+    assert vision_calls["count"] == 1
+
+    st = client.get(f"/api/desk/sessions/{sid}").get_json()
+    assert st["problem"]["draft_analysis_warm"] is True
+    assert st["problem"]["pending_invite"]["kind"] == "copy_slip"
+    assert "第 1 行" in st["problem"]["pending_invite"]["message"]
+
+    # 学生点击提示 -> 直接命中缓存 (vision_calls 保持为 1, 零视觉等待!)
+    h_resp = client.post("/api/desk/hint", json={"session_id": sid, "problem_id": pid, "request_seq": 1})
+    assert h_resp.status_code == 200
+    hd = h_resp.get_json()
+    assert hd["vision_cache_hit"] is True
+    assert vision_calls["count"] == 1
+
+    # 学生点“看错了”并框选 focus_region 重读 -> 绕过缓存强制调用 Qwen 放大重读
+    client.post(f"/api/desk/sessions/{sid}/misread")
+    h2_resp = client.post(
+        "/api/desk/hint",
+        json={
+            "session_id": sid,
+            "problem_id": pid,
+            "request_seq": 2,
+            "focus_region": {"x1": 0.1, "y1": 0.2, "x2": 0.6, "y2": 0.5},
+        },
+    )
+    assert h2_resp.status_code == 200
+    assert h2_resp.get_json()["vision_cache_hit"] is False
+    assert vision_calls["count"] == 2
+
+
+def test_multi_worker_shared_ram_store(tmp_path):
+    """验证两个独立 DeskSessionStore 实例 (模拟 Gunicorn 多 Worker) 共享同一 tmpfs SQLite."""
+    from desk_store import DeskSessionStore
+
+    shared_db = tmp_path / "shared_shm_desk.db"
+    worker1 = DeskSessionStore(db_path=shared_db)
+    worker2 = DeskSessionStore(db_path=shared_db)
+
+    # Worker 1 (iPad) 创建会话并拿到一次性配对码
+    s1 = worker1.create_session(owner_user_id=7, experiment_mode="B_vision")
+    v_init = worker1.get_state_version(s1.session_id, 7)[0]
+
+    # Worker 2 (iPhone) 消费一次性配对码 -> Worker 1 立刻不能重复消费, 且 state_version 递增
+    paired = worker2.pair_camera(s1.pair_code, client_kind="ios-native")
+    assert paired is not None
+    assert paired["session_id"] == s1.session_id
+    assert worker1.pair_camera(s1.pair_code) is None
+
+    v_after_pair, ev_type, st = worker1.get_state_version(s1.session_id, 7)
+    assert v_after_pair > v_init
+    assert ev_type == "camera_paired"
+    assert st["camera_connected"] is True
+
+    # Worker 2 定格干净原题帧 -> Worker 1 直接读到同一帧字节
+    s_cam = worker2.verify_camera_token(s1.session_id, paired["camera_token"])
+    assert s_cam is not None
+    worker2.set_clean_frame(s_cam, b"cross-worker-clean-frame")
+    assert worker1.get_clean_frame_bytes(s1.session_id, 7) == b"cross-worker-clean-frame"
+
+    # Worker 1 结束会话 -> Worker 2 的 camera_token 立刻失效且帧已删除
+    assert worker1.end_session(s1.session_id, 7) is True
+    assert worker2.verify_camera_token(s1.session_id, paired["camera_token"]) is None
+    assert worker2.get_clean_frame_bytes(s1.session_id, 7) is None
+
+

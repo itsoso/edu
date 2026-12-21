@@ -606,6 +606,28 @@ CREATE TABLE IF NOT EXISTS assignments (
 
 CREATE INDEX IF NOT EXISTS idx_assignments_student
     ON assignments(student_id, status, due_date);
+
+-- 下一笔 (Desk Copilot) 轻量实验与次日迁移复盘日志 (绝不存图片与答案蓝图)
+CREATE TABLE IF NOT EXISTS desk_problem_logs (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_user_id      INTEGER NOT NULL,
+    study_date         TEXT    NOT NULL,          -- YYYY-MM-DD
+    experiment_mode    TEXT    NOT NULL DEFAULT 'A_timer', -- A_timer | B_vision
+    problem_label      TEXT    NOT NULL,
+    topic_tag          TEXT,
+    duration_sec       INTEGER NOT NULL DEFAULT 0,
+    hints_count        INTEGER NOT NULL DEFAULT 0,
+    misread_count      INTEGER NOT NULL DEFAULT 0,
+    parked             INTEGER NOT NULL DEFAULT 0,
+    park_note          TEXT,                      -- 学生手写: 我已知道___, 还没弄懂___
+    transfer_prompt    TEXT,                      -- 次日盖住旧稿独立写第一步的变式提示
+    transfer_status    TEXT    DEFAULT 'pending', -- pending | step1_ok | full_ok | skipped
+    saved_mistake_id   INTEGER,
+    created_at         TEXT    DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_desk_logs_owner_date
+    ON desk_problem_logs(owner_user_id, study_date DESC);
 """
 
 

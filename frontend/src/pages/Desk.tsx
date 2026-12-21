@@ -1,0 +1,1323 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
+import {
+  api,
+  DeskConfig,
+  DeskExperimentStats,
+  DeskHintResponse,
+  DeskLogItem,
+  DeskSessionState,
+} from '../api'
+import { useAuth } from '../auth'
+import MathText from '../components/MathText'
+import QrCodeSvg from '../components/QrCodeSvg'
+
+type FocusBox = { x1: number; y1: number; x2: number; y2: number }
+
+function formatDuration(sec: number): string {
+  const s = Math.max(0, Math.floor(sec))
+  const m = Math.floor(s / 60)
+  const r = s % 60
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(new Error('read_failed'))
+    reader.readAsDataURL(file)
+  })
+}
+
+export default function Desk() {
+  const { user } = useAuth()
+  const [config, setConfig] = useState<DeskConfig | null>(null)
+  const [session, setSession] = useState<DeskSessionState | null>(null)
+  const [logs, setLogs] = useState<DeskLogItem[]>([])
+  const [stats, setStats] = useState<DeskExperimentStats | null>(null)
+  const [showStats, setShowStats] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  // 开题表单状态
+  const [experimentMode, setExperimentMode] = useState<'A_timer' | 'B_vision'>('A_timer')
+  const [sleepGuard, setSleepGuard] = useState(true)
+  const [problemLabel, setProblemLabel] = useState('')
+  const [preset, setPreset] = useState<'standard' | 'challenge'>('standard')
+
+  // 副屏运行视图状态
+  const [showClock, setShowClock] = useState(false)
+  const [localElapsed, setLocalElapsed] = useState(0)
+  const [activeHint, setActiveHint] = useState<DeskHintResponse | null>(null)
+  const [hintLoading, setHintLoading] = useState(false)
+  const [showCleanOverlay, setShowCleanOverlay] = useState(false)
+
+  // “看错了”局部框选纠偏 & 笔迹澄清回复
+  const [showCorrection, setShowCorrection] = useState(false)
+  const [focusBox, setFocusBox] = useState<FocusBox | null>(null)
+  const [correctionNote, setCorrectionNote] = useState('')
+  const [clarifyReply, setClarifyReply] = useState('')
+
+  // 体面止损弹窗
+  const [showParkModal, setShowParkModal] = useState(false)
+  const [parkKnown, setParkKnown] = useState('')
+  const [parkStuck, setParkStuck] = useState('')
+  const [saveToMistakes, setSaveToMistakes] = useState(true)
+
+  const [copiedPair, setCopiedPair] = useState(false)
+  const [statusNotice, setStatusNotice] = useState<string | null>(null)
+  const [sseDegraded, setSseDegraded] = useState(false)
+
+  const reqSeqRef = useRef(0)
+  const inviteAutoHideRef = useRef<number | null>(null)
+  const draftFileInputRef = useRef<HTMLInputElement | null>(null)
+  const cleanFileInputRef = useRef<HTMLInputElement | null>(null)
+
+  const isStudent = user?.role === 'student'
+
+  const loadHistory = useCallback(async () => {
+    try {
+      const [items, st] = await Promise.all([api.listDeskLogs(14), api.getDeskStats(14)])
+      setLogs(items)
+      setStats(st)
+    } catch {
+      /* ignore */
+    }
+  }, [])
+
+  // 初始化: 加载模型配置 + 最近 14 天实验记录与 A/B 对比
+  useEffect(() => {
+    if (!isStudent) return
+    let active = true
+    void (async () => {
+      try {
+        const [cfg, recent, st] = await Promise.all([
+          api.getDeskConfig(),
+          api.listDeskLogs(14),
+          api.getDeskStats(14).catch(() => null),
+        ])
+        if (!active) return
+        setConfig(cfg)
+        setLogs(recent)
+        setStats(st)
+      } catch (e: any) {
+        if (active) setError(e?.message || '初始化失败')
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [isStudent])
+
+  // 建立 SSE 实时同步 + 断线自动降级轮询兜底
+  useEffect(() => {
+    if (!session?.session_id || session.ended) return
+    if (typeof EventSource === 'undefined') return
+    const es = new EventSource(`/api/desk/sessions/${session.session_id}/stream`, {
+      withCredentials: true,
+    })
+    es.onopen = () => setSseDegraded(false)
+    es.onerror = () => setSseDegraded(true)
+    es.onmessage = (ev) => {
+      try {
+        const payload = JSON.parse(ev.data)
+        if (payload?.state) {
+          setSession(payload.state)
+          if (payload.type === 'progress_detected' || payload.type === 'draft_updated') {
+            // 她落笔开始新步骤时, 提示温柔退场
+            setActiveHint(null)
+            setShowCleanOverlay(false)
+            setShowCorrection(false)
+          }
+          if (payload.type === 'camera_paired') {
+            setStatusNotice('iPhone 观察端已连接')
+            window.setTimeout(() => setStatusNotice(null), 3000)
+          }
+        }
+      } catch {
+        /* ignore malformed event */
+      }
+    }
+    return () => {
+      es.close()
+    }
+  }, [session?.session_id, session?.ended])
+
+  // SSE 异常时每 6 秒降级轮询一次状态, 保障局域网波动不断步
+  useEffect(() => {
+    if (!sseDegraded || !session?.session_id || session.ended) return
+    const sid = session.session_id
+    const id = window.setInterval(() => {
+      void api.getDeskSession(sid).then(setSession).catch(() => {})
+    }, 6000)
+    return () => window.clearInterval(id)
+  }, [sseDegraded, session?.session_id, session?.ended])
+
+  // 本地平滑时钟 + 定时向后端同步 idle_tick (驱动 A_timer 与 22:00 睡眠守护)
+  useEffect(() => {
+    if (!session?.problem) {
+      setLocalElapsed(0)
+      return
+    }
+    setLocalElapsed(session.problem.elapsed_sec)
+  }, [session?.problem?.problem_id, session?.problem?.elapsed_sec])
+
+  useEffect(() => {
+    if (!session?.problem || session.paused || session.occluded || session.ended) return
+    const id = window.setInterval(() => {
+      setLocalElapsed((prev) => prev + 1)
+    }, 1000)
+    return () => window.clearInterval(id)
+  }, [session?.problem?.problem_id, session?.paused, session?.occluded, session?.ended])
+
+  useEffect(() => {
+    if (!session?.session_id || !session.problem || session.paused || session.occluded || session.ended) return
+    const sid = session.session_id
+    const tickId = window.setInterval(() => {
+      void api
+        .postDeskObservation(sid, 'idle_tick')
+        .then((res) => {
+          if (res?.state) setSession(res.state)
+        })
+        .catch(() => {})
+    }, 15000)
+    return () => window.clearInterval(tickId)
+  }, [session?.session_id, session?.problem?.problem_id, session?.paused, session?.occluded, session?.ended])
+
+  // 20 秒无视微光邀请 -> 自动退回安静陪练态
+  useEffect(() => {
+    if (inviteAutoHideRef.current) {
+      window.clearTimeout(inviteAutoHideRef.current)
+      inviteAutoHideRef.current = null
+    }
+    const kind = session?.problem?.pending_invite?.kind
+    if (session?.session_id && (kind === 'hint_invite' || kind === 'copy_slip')) {
+      const sid = session.session_id
+      inviteAutoHideRef.current = window.setTimeout(() => {
+        void api
+          .dismissDeskInvite(sid)
+          .then((st) => setSession(st))
+          .catch(() => {})
+      }, 20000)
+    }
+    return () => {
+      if (inviteAutoHideRef.current) window.clearTimeout(inviteAutoHideRef.current)
+    }
+  }, [session?.session_id, session?.problem?.pending_invite?.created_at, session?.problem?.pending_invite?.kind])
+
+  // 离开页面自动暂停, 保护计时准确并清空临时待处理帧
+  useEffect(() => {
+    if (!session?.session_id || !session.problem || session.paused || session.ended) return
+    const sid = session.session_id
+    const onHidden = () => {
+      if (document.visibilityState === 'hidden') {
+        void api.pauseDeskSession(sid, true).then(setSession).catch(() => {})
+      }
+    }
+    document.addEventListener('visibilitychange', onHidden)
+    return () => document.removeEventListener('visibilitychange', onHidden)
+  }, [session?.session_id, session?.problem?.problem_id, session?.paused, session?.ended])
+
+  const pairUrl = useMemo(() => {
+    if (!session?.pair_code) return ''
+    return `${window.location.origin}/desk/camera?code=${session.pair_code}`
+  }, [session?.pair_code])
+
+  const handleOpenSession = async () => {
+    setError(null)
+    try {
+      const st = await api.createDeskSession({
+        experiment_mode: experimentMode,
+        sleep_guard_enabled: sleepGuard,
+        sleep_guard_hour: 22,
+      })
+      setSession(st)
+      setActiveHint(null)
+      setShowCleanOverlay(false)
+      setShowCorrection(false)
+    } catch (e: any) {
+      setError(e?.message || '无法开启伴学会话')
+    }
+  }
+
+  const handleEndSession = async () => {
+    if (!session?.session_id) return
+    try {
+      await api.endDeskSession(session.session_id)
+      setSession(null)
+      setActiveHint(null)
+      setShowCleanOverlay(false)
+      setShowCorrection(false)
+      setStatusNotice('今晚伴学已结束，内存图片已清空，iPhone 相机将自动停止')
+      window.setTimeout(() => setStatusNotice(null), 4000)
+    } catch (e: any) {
+      setError(e?.message || '结束会话失败')
+    }
+  }
+
+  const handleStartProblem = async () => {
+    setError(null)
+    try {
+      let current = session
+      if (!current || current.ended) {
+        current = await api.createDeskSession({
+          experiment_mode: experimentMode,
+          sleep_guard_enabled: sleepGuard,
+          sleep_guard_hour: 22,
+        })
+      }
+      const st = await api.startDeskProblem(current.session_id, {
+        label: problemLabel.trim() || undefined,
+        preset,
+      })
+      setSession(st)
+      setProblemLabel('')
+      setActiveHint(null)
+      setShowCleanOverlay(false)
+      setShowCorrection(false)
+      setFocusBox(null)
+      setCorrectionNote('')
+      setClarifyReply('')
+      setShowParkModal(false)
+      reqSeqRef.current = 0
+    } catch (e: any) {
+      setError(e?.message || '开题失败')
+    }
+  }
+
+  const handleRequestHint = async (opts?: {
+    inlineDraftB64?: string
+    studentNote?: string
+    focusRegion?: FocusBox
+  }) => {
+    if (!session?.problem || hintLoading) return
+    setError(null)
+    setHintLoading(true)
+    const seq = ++reqSeqRef.current
+    try {
+      const nextLevel = (session.problem.hints_used >= 1 ? 2 : 1) as 1 | 2
+      const res = await api.requestDeskHint({
+        session_id: session.session_id,
+        problem_id: session.problem.problem_id,
+        hint_level: nextLevel,
+        request_seq: seq,
+        draft_image_b64: opts?.inlineDraftB64,
+        student_note: opts?.studentNote,
+        focus_region: opts?.focusRegion,
+      })
+      if (res.action === 'stale_discarded') {
+        setStatusNotice('检测到新笔迹，旧提示已自动退场')
+        window.setTimeout(() => setStatusNotice(null), 2500)
+      } else {
+        setActiveHint(res)
+        setShowCleanOverlay(false)
+        setShowCorrection(false)
+        setClarifyReply('')
+      }
+      const st = await api.getDeskSession(session.session_id)
+      setSession(st)
+    } catch (e: any) {
+      setError(e?.message || '获取提示失败，稍后再试')
+    } finally {
+      setHintLoading(false)
+    }
+  }
+
+  const handleMisread = async () => {
+    if (!session?.session_id) return
+    try {
+      const st = await api.reportDeskMisread(session.session_id)
+      setSession(st)
+      setActiveHint(null)
+      setShowCleanOverlay(false)
+      setFocusBox(null)
+      setCorrectionNote('')
+      setShowCorrection(true)
+      setStatusNotice('已撤回这条提示（不计入提示次数），可点选草稿位置重新看')
+      window.setTimeout(() => setStatusNotice(null), 3500)
+    } catch (e: any) {
+      setError(e?.message || '撤回失败')
+    }
+  }
+
+  const handleTapDraftForFocus = (e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect()
+    if (!rect.width || !rect.height) return
+    const cx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+    const cy = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height))
+    setFocusBox({
+      x1: Math.max(0, cx - 0.24),
+      y1: Math.max(0, cy - 0.14),
+      x2: Math.min(1, cx + 0.24),
+      y2: Math.min(1, cy + 0.14),
+    })
+  }
+
+  const handleDismissInvite = async () => {
+    if (!session?.session_id) return
+    try {
+      const st = await api.dismissDeskInvite(session.session_id)
+      setSession(st)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const handleTogglePause = async () => {
+    if (!session?.session_id) return
+    try {
+      const st = await api.pauseDeskSession(session.session_id, !session.paused)
+      setSession(st)
+      if (!session.paused) {
+        setActiveHint(null)
+        setShowCleanOverlay(false)
+        setShowCorrection(false)
+      }
+    } catch (e: any) {
+      setError(e?.message || '切换暂停失败')
+    }
+  }
+
+  const handleFinish = async (parked: boolean) => {
+    if (!session?.session_id) return
+    const note = parked
+      ? [
+          parkKnown.trim() ? `我已知道：${parkKnown.trim()}` : '',
+          parkStuck.trim() ? `还没弄懂：${parkStuck.trim()}` : '',
+        ]
+          .filter(Boolean)
+          .join('；')
+      : ''
+    try {
+      await api.finishDeskProblem(session.session_id, {
+        parked,
+        park_note: note,
+        save_to_mistakes: parked && saveToMistakes,
+      })
+      const st = await api.getDeskSession(session.session_id)
+      setSession(st)
+      setActiveHint(null)
+      setShowCleanOverlay(false)
+      setShowCorrection(false)
+      setShowParkModal(false)
+      setParkKnown('')
+      setParkStuck('')
+      setStatusNotice(parked ? '已留好记号，先做下一题吧' : '这一题完成啦，收笔很利落')
+      window.setTimeout(() => setStatusNotice(null), 3500)
+      await loadHistory()
+    } catch (e: any) {
+      setError(e?.message || '结束本题失败')
+    }
+  }
+
+  const handleSingleDeviceFile = async (kind: 'clean' | 'draft', file?: File) => {
+    if (!file || !session?.session_id) return
+    try {
+      const b64 = await fileToBase64(file)
+      if (kind === 'clean') {
+        await api.uploadDeskCleanFrame(session.session_id, b64)
+        setStatusNotice('干净原题已定格，后台正在识题并预解蓝图')
+        window.setTimeout(() => setStatusNotice(null), 3500)
+        const st = await api.getDeskSession(session.session_id)
+        setSession(st)
+      } else {
+        await handleRequestHint({ inlineDraftB64: b64 })
+      }
+    } catch (e: any) {
+      setError(e?.message || '图片上传失败')
+    }
+  }
+
+  const handleCopyPair = async () => {
+    if (!pairUrl) return
+    try {
+      await navigator.clipboard.writeText(pairUrl)
+      setCopiedPair(true)
+      window.setTimeout(() => setCopiedPair(false), 2000)
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const handleTransferUpdate = async (
+    logId: number,
+    status: 'step1_ok' | 'full_ok' | 'skipped'
+  ) => {
+    try {
+      await api.updateDeskTransfer(logId, status)
+      await loadHistory()
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // 家长视角拦截 (隐私契约: 家长不看实时伴学界面)
+  if (!isStudent) {
+    return (
+      <div className="min-h-screen bg-[#0f2420] text-[#eff4ec] flex items-center justify-center p-6">
+        <div className="max-w-md rounded-3xl border border-[#244a42] bg-[#14332d] p-8 text-center space-y-4">
+          <div className="text-3xl">🖋️</div>
+          <h1 className="text-xl font-semibold">「下一笔」仅限学生本人使用</h1>
+          <p className="text-sm leading-relaxed text-[#a8c5b8]">
+            为了保护独立思考空间、消除被监控感，双屏伴学不提供家长端实时画面或逐分钟记录。
+            学生主动收进错题本的题目会在错题本中同步。
+          </p>
+          <Link
+            to="/"
+            className="inline-flex min-h-11 items-center justify-center rounded-2xl bg-[#daf1ce] px-5 text-sm font-semibold text-[#11392e]"
+          >
+            返回学习系统
+          </Link>
+        </div>
+      </div>
+    )
+  }
+
+  const problem = session?.problem || null
+  const pendingInvite = problem?.pending_invite || null
+  const hintsUsed = problem?.hints_used || 0
+  const maxHints = problem?.max_hints || 2
+
+  return (
+    <div className="min-h-screen bg-[#0c1f1b] text-[#f3f5ec] flex flex-col">
+      {/* 顶部极简导航条 */}
+      <header className="border-b border-[#1d3e37] px-4 py-3 sm:px-8">
+        <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <Link
+              to="/"
+              className="rounded-xl border border-[#275148] px-3 py-1.5 text-xs text-[#b5d0c4] hover:bg-[#173932]"
+            >
+              ← 返回
+            </Link>
+            <div className="flex items-center gap-2">
+              <span className="text-lg font-semibold tracking-wide">下一笔</span>
+              <span className="hidden text-xs text-[#8cb0a1] sm:inline">
+                初三数学纸笔陪练 · 把下一步留给自己
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {session && !session.ended && (
+              <>
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 ${
+                    session.occluded
+                      ? 'bg-amber-900/50 text-amber-200 border border-amber-700/60'
+                      : session.camera_connected
+                        ? 'bg-[#174237] text-[#c5ebd0] border border-[#2c6b5a]'
+                        : 'bg-[#142d28] text-[#9eb9ad] border border-[#244740]'
+                  }`}
+                >
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      session.occluded
+                        ? 'bg-amber-400'
+                        : session.camera_connected
+                          ? 'bg-emerald-400'
+                          : 'bg-slate-400'
+                    }`}
+                  />
+                  {session.occluded
+                    ? '手部遮挡 · 已冻结计时'
+                    : session.camera_connected
+                      ? `纸面已连接 (${session.camera_client || 'cam'})`
+                      : '未连相机 · 单机可用'}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleEndSession}
+                  className="rounded-full border border-[#2a5047] px-3 py-1 text-[#9bbab0] hover:border-rose-400/50 hover:text-rose-200"
+                >
+                  结束今晚伴学
+                </button>
+              </>
+            )}
+            {session?.sleep_guard_active && (
+              <span className="rounded-full border border-amber-600/50 bg-amber-950/60 px-3 py-1 text-amber-200">
+                🌙 睡眠守护中（单题上限 {problem?.effective_late_min || 9} 分）
+              </span>
+            )}
+            {config && (
+              <span className="hidden rounded-full border border-[#234840] bg-[#122b26] px-3 py-1 text-[#8db2a2] md:inline">
+                视觉:{config.vision_configured ? config.vision_model : '未配'} · 解题:
+                {config.solver_configured ? config.solver_model : '未配'}
+              </span>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-6 px-4 py-6 sm:px-8">
+        {error && (
+          <div className="rounded-2xl border border-rose-500/40 bg-rose-950/50 px-4 py-3 text-sm text-rose-200 flex items-center justify-between">
+            <span>{error}</span>
+            <button type="button" onClick={() => setError(null)} className="text-xs underline">
+              关闭
+            </button>
+          </div>
+        )}
+        {statusNotice && (
+          <div className="rounded-2xl border border-emerald-500/30 bg-emerald-950/40 px-4 py-2.5 text-center text-sm text-emerald-200">
+            {statusNotice}
+          </div>
+        )}
+
+        {/* 场景 A: 尚未开题 -> 极简开题与双机配对面板 */}
+        {!problem && (
+          <div className="grid gap-5 lg:grid-cols-5">
+            <section className="lg:col-span-3 rounded-3xl border border-[#21473f] bg-[#122d27] p-6 sm:p-8 space-y-6">
+              <div>
+                <p className="text-xs uppercase tracking-[0.18em] text-[#89b5a2]">难题陪练模式</p>
+                <h1 className="mt-2 text-2xl font-semibold text-[#f5f6ee]">
+                  挑一道想认真啃的数学题
+                </h1>
+                <p className="mt-1.5 text-sm text-[#9dbab0]">
+                  普通基础题照常写就好。遇到几何综合或二次函数难题再开陪练，一次最多给 2 句短问句，绝不剧透答案。
+                </p>
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label className="block space-y-1.5 text-sm">
+                  <span className="text-[#a8c5b8]">题号（可空）</span>
+                  <input
+                    type="text"
+                    value={problemLabel}
+                    onChange={(e) => setProblemLabel(e.target.value)}
+                    placeholder="例如 第 22 题"
+                    maxLength={24}
+                    className="w-full min-h-12 rounded-2xl border border-[#2a544b] bg-[#0e231f] px-4 text-[#f3f5ec] placeholder-[#5f8276] focus:border-[#78b89b] focus:outline-none"
+                  />
+                </label>
+
+                <div className="space-y-1.5 text-sm">
+                  <span className="text-[#a8c5b8]">时间节奏</span>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPreset('standard')}
+                      className={`min-h-12 rounded-2xl border px-3 text-sm font-medium transition ${
+                        preset === 'standard'
+                          ? 'border-[#b9e6b2] bg-[#daf1ce] text-[#11392e]'
+                          : 'border-[#2a544b] bg-[#0e231f] text-[#b9d3c7]'
+                      }`}
+                    >
+                      常规 4/10分
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreset('challenge')}
+                      className={`min-h-12 rounded-2xl border px-3 text-sm font-medium transition ${
+                        preset === 'challenge'
+                          ? 'border-[#b9e6b2] bg-[#daf1ce] text-[#11392e]'
+                          : 'border-[#2a544b] bg-[#0e231f] text-[#b9d3c7]'
+                      }`}
+                    >
+                      压轴 6/14分
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#1f413a] bg-[#0f2521] px-4 py-3 text-xs text-[#a8c5b8]">
+                <div className="flex items-center gap-2">
+                  <span>实验模式:</span>
+                  <button
+                    type="button"
+                    onClick={() => setExperimentMode('A_timer')}
+                    className={`rounded-xl px-2.5 py-1 ${
+                      experimentMode === 'A_timer' ? 'bg-[#225849] text-white' : 'hover:bg-[#193b33]'
+                    }`}
+                  >
+                    A 固定时间
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExperimentMode('B_vision')}
+                    className={`rounded-xl px-2.5 py-1 ${
+                      experimentMode === 'B_vision' ? 'bg-[#225849] text-white' : 'hover:bg-[#193b33]'
+                    }`}
+                  >
+                    B 纸面进度
+                  </button>
+                </div>
+                <label className="inline-flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={sleepGuard}
+                    onChange={(e) => setSleepGuard(e.target.checked)}
+                    className="accent-emerald-400"
+                  />
+                  <span>22:00 后收紧止损</span>
+                </label>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleStartProblem}
+                className="w-full min-h-14 rounded-2xl bg-[#daf1ce] text-base font-semibold text-[#11392e] transition hover:bg-[#c8e8ba]"
+              >
+                开始这一题
+              </button>
+            </section>
+
+            {/* 右侧: iPhone 17 Pro Max 扫码/配对码一键配对卡 */}
+            <aside className="lg:col-span-2 rounded-3xl border border-[#21473f] bg-[#102823] p-6 flex flex-col justify-between gap-5">
+              <div className="space-y-3">
+                <p className="text-xs uppercase tracking-[0.18em] text-[#89b5a2]">iPhone 观察眼配对</p>
+                {!session || session.ended ? (
+                  <>
+                    <p className="text-sm leading-relaxed text-[#a8c5b8]">
+                      开启双机会话后生成一次性配对二维码与 6 位码。iPhone 17 Pro Max 扫码即可免登录接入，结束即作废。
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleOpenSession}
+                      className="min-h-11 rounded-2xl border border-[#32685b] bg-[#184138] px-4 text-sm font-medium text-[#e4f3e9] hover:bg-[#205448]"
+                    >
+                      生成 iPhone 配对码
+                    </button>
+                  </>
+                ) : session.camera_connected ? (
+                  <div className="rounded-2xl border border-emerald-500/30 bg-emerald-950/30 p-4 space-y-2">
+                    <div className="text-sm font-semibold text-emerald-200">
+                      ✓ iPhone 俯拍已就绪
+                    </div>
+                    <p className="text-xs text-[#a5c5b8]">
+                      在 iPhone 上点「定格干净原题」即可后台识题并预解；写草稿后系统会自动预热草稿分析，求助秒回。
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void api.refreshDeskPairCode(session.session_id).then(setSession)}
+                      className="text-xs text-[#8fd4b6] underline"
+                    >
+                      重新生成配对码
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-3 text-center">
+                    {pairUrl && <QrCodeSvg value={pairUrl} size={140} />}
+                    <div className="rounded-2xl border border-[#2c5e52] bg-[#0b1d19] py-2.5 px-4">
+                      <div className="text-[11px] text-[#8db2a2]">iPhone 扫码或输入 6 位一次性配对码</div>
+                      <div className="mt-0.5 font-mono text-2xl font-bold tracking-[0.26em] text-[#daf1ce]">
+                        {session.pair_code || '------'}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={handleCopyPair}
+                        className="flex-1 min-h-10 rounded-xl border border-[#2d5d51] bg-[#163830] px-3 text-xs text-[#dff0e5]"
+                      >
+                        {copiedPair ? '已复制链接 ✓' : '复制相机链接'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void api.refreshDeskPairCode(session.session_id).then(setSession)}
+                        className="min-h-10 rounded-xl border border-[#264b43] px-3 text-xs text-[#a8c5b8]"
+                      >
+                        刷新
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="border-t border-[#1d3e37] pt-4 text-xs leading-relaxed text-[#7fa395]">
+                只拍桌面纸笔，不拍人脸，不录视频文件，不向家长端推送实时画面。按暂停或换题立刻清空内存原图。
+              </div>
+            </aside>
+          </div>
+        )}
+
+        {/* 场景 B: 做题中的 OLED 深色极简副屏大卡片 */}
+        {problem && (
+          <section
+            className={`relative flex min-h-[440px] flex-1 flex-col justify-between rounded-[32px] border p-6 sm:p-10 text-center transition-all duration-500 ${
+              pendingInvite
+                ? 'border-amber-400/70 bg-[#14352f] shadow-[0_0_50px_rgba(245,193,114,0.18)]'
+                : 'border-[#21473f] bg-[#12302a]'
+            }`}
+          >
+            {/* 卡片顶栏 */}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm text-[#a8c5b8]">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="font-semibold text-[#eaf3eb]">{problem.label}</span>
+                {problem.problem_extract?.topic_tag && (
+                  <span className="rounded-full bg-[#1a433a] px-2.5 py-0.5 text-xs text-[#c7e6d5]">
+                    {problem.problem_extract.topic_tag}
+                  </span>
+                )}
+                {problem.blueprint_status === 'extracting' && (
+                  <span className="animate-pulse text-xs text-amber-200">识题中…</span>
+                )}
+                {problem.blueprint_status === 'solving' && (
+                  <span className="animate-pulse text-xs text-emerald-200">后台预解中…</span>
+                )}
+                {problem.blueprint_status === 'ready' && (
+                  <span className="text-xs text-emerald-300">
+                    ● 预解就绪{problem.draft_analysis_warm ? ' · 草稿已预热' : ''}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowClock((v) => !v)}
+                  className="rounded-xl border border-[#2a544b] px-3 py-1.5 font-mono text-xs text-[#cde2d7] hover:bg-[#1a423a]"
+                >
+                  {showClock ? formatDuration(localElapsed) : '查看用时'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleTogglePause}
+                  className="rounded-xl border border-[#2a544b] px-3 py-1.5 text-xs text-[#cde2d7] hover:bg-[#1a423a]"
+                >
+                  {session?.paused ? '继续写' : '暂停'}
+                </button>
+              </div>
+            </div>
+
+            {/* 卡片中央核心区 */}
+            <div className="my-auto py-8 flex flex-col items-center justify-center">
+              {session?.paused ? (
+                <div className="space-y-3">
+                  <div className="text-xs tracking-[0.16em] text-[#9ebfb1]">已暂停 · 待处理草稿图已清空</div>
+                  <h2 className="text-2xl sm:text-3xl font-medium text-[#f4f5ec]">回来时再继续。</h2>
+                </div>
+              ) : hintLoading ? (
+                <div className="space-y-3">
+                  <div className="text-xs tracking-[0.16em] text-[#9ebfb1]">
+                    {problem.draft_analysis_warm ? '已命中草稿缓存 · 快速拟一句提示' : '正在读你的草稿 · 拟一句短问句'}
+                  </div>
+                  <h2 className="text-xl sm:text-2xl font-medium animate-pulse text-[#daf1ce]">
+                    正在轻声读你刚写的一步…
+                  </h2>
+                </div>
+              ) : showCorrection ? (
+                /* 点「看错了」后的局部框选 + 一句话纠偏视图 */
+                <div className="w-full max-w-lg space-y-4">
+                  <div className="text-xs tracking-[0.16em] text-amber-200/90">
+                    已撤回旧提示 · 告诉我应该看哪一行
+                  </div>
+                  {problem.draft_frame_count > 0 && (
+                    <div className="space-y-1.5">
+                      <p className="text-xs text-[#a5c5b8]">轻点草稿图上的对应位置，让系统放大重读该局部：</p>
+                      <div
+                        onClick={handleTapDraftForFocus}
+                        className="relative mx-auto max-w-md cursor-crosshair overflow-hidden rounded-2xl border border-[#316356] bg-black/40"
+                      >
+                        <img
+                          src={`/api/desk/sessions/${session?.session_id}/draft-frame?rev=${problem.draft_revision}`}
+                          alt="最新草稿局部"
+                          className="w-full max-h-56 object-contain"
+                        />
+                        {focusBox && (
+                          <div
+                            style={{
+                              left: `${focusBox.x1 * 100}%`,
+                              top: `${focusBox.y1 * 100}%`,
+                              width: `${(focusBox.x2 - focusBox.x1) * 100}%`,
+                              height: `${(focusBox.y2 - focusBox.y1) * 100}%`,
+                            }}
+                            className="pointer-events-none absolute rounded-lg border-2 border-emerald-300 bg-emerald-300/15"
+                          />
+                        )}
+                      </div>
+                    </div>
+                  )}
+                  <input
+                    type="text"
+                    value={correctionNote}
+                    onChange={(e) => setCorrectionNote(e.target.value)}
+                    placeholder="可选补充：例如“这一行写的是 DB，不是 AB”"
+                    maxLength={80}
+                    className="w-full min-h-11 rounded-2xl border border-[#2c584e] bg-[#0c201c] px-4 text-sm text-[#f3f5ec] placeholder-[#68897d]"
+                  />
+                </div>
+              ) : activeHint ? (
+                <div className="max-w-xl space-y-4">
+                  <div className="text-xs tracking-[0.16em] text-[#bfe0cc]">
+                    {activeHint.action === 'clarify_reading'
+                      ? '先确认一下笔迹（不计入提示次数）'
+                      : activeHint.action === 'hold'
+                        ? '快做出来啦'
+                        : `线索 ${activeHint.hint_level || hintsUsed} / ${maxHints}`}
+                  </div>
+                  <h2 className="text-2xl sm:text-3xl font-semibold leading-relaxed text-[#f7f8f0]">
+                    {activeHint.action === 'hold' ? (
+                      '方向已经对了，最后一步留给你自己写完。'
+                    ) : (
+                      <MathText text={activeHint.question || ''} />
+                    )}
+                  </h2>
+
+                  {/* 笔迹澄清时提供一句话快速回复框 */}
+                  {activeHint.action === 'clarify_reading' && (
+                    <div className="mx-auto flex max-w-md gap-2 pt-2">
+                      <input
+                        type="text"
+                        value={clarifyReply}
+                        onChange={(e) => setClarifyReply(e.target.value)}
+                        placeholder="比如：这里写的是 DB"
+                        maxLength={60}
+                        className="flex-1 min-h-11 rounded-2xl border border-[#306356] bg-[#0c201c] px-3.5 text-sm text-[#f3f5ec]"
+                      />
+                      <button
+                        type="button"
+                        disabled={!clarifyReply.trim() || hintLoading}
+                        onClick={() => void handleRequestHint({ studentNote: clarifyReply.trim() })}
+                        className="min-h-11 rounded-2xl bg-[#daf1ce] px-4 text-xs font-semibold text-[#11392e] disabled:opacity-40"
+                      >
+                        继续看
+                      </button>
+                    </div>
+                  )}
+
+                  {/* 线索 2 可选展开: 未涂画干净原图 + 遗漏条件柔光框 (绝不画辅助线) */}
+                  {(activeHint.show_clean_diagram || activeHint.region) && problem.has_clean_frame && (
+                    <div className="pt-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowCleanOverlay((v) => !v)}
+                        className="rounded-xl border border-[#3b6e61] bg-[#184138] px-4 py-2 text-xs text-[#d8efe2]"
+                      >
+                        {showCleanOverlay ? '收起干净原图' : '对照干净原图看条件'}
+                      </button>
+                      {showCleanOverlay && (
+                        <div className="relative mx-auto mt-3 max-w-md overflow-hidden rounded-2xl border border-[#316356] bg-black/40">
+                          <img
+                            src={`/api/desk/sessions/${session?.session_id}/clean-frame?rev=${problem.draft_revision}`}
+                            alt="干净原题图"
+                            className="w-full object-contain"
+                          />
+                          {activeHint.region?.bbox && (
+                            <div
+                              title={activeHint.region.label}
+                              style={{
+                                left: `${activeHint.region.bbox[0] * 100}%`,
+                                top: `${activeHint.region.bbox[1] * 100}%`,
+                                width: `${(activeHint.region.bbox[2] - activeHint.region.bbox[0]) * 100}%`,
+                                height: `${(activeHint.region.bbox[3] - activeHint.region.bbox[1]) * 100}%`,
+                              }}
+                              className="pointer-events-none absolute rounded-lg border-2 border-amber-300 bg-amber-300/15 shadow-[0_0_16px_rgba(251,191,36,0.45)]"
+                            />
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : pendingInvite ? (
+                <div className="max-w-lg space-y-3">
+                  <div className="text-xs tracking-[0.16em] text-amber-200/90">
+                    {pendingInvite.kind === 'time_check'
+                      ? '留一点时间给后面的题'
+                      : pendingInvite.kind === 'copy_slip'
+                        ? '前面有个小细节'
+                        : '给自己选一下'}
+                  </div>
+                  <h2 className="text-2xl sm:text-3xl font-medium text-[#f7f8f0]">
+                    {pendingInvite.message}
+                  </h2>
+                  <p className="text-xs text-[#a5c5b8]">
+                    正在有思路的话直接继续写，无需理会。
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <svg
+                    viewBox="0 0 80 60"
+                    className="mx-auto h-14 w-16 opacity-80"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M10 45C24 44 23 21 40 20S63 9 65 7C66 38 49 53 25 43M22 48Q37 40 52 25"
+                      fill="none"
+                      stroke="#b8dfc4"
+                      strokeWidth="2.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  <p className="text-sm text-[#a6c4b7]">
+                    {hintsUsed >= maxHints
+                      ? '两条线索都给过啦，试着写下最想问老师的那一步。'
+                      : session?.occluded
+                        ? '手挡住了纸面，已暂停停滞判断，移开后自动恢复。'
+                        : '安静陪练中，放心在纸上推演。'}
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* 卡片底栏按钮 (克制、大触控区) */}
+            <div className="flex flex-wrap items-center justify-center gap-3">
+              {session?.paused ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleTogglePause}
+                    className="min-h-12 rounded-2xl bg-[#daf1ce] px-6 text-sm font-semibold text-[#11392e]"
+                  >
+                    继续写
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowParkModal(true)}
+                    className="min-h-12 rounded-2xl border border-[#2d584d] px-5 text-sm text-[#c4ddd1]"
+                  >
+                    先跳过
+                  </button>
+                </>
+              ) : showCorrection ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={hintLoading}
+                    onClick={() =>
+                      void handleRequestHint({
+                        focusRegion: focusBox || undefined,
+                        studentNote: correctionNote.trim() || undefined,
+                      })
+                    }
+                    className="min-h-12 rounded-2xl bg-[#daf1ce] px-6 text-sm font-semibold text-[#11392e]"
+                  >
+                    重新看这一行并给提示
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowCorrection(false)}
+                    className="min-h-12 rounded-2xl border border-[#356357] px-5 text-sm text-[#c4ddd1]"
+                  >
+                    算了，我自己想想
+                  </button>
+                </>
+              ) : activeHint ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveHint(null)
+                      setShowCleanOverlay(false)
+                    }}
+                    className="min-h-12 rounded-2xl bg-[#daf1ce] px-6 text-sm font-semibold text-[#11392e]"
+                  >
+                    我来试试
+                  </button>
+                  {activeHint.action === 'ask_question' && (
+                    <button
+                      type="button"
+                      onClick={handleMisread}
+                      className="min-h-12 rounded-2xl border border-[#356357] px-5 text-sm text-[#c4ddd1] hover:bg-[#1a433a]"
+                    >
+                      看错了
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowParkModal(true)}
+                    className="min-h-12 rounded-2xl px-4 text-sm text-[#a5c5b8] hover:bg-[#1a433a]"
+                  >
+                    先跳过
+                  </button>
+                </>
+              ) : pendingInvite ? (
+                <>
+                  {(pendingInvite.kind === 'hint_invite' || pendingInvite.kind === 'copy_slip') &&
+                    hintsUsed < maxHints && (
+                      <button
+                        type="button"
+                        onClick={() => void handleRequestHint()}
+                        className="min-h-12 rounded-2xl bg-[#daf1ce] px-6 text-sm font-semibold text-[#11392e]"
+                      >
+                        {pendingInvite.kind === 'copy_slip' ? '指一下哪一行' : '给我一点提示'}
+                      </button>
+                    )}
+                  {pendingInvite.kind === 'time_check' && (
+                    <button
+                      type="button"
+                      onClick={() => setShowParkModal(true)}
+                      className="min-h-12 rounded-2xl bg-[#daf1ce] px-6 text-sm font-semibold text-[#11392e]"
+                    >
+                      留个记号，先往下做
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleDismissInvite}
+                    className="min-h-12 rounded-2xl border border-[#356357] px-5 text-sm text-[#e4f2e8] hover:bg-[#1a433a]"
+                  >
+                    {pendingInvite.kind === 'time_check'
+                      ? '有思路，我想继续'
+                      : pendingInvite.kind === 'copy_slip'
+                        ? '我自己核对一下'
+                        : '我再想想'}
+                  </button>
+                  {pendingInvite.kind !== 'time_check' && (
+                    <button
+                      type="button"
+                      onClick={() => setShowParkModal(true)}
+                      className="min-h-12 rounded-2xl px-4 text-sm text-[#a5c5b8] hover:bg-[#1a433a]"
+                    >
+                      先跳过
+                    </button>
+                  )}
+                </>
+              ) : (
+                <>
+                  {hintsUsed < maxHints && (
+                    <button
+                      type="button"
+                      disabled={hintLoading}
+                      onClick={() => void handleRequestHint()}
+                      className="min-h-12 rounded-2xl border border-[#3c7465] bg-[#18443a] px-6 text-sm font-medium text-[#eaf5ed] hover:bg-[#20574a]"
+                    >
+                      {hintsUsed === 0 ? '我需要提示' : '试过了，再给一句'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void handleFinish(false)}
+                    className="min-h-12 rounded-2xl border border-[#2d584d] px-5 text-sm text-[#d6eae0] hover:bg-[#1a433a]"
+                  >
+                    写完了
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowParkModal(true)}
+                    className="min-h-12 rounded-2xl px-4 text-sm text-[#a5c5b8] hover:bg-[#1a433a]"
+                  >
+                    先跳过
+                  </button>
+                </>
+              )}
+            </div>
+
+            {/* 未连 iPhone 时的单机补救入口 */}
+            {!session?.camera_connected && !session?.paused && !showCorrection && (
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-4 border-t border-[#1c4038] pt-4 text-xs text-[#83a99a]">
+                <input
+                  ref={cleanFileInputRef}
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0]
+                    if (f) void handleSingleDeviceFile('clean', f)
+                    e.target.value = ''
+                  }}
+                />
+                <input
+                  ref={draftFileInputRef}
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0]
+                    if (f) void handleSingleDeviceFile('draft', f)
+                    e.target.value = ''
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => cleanFileInputRef.current?.click()}
+                  className="underline hover:text-[#cde6d8]"
+                >
+                  {problem.has_clean_frame ? '重拍干净原题' : '单机拍原题(T0预解)'}
+                </button>
+                {hintsUsed < maxHints && (
+                  <button
+                    type="button"
+                    onClick={() => draftFileInputRef.current?.click()}
+                    className="underline hover:text-[#cde6d8]"
+                  >
+                    单机拍当前草稿求助
+                  </button>
+                )}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* 体面止损弹窗: 写一句 "我已知道___, 还没弄懂___" 再跳过 */}
+        {showParkModal && problem && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+            <div className="w-full max-w-lg rounded-3xl border border-[#2c5e52] bg-[#122e28] p-6 sm:p-7 space-y-4 text-left">
+              <div>
+                <div className="text-xs uppercase tracking-[0.16em] text-[#8db8a6]">体面收笔 · 留到回看</div>
+                <h3 className="mt-1 text-xl font-semibold text-[#f5f6ee]">在纸上或这里留一句</h3>
+                <p className="mt-1 text-xs text-[#a5c5b8]">
+                  记录下卡在哪一步，明天盖住旧稿独立写第一步，或带着这句话直接问老师。
+                </p>
+              </div>
+              <div className="space-y-3 text-sm">
+                <label className="block space-y-1">
+                  <span className="text-[#b3cfc3]">我已知道…</span>
+                  <input
+                    type="text"
+                    value={parkKnown}
+                    onChange={(e) => setParkKnown(e.target.value)}
+                    placeholder="例如：两个三角形相似 / 已经配完方"
+                    className="w-full min-h-11 rounded-2xl border border-[#2c584e] bg-[#0c201c] px-3.5 text-[#f3f5ec]"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-[#b3cfc3]">还没弄懂…</span>
+                  <input
+                    type="text"
+                    value={parkStuck}
+                    onChange={(e) => setParkStuck(e.target.value)}
+                    placeholder="例如：怎样用上梯形面积 / 怎么用取值范围"
+                    className="w-full min-h-11 rounded-2xl border border-[#2c584e] bg-[#0c201c] px-3.5 text-[#f3f5ec]"
+                  />
+                </label>
+                <label className="flex items-center gap-2.5 pt-1 text-xs text-[#cde2d7]">
+                  <input
+                    type="checkbox"
+                    checked={saveToMistakes}
+                    onChange={(e) => setSaveToMistakes(e.target.checked)}
+                    className="accent-emerald-400"
+                  />
+                  <span>同时收入错题本（不写入答案，留给明早独立突破）</span>
+                </label>
+              </div>
+              <div className="flex justify-end gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowParkModal(false)}
+                  className="min-h-11 rounded-2xl border border-[#2b544b] px-4 text-sm text-[#b9d3c7]"
+                >
+                  返回继续
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleFinish(true)}
+                  className="min-h-11 rounded-2xl bg-[#daf1ce] px-5 text-sm font-semibold text-[#11392e]"
+                >
+                  留好记号，做下一题
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 最近 14 天陪练、A/B 家庭实验统计与次日迁移复查 */}
+        {!problem && logs.length > 0 && (
+          <section className="rounded-3xl border border-[#1d3e37] bg-[#102621] p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-[#e6f0e9]">近 14 天陪练与次日复查</h2>
+                <span className="text-xs text-[#82a697]">
+                  次日盖住旧稿，检验能否独立写出第一步
+                </span>
+              </div>
+              {stats && stats.overall.count > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowStats((v) => !v)}
+                  className="rounded-xl border border-[#2a544b] px-3 py-1.5 text-xs text-[#b7d6c8] hover:bg-[#173a32]"
+                >
+                  {showStats ? '收起 A/B 对照' : '查看两周 A/B 对照'}
+                </button>
+              )}
+            </div>
+
+            {showStats && stats && (
+              <div className="grid gap-3 sm:grid-cols-2 rounded-2xl border border-[#1f443c] bg-[#0d201c] p-4 text-xs">
+                {[
+                  { title: 'A 组 · 固定时间轻提醒', bucket: stats.A_timer },
+                  { title: 'B 组 · 纸面进度感知', bucket: stats.B_vision },
+                ].map(({ title, bucket }) => (
+                  <div key={title} className="space-y-1.5 rounded-xl bg-[#122b26] p-3">
+                    <div className="font-semibold text-[#dceee3]">{title}</div>
+                    {bucket.count === 0 ? (
+                      <div className="text-[#789b8d]">暂无记录</div>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-1 text-[#a5c5b8]">
+                        <span>题数：{bucket.count}</span>
+                        <span>均耗：{formatDuration(bucket.avg_duration_sec)}</span>
+                        <span>最长：{formatDuration(bucket.max_duration_sec)}</span>
+                        <span>均提示：{bucket.avg_hints} 条</span>
+                        <span>认错撤回：{bucket.misread_total} 次</span>
+                        <span>
+                          次日通过：
+                          {bucket.transfer_pass_rate !== null
+                            ? `${Math.round(bucket.transfer_pass_rate * 100)}%`
+                            : '待测'}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="divide-y divide-[#1b3a33]">
+              {logs.slice(0, 10).map((item) => (
+                <div
+                  key={item.id}
+                  className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm"
+                >
+                  <div className="space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-medium text-[#eef4ec]">{item.problem_label}</span>
+                      {item.topic_tag && (
+                        <span className="rounded-lg bg-[#183b33] px-2 py-0.5 text-xs text-[#a9d1be]">
+                          {item.topic_tag}
+                        </span>
+                      )}
+                      <span className="text-xs text-[#7fa395]">
+                        {item.study_date} · {item.experiment_mode === 'B_vision' ? 'B 纸面' : 'A 计时'} ·{' '}
+                        {formatDuration(item.duration_sec)} · {item.hints_count} 条提示
+                      </span>
+                    </div>
+                    {item.park_note && (
+                      <p className="text-xs text-[#b5d0c4]">{item.park_note}</p>
+                    )}
+                    {item.transfer_prompt && (
+                      <p className="text-xs text-amber-200/80">{item.transfer_prompt}</p>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5 text-xs">
+                    {item.transfer_status === 'pending' ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleTransferUpdate(item.id, 'step1_ok')}
+                          className="rounded-xl border border-[#2c5e52] px-2.5 py-1 text-[#cde6d8] hover:bg-[#194339]"
+                        >
+                          第一步独立 ✓
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleTransferUpdate(item.id, 'full_ok')}
+                          className="rounded-xl bg-[#daf1ce] px-2.5 py-1 font-medium text-[#11392e]"
+                        >
+                          整题做对 ✓
+                        </button>
+                      </>
+                    ) : (
+                      <span className="rounded-xl bg-[#183f35] px-2.5 py-1 text-[#9cd6b8]">
+                        {item.transfer_status === 'full_ok'
+                          ? '次日整题通过 ✓'
+                          : item.transfer_status === 'step1_ok'
+                            ? '次日第一步通过 ✓'
+                            : '已跳过复查'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+      </main>
+    </div>
+  )
+}

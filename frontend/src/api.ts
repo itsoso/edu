@@ -994,6 +994,130 @@ export const api = {
     request<{ inserted: number; skipped: number }>('/schedule/seed-family', {
       method: 'POST',
     }),
+
+  // 下一笔 (Desk Copilot · 初三数学双屏陪练)
+  getDeskConfig: () => request<DeskConfig>('/desk/config'),
+  createDeskSession: (payload?: {
+    experiment_mode?: 'A_timer' | 'B_vision'
+    sleep_guard_enabled?: boolean
+    sleep_guard_hour?: number
+  }) =>
+    request<DeskSessionState>('/desk/sessions', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
+  getDeskSession: (sessionId: string) =>
+    request<DeskSessionState>(`/desk/sessions/${sessionId}`),
+  refreshDeskPairCode: (sessionId: string) =>
+    request<DeskSessionState>(`/desk/sessions/${sessionId}/pair-code`, {
+      method: 'POST',
+    }),
+  endDeskSession: (sessionId: string) =>
+    request<{ ok: boolean }>(`/desk/sessions/${sessionId}/end`, {
+      method: 'POST',
+    }),
+  startDeskProblem: (
+    sessionId: string,
+    payload: {
+      label?: string
+      preset?: 'standard' | 'challenge'
+      early_min?: number
+      late_min?: number
+    }
+  ) =>
+    request<DeskSessionState>(`/desk/sessions/${sessionId}/problem`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  pauseDeskSession: (sessionId: string, paused: boolean) =>
+    request<DeskSessionState>(`/desk/sessions/${sessionId}/pause`, {
+      method: 'POST',
+      body: JSON.stringify({ paused }),
+    }),
+  dismissDeskInvite: (sessionId: string) =>
+    request<DeskSessionState>(`/desk/sessions/${sessionId}/dismiss-invite`, {
+      method: 'POST',
+    }),
+  reportDeskMisread: (sessionId: string) =>
+    request<DeskSessionState>(`/desk/sessions/${sessionId}/misread`, {
+      method: 'POST',
+    }),
+  requestDeskHint: (payload: {
+    session_id: string
+    problem_id?: string
+    hint_level?: 1 | 2
+    request_seq: number
+    student_note?: string
+    draft_image_b64?: string
+    focus_region?: { x1: number; y1: number; x2: number; y2: number }
+  }) =>
+    request<DeskHintResponse>('/desk/hint', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  postDeskObservation: (
+    sessionId: string,
+    event: 'hand_occluded' | 'paper_moved' | 'visible' | 'new_stroke' | 'repeated_erase' | 'idle_tick',
+    cameraToken?: string
+  ) =>
+    request<{ outcome: { action: string; kind?: string; reason?: string }; state: DeskSessionState }>(
+      `/desk/sessions/${sessionId}/observe`,
+      {
+        method: 'POST',
+        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        body: JSON.stringify({ event }),
+      }
+    ),
+  finishDeskProblem: (
+    sessionId: string,
+    payload: { parked: boolean; park_note?: string; save_to_mistakes?: boolean }
+  ) =>
+    request<DeskFinishResponse>(`/desk/sessions/${sessionId}/finish-problem`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listDeskLogs: (days = 14) => request<DeskLogItem[]>(`/desk/logs?days=${days}`),
+  getDeskStats: (days = 14) => request<DeskExperimentStats>(`/desk/stats?days=${days}`),
+  updateDeskTransfer: (logId: number, transfer_status: 'pending' | 'step1_ok' | 'full_ok' | 'skipped') =>
+    request<{ ok: boolean; id: number; transfer_status: string }>(`/desk/logs/${logId}/transfer`, {
+      method: 'PATCH',
+      body: JSON.stringify({ transfer_status }),
+    }),
+  pairDeskCamera: (code: string, client = 'web') =>
+    request<DeskPairResponse>('/desk/pair', {
+      method: 'POST',
+      body: JSON.stringify({ code, client }),
+    }),
+  getDeskCameraStatus: (sessionId: string, cameraToken: string) =>
+    request<{
+      session_id: string
+      paused: boolean
+      ended: boolean
+      experiment_mode: 'A_timer' | 'B_vision'
+      problem: DeskProblemState | null
+    }>(`/desk/sessions/${sessionId}/camera-status`, {
+      headers: { 'X-Desk-Camera-Token': cameraToken },
+    }),
+  uploadDeskCleanFrame: (sessionId: string, imageB64: string, cameraToken?: string) =>
+    request<{ ok: boolean; problem_id: string; revision: number; blueprint_status: string }>(
+      `/desk/sessions/${sessionId}/clean-frame`,
+      {
+        method: 'POST',
+        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        body: JSON.stringify({ image_b64: imageB64 }),
+      }
+    ),
+  uploadDeskDraftFrame: (
+    sessionId: string,
+    imageB64: string,
+    hasNewStroke = true,
+    cameraToken?: string
+  ) =>
+    request<{ ok: boolean; revision: number }>(`/desk/sessions/${sessionId}/draft-frame`, {
+      method: 'POST',
+      headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+      body: JSON.stringify({ image_b64: imageB64, has_new_stroke: hasNewStroke }),
+    }),
 }
 
 // ---------- Coach (P6) types ----------
@@ -1298,4 +1422,156 @@ export type NextAction = {
     confidence?: string
     [key: string]: any
   } | null
+}
+
+// ---------- Desk Copilot (下一笔) types ----------
+export type DeskConfig = {
+  vision_configured: boolean
+  vision_model: string
+  solver_configured: boolean
+  solver_model: string
+  hint_model: string
+  solver_protocol: string
+}
+
+export type DeskRegion = {
+  label: string
+  bbox: [number, number, number, number]
+}
+
+export type DeskHintItem = {
+  level: number
+  question: string
+  reason_tag: string
+  region: DeskRegion | null
+  show_clean_diagram: boolean
+  source: string
+  ts: number
+}
+
+export type DeskPendingInvite = {
+  kind: 'hint_invite' | 'time_check' | 'copy_slip'
+  message: string
+  created_at: number
+}
+
+export type DeskProblemExtract = {
+  topic_tag: string
+  difficulty_tier: string
+  problem_text: string
+  given_conditions: string[]
+  target_question: string
+  condition_regions: DeskRegion[]
+  legible: boolean
+}
+
+export type DeskProblemState = {
+  problem_id: string
+  label: string
+  preset: 'standard' | 'challenge'
+  early_min: number
+  late_min: number
+  effective_late_min: number
+  elapsed_sec: number
+  has_clean_frame: boolean
+  draft_frame_count: number
+  draft_revision: number
+  draft_analysis_warm?: boolean
+  blueprint_status: 'idle' | 'extracting' | 'solving' | 'ready' | 'failed'
+  problem_extract: DeskProblemExtract | null
+  hints_given: DeskHintItem[]
+  hints_used: number
+  max_hints: number
+  misread_count: number
+  pending_invite: DeskPendingInvite | null
+  late_reminded: boolean
+}
+
+export type DeskSessionState = {
+  session_id: string
+  experiment_mode: 'A_timer' | 'B_vision'
+  sleep_guard_enabled: boolean
+  sleep_guard_hour: number
+  sleep_guard_active: boolean
+  pair_code: string | null
+  pair_code_expires_in: number
+  camera_connected: boolean
+  camera_client: string
+  paused: boolean
+  occluded: boolean
+  ended: boolean
+  problem: DeskProblemState | null
+}
+
+export type DeskHintResponse = {
+  action: 'ask_question' | 'clarify_reading' | 'hold' | 'stale_discarded' | 'limit_reached'
+  question?: string
+  region?: DeskRegion | null
+  show_clean_diagram?: boolean
+  hint_level?: number
+  hints_used?: number
+  max_hints?: number
+  revision?: number
+  source?: string
+  reason_tag?: string
+  vision_cache_hit?: boolean
+  latency_ms?: number
+}
+
+export type DeskStatsBucket = {
+  count: number
+  avg_duration_sec: number
+  max_duration_sec: number
+  avg_hints: number
+  misread_total: number
+  parked_count: number
+  transfer_checked: number
+  transfer_pass_rate: number | null
+}
+
+export type DeskExperimentStats = {
+  days: number
+  overall: DeskStatsBucket
+  A_timer: DeskStatsBucket
+  B_vision: DeskStatsBucket
+}
+
+export type DeskPairResponse = {
+  session_id: string
+  camera_token: string
+  experiment_mode: 'A_timer' | 'B_vision'
+  problem: DeskProblemState | null
+}
+
+export type DeskFinishResponse = {
+  ok: boolean
+  log_id: number
+  saved_mistake_id: number | null
+  summary: {
+    problem_label: string
+    topic_tag: string
+    duration_sec: number
+    hints_count: number
+    misread_count: number
+    parked: boolean
+    park_note: string
+    transfer_prompt: string
+  }
+}
+
+export type DeskLogItem = {
+  id: number
+  study_date: string
+  experiment_mode: 'A_timer' | 'B_vision'
+  problem_label: string
+  topic_tag: string | null
+  duration_sec: number
+  hints_count: number
+  misread_count: number
+  parked: number
+  park_note: string | null
+  transfer_prompt: string | null
+  transfer_status: 'pending' | 'step1_ok' | 'full_ok' | 'skipped'
+  saved_mistake_id: number | null
+  created_at: string
 }

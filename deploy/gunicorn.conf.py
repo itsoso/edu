@@ -7,8 +7,8 @@ import multiprocessing
 
 bind = "127.0.0.1:5060"
 workers = max(2, multiprocessing.cpu_count() // 2 + 1)
-worker_class = "sync"
-threads = 2
+worker_class = "gthread"
+threads = 4
 timeout = 60
 keepalive = 5
 accesslog = "-"       # stdout (supervisor/systemd 捕获)

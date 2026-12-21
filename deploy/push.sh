@@ -44,7 +44,9 @@ rsync -az --delete \
     --exclude='backend/data/*.db-shm' \
     --exclude='backend/data/.secret_key' \
     --exclude='backend/data/.env' \
+    --exclude='backend/data/.env.*' \
     --exclude='backend/data/uploads/' \
+    --exclude='releases/' \
     --exclude='__pycache__' \
     --exclude='*.pyc' \
     --exclude='frontend/dist' \
