@@ -1010,7 +1010,10 @@ export const api = {
     }),
   getDeskSession: (sessionId: string) =>
     request<DeskSessionState>(`/desk/sessions/${sessionId}`),
-  sendDeskCameraCommand: (sessionId: string, action: 'capture_clean' | 'capture_draft') =>
+  sendDeskCameraCommand: (
+    sessionId: string,
+    action: 'capture_clean' | 'capture_draft' | 'capture_preview'
+  ) =>
     request<{ ok: boolean; command: DeskCameraCommand }>(
       `/desk/sessions/${sessionId}/camera-command`,
       {
@@ -1018,6 +1021,14 @@ export const api = {
         body: JSON.stringify({ action }),
       }
     ),
+  updateDeskCameraSettings: (
+    sessionId: string,
+    payload: Partial<DeskCameraSettings> & { trigger_preview?: boolean }
+  ) =>
+    request<DeskSessionState>(`/desk/sessions/${sessionId}/camera-settings`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   refreshDeskPairCode: (sessionId: string) =>
     request<DeskSessionState>(`/desk/sessions/${sessionId}/pair-code`, {
       method: 'POST',
@@ -1105,11 +1116,21 @@ export const api = {
       ended: boolean
       experiment_mode: 'A_timer' | 'B_vision'
       problem: DeskProblemState | null
+      camera_settings?: DeskCameraSettings
       pending_command?: DeskCameraCommand | null
     }>(
       `/desk/sessions/${sessionId}/camera-status${ackCmdId ? `?ack_cmd_id=${encodeURIComponent(ackCmdId)}` : ''}`,
       {
         headers: { 'X-Desk-Camera-Token': cameraToken },
+      }
+    ),
+  uploadDeskPreviewFrame: (sessionId: string, imageB64: string, cameraToken?: string) =>
+    request<{ ok: boolean; preview_revision: number }>(
+      `/desk/sessions/${sessionId}/preview-frame`,
+      {
+        method: 'POST',
+        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        body: JSON.stringify({ image_b64: imageB64 }),
       }
     ),
   uploadDeskCleanFrame: (sessionId: string, imageB64: string, cameraToken?: string) =>
@@ -1503,8 +1524,14 @@ export type DeskProblemState = {
 
 export type DeskCameraCommand = {
   id: string
-  action: 'capture_clean' | 'capture_draft'
+  action: 'capture_clean' | 'capture_draft' | 'capture_preview'
   ts: number
+}
+
+export type DeskCameraSettings = {
+  zoom: 1 | 1.5 | 2
+  rotation: 0 | 90 | 180 | 270
+  dim_screen: boolean
 }
 
 export type DeskSessionState = {
@@ -1518,6 +1545,9 @@ export type DeskSessionState = {
   camera_connected: boolean
   camera_client: string
   camera_last_seen_age_sec?: number | null
+  camera_settings?: DeskCameraSettings
+  has_preview_frame?: boolean
+  preview_revision?: number
   pending_camera_cmd?: DeskCameraCommand | null
   paused: boolean
   occluded: boolean

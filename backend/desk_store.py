@@ -193,6 +193,11 @@ class DeskSession:
     camera_connected: bool = False
     camera_last_seen: float = 0.0
     camera_client: str = ""
+    camera_settings: dict[str, Any] = field(
+        default_factory=lambda: {"zoom": 1, "rotation": 0, "dim_screen": False}
+    )
+    has_preview_frame: bool = False
+    preview_revision: int = 0
     pending_camera_cmd: dict[str, Any] | None = None
 
     paused: bool = False
@@ -218,6 +223,9 @@ class DeskSession:
             "camera_connected": self.camera_connected,
             "camera_last_seen": self.camera_last_seen,
             "camera_client": self.camera_client,
+            "camera_settings": dict(self.camera_settings),
+            "has_preview_frame": self.has_preview_frame,
+            "preview_revision": self.preview_revision,
             "pending_camera_cmd": self.pending_camera_cmd,
             "paused": self.paused,
             "occluded": self.occluded,
@@ -324,6 +332,9 @@ class DeskSession:
             "camera_connected": self.camera_connected,
             "camera_client": self.camera_client,
             "camera_last_seen_age_sec": last_seen_age,
+            "camera_settings": dict(self.camera_settings),
+            "has_preview_frame": self.has_preview_frame,
+            "preview_revision": self.preview_revision,
             "pending_camera_cmd": cmd,
             "paused": self.paused,
             "occluded": self.occluded,
@@ -686,8 +697,8 @@ class DeskSessionStore:
     def issue_camera_command(
         self, session_id: str, owner_user_id: int, action: str
     ) -> dict[str, Any] | None:
-        """由 iPad 发出远程快门指令 (capture_clean / capture_draft), 供头顶 iPhone 自动执行."""
-        if action not in ("capture_clean", "capture_draft"):
+        """由 iPad 发出远程快门指令 (capture_clean / capture_draft / capture_preview), 供头顶 iPhone 自动执行."""
+        if action not in ("capture_clean", "capture_draft", "capture_preview"):
             return None
         now_ts = _now()
         with self._tx(write=True) as conn:
@@ -703,6 +714,79 @@ class DeskSessionStore:
             s.updated_at = now_ts
             self._save(conn, s, "camera_cmd_issued")
             return cmd
+
+    def update_camera_settings(
+        self,
+        session_id: str,
+        owner_user_id: int,
+        zoom: Any = None,
+        rotation: Any = None,
+        dim_screen: Any = None,
+        trigger_preview: bool = False,
+    ) -> DeskSession | None:
+        """从 iPad 远程调整头顶 iPhone 变焦/旋转/防发热罩, 可选顺手拍一张零成本取景预览."""
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended:
+                return None
+            cfg = dict(s.camera_settings or {"zoom": 1, "rotation": 0, "dim_screen": False})
+            if zoom is not None:
+                try:
+                    z = float(zoom)
+                except (TypeError, ValueError):
+                    z = 1.0
+                cfg["zoom"] = 2 if z >= 1.8 else (1.5 if z >= 1.25 else 1)
+            if rotation is not None:
+                try:
+                    rot = int(rotation) % 360
+                except (TypeError, ValueError):
+                    rot = 0
+                cfg["rotation"] = rot if rot in (0, 90, 180, 270) else 0
+            if dim_screen is not None:
+                cfg["dim_screen"] = bool(dim_screen)
+            s.camera_settings = cfg
+            if trigger_preview and not s.paused:
+                s.pending_camera_cmd = {
+                    "id": f"cmd_{secrets.token_hex(4)}",
+                    "action": "capture_preview",
+                    "ts": now_ts,
+                }
+            s.updated_at = now_ts
+            self._save(conn, s, "camera_settings_updated")
+            return s
+
+    def set_preview_frame(self, session: DeskSession | str, image_bytes: bytes) -> int | None:
+        """保存单张纯内存取景校准图 (/dev/shm, 不触发任何模型调用, 开题/暂停/结束即清)."""
+        now_ts = _now()
+        sid = self._sid(session)
+        with self._tx(write=True) as conn:
+            s = self._load(conn, sid)
+            if not s or s.ended or s.paused:
+                return None
+            conn.execute("DELETE FROM desk_frames WHERE session_id = ? AND kind = 'preview'", (sid,))
+            conn.execute(
+                "INSERT INTO desk_frames (session_id, problem_id, kind, seq, data) VALUES (?, '__preview__', 'preview', 1, ?)",
+                (sid, sqlite3.Binary(image_bytes)),
+            )
+            s.has_preview_frame = True
+            s.preview_revision += 1
+            if s.pending_camera_cmd and s.pending_camera_cmd.get("action") == "capture_preview":
+                s.pending_camera_cmd = None
+            s.updated_at = now_ts
+            self._save(conn, s, "preview_frame_ready")
+            return s.preview_revision
+
+    def get_preview_frame_bytes(self, session_id: str, owner_user_id: int) -> bytes | None:
+        with self._tx(write=False) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended or s.paused:
+                return None
+            row = conn.execute(
+                "SELECT data FROM desk_frames WHERE session_id = ? AND kind = 'preview' ORDER BY seq DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            return bytes(row["data"]) if row else None
 
     def get_pending_camera_command(self, session_id: str, ack_cmd_id: str | None = None) -> dict[str, Any] | None:
         now_ts = _now()
@@ -752,6 +836,7 @@ class DeskSessionStore:
         s.camera_connected = False
         s.camera_token = None
         s.pending_camera_cmd = None
+        s.has_preview_frame = False
         s.pair_code = ""
         s.pair_code_expires_at = 0.0
         if s.problem:
@@ -784,6 +869,7 @@ class DeskSessionStore:
             if not s or s.owner_user_id != owner_user_id or s.ended:
                 return None
             conn.execute("DELETE FROM desk_frames WHERE session_id = ?", (session_id,))
+            s.has_preview_frame = False
             s.problem_seq += 1
             chosen_preset = preset if preset in PRESET_MINUTES else "standard"
             def_early, def_late = PRESET_MINUTES[chosen_preset]
@@ -814,12 +900,14 @@ class DeskSessionStore:
                 return None
             s.sync_clock(now_ts)
             s.paused = bool(paused)
+            if s.paused:
+                conn.execute(
+                    "DELETE FROM desk_frames WHERE session_id = ? AND kind IN ('draft', 'preview')",
+                    (session_id,),
+                )
+                s.has_preview_frame = False
             if s.problem:
                 if s.paused:
-                    conn.execute(
-                        "DELETE FROM desk_frames WHERE session_id = ? AND kind = 'draft'",
-                        (session_id,),
-                    )
                     s.problem.draft_frame_count = 0
                     s.problem.last_draft_analysis = None
                     s.problem.cached_draft_revision = -1

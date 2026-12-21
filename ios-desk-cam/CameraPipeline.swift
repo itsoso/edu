@@ -30,6 +30,10 @@ final class CameraPipeline: NSObject, ObservableObject {
     private var currentProblemId: String?
     private var lastHandledCommandId: String?
 
+    // 以下状态严格限定在 sessionQueue 内读写，避免与 MainActor 并发竞争
+    private var sessionPaused: Bool = false
+    private var sessionEnded: Bool = false
+    private var sessionHandOccluded: Bool = false
     private var lastSampleTime: TimeInterval = 0
     private var lastIdleTickTime: TimeInterval = 0
     private var prevGridLuma: [Float]?
@@ -39,6 +43,7 @@ final class CameraPipeline: NSObject, ObservableObject {
     private var stableSeconds: Int = 0
     private var pendingDraftSync: Bool = false
     private var pendingPhotoContinuation: CheckedContinuation<Data?, Never>?
+    private var pendingPhotoToken: UUID?
 
     func configure(api: DeskAPIClient, sessionId: String, token: String) {
         self.api = api
@@ -46,6 +51,11 @@ final class CameraPipeline: NSObject, ObservableObject {
         self.cameraToken = token
         self.isRemoteEnded = false
         self.isRemotePaused = false
+        sessionQueue.async { [weak self] in
+            self?.sessionEnded = false
+            self?.sessionPaused = false
+            self?.sessionHandOccluded = false
+        }
         setupNotifications()
         startSession()
         startStatusPolling()
@@ -56,8 +66,28 @@ final class CameraPipeline: NSObject, ObservableObject {
         statusPollTask = nil
         NotificationCenter.default.removeObserver(self)
         sessionQueue.async { [weak self] in
-            self?.captureSession.stopRunning()
+            guard let self else { return }
+            self.sessionEnded = true
+            self.cancelPendingPhotoOnQueue()
+            self.captureSession.stopRunning()
         }
+    }
+
+    private func cancelPendingPhotoOnQueue() {
+        if let cont = self.pendingPhotoContinuation {
+            self.pendingPhotoContinuation = nil
+            self.pendingPhotoToken = nil
+            cont.resume(returning: nil)
+        }
+    }
+
+    private func resetDiffStateOnQueue() {
+        self.prevGridLuma = nil
+        self.prevSettledBlocks = nil
+        self.darkenedBlockTs.removeAll()
+        self.eraseHistory.removeAll()
+        self.stableSeconds = 0
+        self.pendingDraftSync = false
     }
 
     /// 每 2.5 秒轮询 iPad 会话状态与远程快门指令: 换题重置、远程拍原题/草稿、暂停静默、结束自动停流
@@ -78,17 +108,21 @@ final class CameraPipeline: NSObject, ObservableObject {
                         self.stop()
                         return
                     }
+                    let problemChanged = (st.problem?.problem_id != nil && st.problem?.problem_id != self.currentProblemId)
+                    self.sessionQueue.async { [weak self] in
+                        guard let self else { return }
+                        self.sessionPaused = st.paused
+                        if problemChanged {
+                            self.resetDiffStateOnQueue()
+                        }
+                    }
                     await MainActor.run {
                         self.isRemotePaused = st.paused
                         self.activeProblemLabel = st.problem?.label ?? ""
-                        if let pid = st.problem?.problem_id, pid != self.currentProblemId {
+                        if problemChanged, let pid = st.problem?.problem_id {
                             self.currentProblemId = pid
                             self.cleanLocked = st.problem?.has_clean_frame ?? false
                             self.draftSyncCount = st.problem?.draft_frame_count ?? 0
-                            self.prevGridLuma = nil
-                            self.prevSettledBlocks = nil
-                            self.darkenedBlockTs.removeAll()
-                            self.eraseHistory.removeAll()
                             self.statusText = "已切换到 \(st.problem?.label ?? "新题") · 可在 iPad 远程拍原题"
                         }
                     }
@@ -99,6 +133,8 @@ final class CameraPipeline: NSObject, ObservableObject {
                             await self.captureCleanProblemFrame()
                         } else if cmd.action == "capture_draft" {
                             await self.captureDraftNow(hasNewStroke: false)
+                        } else if cmd.action == "capture_preview" {
+                            await self.capturePreviewNow()
                         }
                     }
                 } catch DeskAPIError.httpStatus(401, _) {
@@ -127,7 +163,7 @@ final class CameraPipeline: NSObject, ObservableObject {
         let deskewed = deskewPaperIfDetected(rawJPEG) ?? rawJPEG
         do {
             _ = try await api.uploadCleanFrame(sessionId: sid, token: tok, jpegData: deskewed)
-            prevGridLuma = nil
+            sessionQueue.async { [weak self] in self?.resetDiffStateOnQueue() }
             await MainActor.run {
                 self.cleanLocked = true
                 self.draftSyncCount = 0
@@ -136,6 +172,15 @@ final class CameraPipeline: NSObject, ObservableObject {
         } catch {
             await MainActor.run { self.statusText = "原题上传失败：\(error.localizedDescription)" }
         }
+    }
+
+    /// 远程取景校准预览帧（零 AI 费用）
+    func capturePreviewNow() async {
+        guard !isRemotePaused && !isRemoteEnded else { return }
+        guard let api, let sid = deskSessionId, let tok = cameraToken else { return }
+        guard let rawJPEG = await captureStillJPEG() else { return }
+        _ = try? await api.uploadPreviewFrame(sessionId: sid, token: tok, jpegData: rawJPEG)
+        await MainActor.run { self.statusText = "✓ 取景预览已回传 iPad" }
     }
 
     /// 手动或自动同步一张草稿帧
@@ -210,6 +255,9 @@ final class CameraPipeline: NSObject, ObservableObject {
     }
 
     @objc private func handleInterrupted() {
+        sessionQueue.async { [weak self] in
+            self?.cancelPendingPhotoOnQueue()
+        }
         DispatchQueue.main.async {
             self.isInterrupted = true
             self.statusText = "相机被来电或后台中断 · 已冻结判断"
@@ -234,7 +282,14 @@ final class CameraPipeline: NSObject, ObservableObject {
                     cont.resume(returning: nil)
                     return
                 }
+                let token = UUID()
                 self.pendingPhotoContinuation = cont
+                self.pendingPhotoToken = token
+                // 5 秒超时兜底，避免底层 delegate 未回调导致 continuation 永久占用
+                self.sessionQueue.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+                    guard let self, self.pendingPhotoToken == token else { return }
+                    self.cancelPendingPhotoOnQueue()
+                }
                 let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
                 self.photoOutput.capturePhoto(with: settings, delegate: self)
             }
@@ -338,8 +393,12 @@ final class CameraPipeline: NSObject, ObservableObject {
 extension CameraPipeline: AVCapturePhotoCaptureDelegate {
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         let data = (error == nil) ? photo.fileDataRepresentation() : nil
-        pendingPhotoContinuation?.resume(returning: data)
-        pendingPhotoContinuation = nil
+        sessionQueue.async { [weak self] in
+            guard let self, let cont = self.pendingPhotoContinuation else { return }
+            self.pendingPhotoContinuation = nil
+            self.pendingPhotoToken = nil
+            cont.resume(returning: data)
+        }
     }
 }
 
@@ -349,7 +408,7 @@ extension CameraPipeline: AVCaptureVideoDataOutputSampleBufferDelegate {
         guard now - lastSampleTime >= 1.0 else { return }
         lastSampleTime = now
 
-        guard !isRemotePaused && !isRemoteEnded,
+        guard !sessionPaused && !sessionEnded,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
               let api, let sid = deskSessionId, let tok = cameraToken else { return }
 
@@ -363,7 +422,8 @@ extension CameraPipeline: AVCaptureVideoDataOutputSampleBufferDelegate {
         if handVisible {
             stableSeconds = 0
             pendingDraftSync = true
-            if !isHandOccluded {
+            if !sessionHandOccluded {
+                sessionHandOccluded = true
                 DispatchQueue.main.async {
                     self.isHandOccluded = true
                     self.statusText = "检测到手部遮挡 · 已冻结停滞判断"
@@ -389,7 +449,8 @@ extension CameraPipeline: AVCaptureVideoDataOutputSampleBufferDelegate {
                 pendingDraftSync = true
             } else {
                 stableSeconds += 1
-                if isHandOccluded && stableSeconds >= 2 {
+                if sessionHandOccluded && stableSeconds >= 2 {
+                    sessionHandOccluded = false
                     DispatchQueue.main.async {
                         self.isHandOccluded = false
                         self.statusText = "纸面清晰 · 观察中"
@@ -413,7 +474,7 @@ extension CameraPipeline: AVCaptureVideoDataOutputSampleBufferDelegate {
         }
         prevGridLuma = grid
 
-        if now - lastIdleTickTime >= 15.0 && !isHandOccluded {
+        if now - lastIdleTickTime >= 15.0 && !sessionHandOccluded {
             lastIdleTickTime = now
             Task { await api.sendObservation(sessionId: sid, token: tok, event: "idle_tick") }
         }

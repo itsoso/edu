@@ -166,6 +166,9 @@ export default function DeskCamera() {
   const cameraStartingRef = useRef(false)
   const cleanLockInFlightRef = useRef(false)
   const draftInFlightRef = useRef(false)
+  const previewInFlightRef = useRef(false)
+  const wakeLockGenRef = useRef(0)
+  const lastRemoteSettingsKeyRef = useRef<string>('1:0:false')
 
   useEffect(() => {
     mountedRef.current = true
@@ -190,6 +193,7 @@ export default function DeskCamera() {
   }, [zoom, rotation])
 
   const releaseWakeLock = useCallback(() => {
+    wakeLockGenRef.current += 1
     if (wakeLockRef.current) {
       void wakeLockRef.current.release?.().catch(() => {})
       wakeLockRef.current = null
@@ -200,8 +204,16 @@ export default function DeskCamera() {
   const requestWakeLock = useCallback(async () => {
     const wl = (navigator as any)?.wakeLock
     if (!wl?.request || document.visibilityState !== 'visible') return
+    const gen = ++wakeLockGenRef.current
     try {
       const sentinel = await wl.request('screen')
+      if (gen !== wakeLockGenRef.current || !mountedRef.current || remoteEndedRef.current) {
+        void sentinel.release?.().catch(() => {})
+        return
+      }
+      if (wakeLockRef.current && wakeLockRef.current !== sentinel) {
+        void wakeLockRef.current.release?.().catch(() => {})
+      }
       wakeLockRef.current = sentinel
       setWakeLocked(true)
       sentinel.addEventListener?.('release', () => {
@@ -211,7 +223,7 @@ export default function DeskCamera() {
         }
       })
     } catch {
-      setWakeLocked(false)
+      if (mountedRef.current) setWakeLocked(false)
     }
   }, [])
 
@@ -403,14 +415,31 @@ export default function DeskCamera() {
     [paired, cameraReady, remotePaused, remoteEnded, captureFrameDataUrl]
   )
 
+  const handleSendPreviewFrame = useCallback(async () => {
+    if (!paired || !cameraReady || remotePaused || remoteEnded || previewInFlightRef.current) return
+    const dataUrl = captureFrameDataUrl(1200, 0.78)
+    if (!dataUrl) return
+    previewInFlightRef.current = true
+    try {
+      await api.uploadDeskPreviewFrame(paired.sessionId, dataUrl, paired.cameraToken)
+      setStatusText(`✓ 取景校准图已回传 iPad (${zoomRef.current}× · ${rotationRef.current}°)`)
+    } catch {
+      /* 忽略临时网络抖动 */
+    } finally {
+      previewInFlightRef.current = false
+    }
+  }, [paired, cameraReady, remotePaused, remoteEnded, captureFrameDataUrl])
+
   const lockCleanRef = useRef(handleLockCleanFrame)
   const sendDraftRef = useRef(handleSendDraftNow)
+  const sendPreviewRef = useRef(handleSendPreviewFrame)
   useEffect(() => {
     lockCleanRef.current = handleLockCleanFrame
     sendDraftRef.current = handleSendDraftNow
-  }, [handleLockCleanFrame, handleSendDraftNow])
+    sendPreviewRef.current = handleSendPreviewFrame
+  }, [handleLockCleanFrame, handleSendDraftNow, handleSendPreviewFrame])
 
-  // 每 2.5 秒同步 iPad 会话生命周期 + 执行远程快门指令 (回调通过 ref 读取，避免状态变化重建定时器)
+  // 每 2.5 秒同步 iPad 会话生命周期、远程机位设置与远程快门指令
   useEffect(() => {
     if (!paired || remoteEnded) return
     const poll = window.setInterval(() => {
@@ -426,6 +455,22 @@ export default function DeskCamera() {
             return
           }
           setRemotePaused(st.paused)
+          // 先同步 iPad 远程机位参数 (zoom/rotation/dim_screen)，使紧随其后的远程快门立刻用上新构图
+          if (st.camera_settings) {
+            const cs = st.camera_settings
+            const nextKey = `${cs.zoom}:${cs.rotation}:${Boolean(cs.dim_screen)}`
+            if (nextKey !== lastRemoteSettingsKeyRef.current) {
+              lastRemoteSettingsKeyRef.current = nextKey
+              const nextZoom: ZoomPreset = cs.zoom === 1.5 || cs.zoom === 2 ? cs.zoom : 1
+              const nextRot: RotationDeg =
+                cs.rotation === 90 || cs.rotation === 180 || cs.rotation === 270 ? cs.rotation : 0
+              zoomRef.current = nextZoom
+              rotationRef.current = nextRot
+              setZoom(nextZoom)
+              setRotation(nextRot)
+              setDimScreen(Boolean(cs.dim_screen))
+            }
+          }
           const pid = st.problem?.problem_id || null
           setRemoteProblemLabel(st.problem?.label || '')
           if (pid && pid !== remoteProblemIdRef.current) {
@@ -448,6 +493,9 @@ export default function DeskCamera() {
             } else if (cmd.action === 'capture_draft') {
               setStatusText('📡 收到 iPad 远程快门：正在同步草稿…')
               void sendDraftRef.current(false)
+            } else if (cmd.action === 'capture_preview') {
+              setStatusText('📡 收到 iPad 取景校准：正在回传预览图…')
+              void sendPreviewRef.current()
             }
           }
         })

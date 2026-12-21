@@ -328,4 +328,71 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       expect(screen.getByText('拍歪了，远程重拍原题')).toBeInTheDocument()
     })
   })
+
+  it('开题前支持在 iPad 远程取景校准与调节头顶 iPhone 变焦和旋转', async () => {
+    vi.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen4-max',
+      solver_configured: true,
+      solver_model: 'qwen4-max',
+      hint_model: 'qwen4-max',
+      solver_protocol: 'openai',
+    })
+    vi.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    vi.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+    })
+
+    const readySession = {
+      session_id: 'desk_calib',
+      experiment_mode: 'B_vision' as const,
+      sleep_guard_enabled: true,
+      sleep_guard_hour: 22,
+      sleep_guard_active: false,
+      pair_code: null,
+      pair_code_expires_in: 0,
+      camera_connected: true,
+      camera_client: 'web-iphone',
+      camera_settings: { zoom: 1 as const, rotation: 0 as const, dim_screen: false },
+      has_preview_frame: true,
+      preview_revision: 1,
+      paused: false,
+      occluded: false,
+      ended: false,
+      problem: null,
+    }
+    vi.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: readySession })
+    const settingsSpy = vi.spyOn(api, 'updateDeskCameraSettings').mockResolvedValue({
+      ...readySession,
+      camera_settings: { zoom: 1.5, rotation: 0, dim_screen: false },
+    })
+    const previewCmdSpy = vi.spyOn(api, 'sendDeskCameraCommand').mockResolvedValue({
+      ok: true,
+      command: { id: 'cmd_p1', action: 'capture_preview', ts: Date.now() / 1000 },
+    })
+
+    render(
+      <MemoryRouter>
+        <Desk />
+      </MemoryRouter>
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('🔭 看一眼取景')).toBeInTheDocument()
+      expect(screen.getByAltText('头顶 iPhone 实时取景校准')).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByText('🔭 看一眼取景'))
+    await waitFor(() => {
+      expect(previewCmdSpy).toHaveBeenCalledWith('desk_calib', 'capture_preview')
+    })
+
+    fireEvent.click(screen.getByText('1.5×'))
+    await waitFor(() => {
+      expect(settingsSpy).toHaveBeenCalledWith('desk_calib', { zoom: 1.5, trigger_preview: true })
+    })
+  })
 })

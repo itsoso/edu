@@ -205,15 +205,43 @@ def get_desk_session(session_id: str):
 @bp.post("/api/desk/sessions/<session_id>/camera-command")
 @student_only
 def issue_camera_command(session_id: str):
-    """由 iPad 远程触发头顶 iPhone 拍照 (capture_clean / capture_draft), 避免起身晃动灯杆."""
+    """由 iPad 远程触发头顶 iPhone 拍照 (capture_clean / capture_draft / capture_preview), 避免起身晃动灯杆."""
     payload = request.get_json(silent=True) or {}
     action = str(payload.get("action", "")).strip()
-    if action not in ("capture_clean", "capture_draft"):
+    if action not in ("capture_clean", "capture_draft", "capture_preview"):
         return jsonify({"error": "invalid_camera_action"}), 400
     cmd = desk_store.issue_camera_command(session_id, g.owner_id, action)
     if not cmd:
         return jsonify({"error": "session_not_active"}), 409
     return jsonify({"ok": True, "command": cmd})
+
+
+@bp.post("/api/desk/sessions/<session_id>/camera-settings")
+@student_only
+def update_camera_settings(session_id: str):
+    """从 iPad 远程调整头顶 iPhone 裁切变焦、画面旋转与低亮省电罩 (因为俯拍时手机屏朝向天花板)."""
+    payload = request.get_json(silent=True) or {}
+    s = desk_store.update_camera_settings(
+        session_id=session_id,
+        owner_user_id=g.owner_id,
+        zoom=payload.get("zoom"),
+        rotation=payload.get("rotation"),
+        dim_screen=payload.get("dim_screen"),
+        trigger_preview=bool(payload.get("trigger_preview", False)),
+    )
+    if not s:
+        return jsonify({"error": "session_not_found"}), 404
+    return jsonify(s.public_state())
+
+
+@bp.get("/api/desk/sessions/<session_id>/preview-frame")
+@student_only
+def get_preview_frame(session_id: str):
+    """仅限学生本人获取内存中的单张机位校准预览图 (不触发任何模型调用)."""
+    raw = desk_store.get_preview_frame_bytes(session_id, g.owner_id)
+    if not raw:
+        return jsonify({"error": "no_preview_frame"}), 404
+    return Response(raw, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @bp.post("/api/desk/sessions/<session_id>/pair-code")
@@ -386,9 +414,25 @@ def camera_status(session_id: str):
             "ended": s.ended,
             "experiment_mode": s.experiment_mode,
             "problem": s.public_problem_view(),
+            "camera_settings": dict(s.camera_settings),
             "pending_command": pending_cmd,
         }
     )
+
+
+@bp.post("/api/desk/sessions/<session_id>/preview-frame")
+def upload_preview_frame(session_id: str):
+    """上传单张机位校准预览帧 (零 AI 模型开销，纯 /dev/shm 内存，便于 iPad 端查看俯拍构图)."""
+    s, err = _resolve_camera_or_student_session(session_id)
+    if err:
+        return err
+    raw = _read_uploaded_image_bytes()
+    if not raw:
+        return jsonify({"error": "invalid_image"}), 400
+    rev = desk_store.set_preview_frame(s, raw)
+    if rev is None:
+        return jsonify({"error": "session_paused_or_ended"}), 409
+    return jsonify({"ok": True, "preview_revision": rev})
 
 
 @bp.post("/api/desk/sessions/<session_id>/clean-frame")

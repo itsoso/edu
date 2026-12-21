@@ -867,6 +867,58 @@ def test_layer_b_guard_fails_closed_and_image_pixel_bomb_blocked(client, helpers
     assert s_second.camera_last_seen == ts1
 
 
+def test_remote_camera_calibration_settings_and_ephemeral_preview_frame(client, helpers):
+    student = helpers.register_student(client, username="calib_kid")
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    pair = client.post("/api/desk/pair", json={"code": sess["pair_code"]}).get_json()
+    cam_token = pair["camera_token"]
+
+    # 1. iPad 远程调整变焦/旋转/熄屏并触发零成本预览图
+    cfg_resp = client.post(
+        f"/api/desk/sessions/{sid}/camera-settings",
+        json={"zoom": 1.5, "rotation": 180, "dim_screen": True, "trigger_preview": True},
+    )
+    assert cfg_resp.status_code == 200
+    st_body = cfg_resp.get_json()
+    assert st_body["camera_settings"] == {"zoom": 1.5, "rotation": 180, "dim_screen": True}
+    assert st_body["pending_camera_cmd"]["action"] == "capture_preview"
+
+    # 2. iPhone 相机在 camera-status 中读到新参数与 capture_preview 指令
+    cam_st = client.get(
+        f"/api/desk/sessions/{sid}/camera-status",
+        headers={"X-Desk-Camera-Token": cam_token},
+    ).get_json()
+    assert cam_st["camera_settings"] == {"zoom": 1.5, "rotation": 180, "dim_screen": True}
+    assert cam_st["pending_command"]["action"] == "capture_preview"
+
+    # 3. iPhone 上传纯内存取景预览帧 -> 清除 pending_command，学生可读、家长 403
+    up = client.post(
+        f"/api/desk/sessions/{sid}/preview-frame",
+        data={"file": (BytesIO(b"preview-jpeg-bytes"), "preview.jpg")},
+        content_type="multipart/form-data",
+        headers={"X-Desk-Camera-Token": cam_token},
+    )
+    assert up.status_code == 200
+    assert up.get_json()["preview_revision"] == 1
+
+    img = client.get(f"/api/desk/sessions/{sid}/preview-frame")
+    assert img.status_code == 200
+    assert img.data == b"preview-jpeg-bytes"
+
+    # 家长禁止查看预览帧
+    helpers.logout(client)
+    helpers.register_parent(client, student["join_code"], username="calib_parent")
+    assert client.get(f"/api/desk/sessions/{sid}/preview-frame").status_code == 403
+
+    # 切回学生开题后，校准预览帧立即从 /dev/shm 清空
+    helpers.logout(client)
+    helpers.login(client, "calib_kid", "alice1234")
+    client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 1 题"})
+    assert client.get(f"/api/desk/sessions/{sid}/preview-frame").status_code == 404
+
+
+
 
 
 

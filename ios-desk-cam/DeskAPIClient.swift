@@ -90,6 +90,15 @@ final class DeskAPIClient {
         )
     }
 
+    func uploadPreviewFrame(sessionId: String, token: String, jpegData: Data) async throws -> DeskFrameResponse {
+        try await uploadImage(
+            path: "/api/desk/sessions/\(sessionId)/preview-frame",
+            token: token,
+            jpegData: jpegData,
+            extraJSON: [:]
+        )
+    }
+
     func sendObservation(sessionId: String, token: String, event: String) async {
         guard let url = URL(string: "\(baseURL)/api/desk/sessions/\(sessionId)/observe") else { return }
         var req = URLRequest(url: url)

@@ -118,8 +118,9 @@ export default function Desk() {
     }
   }, [isStudent])
 
-  // iPad 做题期间自动保持防息屏常亮 (Screen Wake Lock), 暂停/结束自动释放
+  // iPad 做题期间自动保持防息屏常亮 (Screen Wake Lock), 带 cancelled 守卫消除异步释放竞态
   useEffect(() => {
+    let cancelled = false
     const shouldHold = Boolean(session && !session.ended && !session.paused && session.problem)
     const release = () => {
       if (wakeLockRef.current) {
@@ -129,9 +130,17 @@ export default function Desk() {
     }
     const acquire = async () => {
       const wl = (navigator as any)?.wakeLock
-      if (!wl?.request || document.visibilityState !== 'visible') return
+      if (!wl?.request || document.visibilityState !== 'visible' || cancelled) return
       try {
-        wakeLockRef.current = await wl.request('screen')
+        const sentinel = await wl.request('screen')
+        if (cancelled || !shouldHold) {
+          void sentinel.release?.().catch(() => {})
+          return
+        }
+        if (wakeLockRef.current && wakeLockRef.current !== sentinel) {
+          void wakeLockRef.current.release?.().catch(() => {})
+        }
+        wakeLockRef.current = sentinel
       } catch {
         /* 浏览器不支持或低电量模式时静默跳过 */
       }
@@ -142,12 +151,13 @@ export default function Desk() {
       release()
     }
     const onVisible = () => {
-      if (shouldHold && document.visibilityState === 'visible') {
+      if (!cancelled && shouldHold && document.visibilityState === 'visible') {
         void acquire()
       }
     }
     document.addEventListener('visibilitychange', onVisible)
     return () => {
+      cancelled = true
       document.removeEventListener('visibilitychange', onVisible)
       release()
     }
@@ -292,11 +302,13 @@ export default function Desk() {
 
   const handleEndSession = async () => {
     if (!session?.session_id) return
+    reqSeqRef.current += 1
     try {
       await api.endDeskSession(session.session_id)
       setSession(null)
       setActiveHint(null)
       setShowCleanOverlay(false)
+      setShowExtractPreview(false)
       setShowCorrection(false)
       setStatusNotice('今晚伴学已结束，内存图片已清空，iPhone 相机将自动停止')
       window.setTimeout(() => setStatusNotice(null), 4000)
@@ -337,7 +349,9 @@ export default function Desk() {
     }
   }
 
-  const handleRemoteCameraCapture = async (action: 'capture_clean' | 'capture_draft') => {
+  const handleRemoteCameraCapture = async (
+    action: 'capture_clean' | 'capture_draft' | 'capture_preview'
+  ) => {
     if (!session?.session_id || remoteShutterBusy) return
     setError(null)
     setRemoteShutterBusy(true)
@@ -346,13 +360,36 @@ export default function Desk() {
       setStatusNotice(
         action === 'capture_clean'
           ? '已通知头顶 iPhone 拍摄干净原题，请移开手保持纸面静止约 2 秒…'
-          : '已通知头顶 iPhone 同步最新草稿…'
+          : action === 'capture_preview'
+            ? '正在让头顶 iPhone 回传一张取景预览（约 2 秒）…'
+            : '已通知头顶 iPhone 同步最新草稿…'
       )
       window.setTimeout(() => setStatusNotice(null), 3500)
     } catch (e: any) {
       setError(e?.message || '远程快门指令发送失败')
     } finally {
-      window.setTimeout(() => setRemoteShutterBusy(false), 2500)
+      window.setTimeout(() => setRemoteShutterBusy(false), 2000)
+    }
+  }
+
+  const handleUpdateCameraSettings = async (
+    patch: { zoom?: 1 | 1.5 | 2; rotation?: 0 | 90 | 180 | 270; dim_screen?: boolean },
+    triggerPreview = false
+  ) => {
+    if (!session?.session_id) return
+    setError(null)
+    try {
+      const st = await api.updateDeskCameraSettings(session.session_id, {
+        ...patch,
+        trigger_preview: triggerPreview,
+      })
+      setSession(st)
+      if (triggerPreview) {
+        setStatusNotice('已调整头顶 iPhone 构图，约 2 秒后刷新取景图…')
+        window.setTimeout(() => setStatusNotice(null), 2800)
+      }
+    } catch (e: any) {
+      setError(e?.message || '远程调整相机参数失败')
     }
   }
 
@@ -396,6 +433,7 @@ export default function Desk() {
         student_note: composedNote,
         focus_region: opts?.focusRegion,
       })
+      if (seq !== reqSeqRef.current) return
       if (res.action === 'stale_discarded') {
         setStatusNotice('检测到新笔迹，旧提示已自动退场')
         window.setTimeout(() => setStatusNotice(null), 2500)
@@ -407,16 +445,23 @@ export default function Desk() {
         setClarifyReply('')
       }
       const st = await api.getDeskSession(session.session_id)
-      setSession(st)
+      if (seq === reqSeqRef.current) {
+        setSession(st)
+      }
     } catch (e: any) {
-      setError(e?.message || '获取提示失败，稍后再试')
+      if (seq === reqSeqRef.current) {
+        setError(e?.message || '获取提示失败，稍后再试')
+      }
     } finally {
-      setHintLoading(false)
+      if (seq === reqSeqRef.current) {
+        setHintLoading(false)
+      }
     }
   }
 
   const handleMisread = async () => {
     if (!session?.session_id) return
+    reqSeqRef.current += 1
     try {
       const st = await api.reportDeskMisread(session.session_id)
       setSession(st)
@@ -472,6 +517,7 @@ export default function Desk() {
 
   const handleFinish = async (parked: boolean) => {
     if (!session?.session_id) return
+    reqSeqRef.current += 1
     const note = parked
       ? [
           parkKnown.trim() ? `我已知道：${parkKnown.trim()}` : '',
@@ -780,13 +826,86 @@ export default function Desk() {
                     </button>
                   </>
                 ) : session.camera_connected ? (
-                  <div className="rounded-2xl border border-emerald-500/30 bg-emerald-950/30 p-4 space-y-2">
-                    <div className="text-sm font-semibold text-emerald-200">
-                      ✓ iPhone 俯拍已就绪
+                  <div className="rounded-2xl border border-emerald-500/30 bg-emerald-950/30 p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-emerald-200">
+                        ✓ iPhone 俯拍已就绪
+                      </span>
+                      <button
+                        type="button"
+                        disabled={remoteShutterBusy}
+                        onClick={() => void handleRemoteCameraCapture('capture_preview')}
+                        className="rounded-xl bg-[#daf1ce] px-2.5 py-1 text-xs font-semibold text-[#11392e] disabled:opacity-50"
+                      >
+                        🔭 看一眼取景
+                      </button>
                     </div>
                     <p className="text-xs text-[#a5c5b8]">
-                      在 iPhone 上点「定格干净原题」即可后台识题并预解；写草稿后系统会自动预热草稿分析，求助秒回。
+                      手机夹在灯杆朝下拍时屏幕朝天花板，直接在 iPad 就能远程看取景、调变焦与旋转（零 AI 费用）。
                     </p>
+
+                    {session.has_preview_frame && (
+                      <div className="relative overflow-hidden rounded-xl border border-[#2c5d51] bg-black/50">
+                        <img
+                          src={`/api/desk/sessions/${session.session_id}/preview-frame?rev=${session.preview_revision || 0}`}
+                          alt="头顶 iPhone 实时取景校准"
+                          className="max-h-44 w-full object-contain"
+                        />
+                        <div className="pointer-events-none absolute inset-x-2 top-1/2 border-t border-dashed border-emerald-300/40" />
+                      </div>
+                    )}
+
+                    {/* 远程调头顶 iPhone 变焦、旋转与熄屏防发热 */}
+                    <div className="space-y-2 border-t border-emerald-500/20 pt-2.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="text-[#8cb6a5]">远程变焦:</span>
+                        <div className="flex items-center gap-1">
+                          {([1, 1.5, 2] as const).map((z) => {
+                            const activeZoom = session.camera_settings?.zoom ?? 1
+                            return (
+                              <button
+                                key={z}
+                                type="button"
+                                onClick={() => void handleUpdateCameraSettings({ zoom: z }, true)}
+                                className={`rounded-lg px-2 py-0.5 font-mono ${
+                                  activeZoom === z
+                                    ? 'bg-[#daf1ce] font-semibold text-[#11392e]'
+                                    : 'border border-[#2b584d] text-[#c0ddd0] hover:bg-[#173a32]'
+                                }`}
+                              >
+                                {z}×
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const cur = session.camera_settings?.rotation ?? 0
+                            const next = (((cur + 90) % 360) as 0 | 90 | 180 | 270)
+                            void handleUpdateCameraSettings({ rotation: next }, true)
+                          }}
+                          className="rounded-lg border border-[#2b584d] px-2.5 py-1 text-[#c6e2d5] hover:bg-[#173a32]"
+                        >
+                          🔄 旋转 90° ({session.camera_settings?.rotation ?? 0}°)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleUpdateCameraSettings(
+                              { dim_screen: !session.camera_settings?.dim_screen },
+                              false
+                            )
+                          }
+                          className="rounded-lg border border-[#2b584d] px-2.5 py-1 text-[#c6e2d5] hover:bg-[#173a32]"
+                        >
+                          {session.camera_settings?.dim_screen ? '☀️ 亮起手机屏' : '🌙 熄暗手机屏'}
+                        </button>
+                      </div>
+                    </div>
+
                     <button
                       type="button"
                       onClick={() => void api.refreshDeskPairCode(session.session_id).then(setSession)}
