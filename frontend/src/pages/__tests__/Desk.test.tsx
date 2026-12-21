@@ -249,4 +249,83 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       )
     })
   })
+
+  it('T0 识题偏糊或失败时展示重拍提醒，并支持无剧透核对已识题干', async () => {
+    vi.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen4-max',
+      solver_configured: true,
+      solver_model: 'qwen4-max',
+      hint_model: 'qwen4-max',
+      solver_protocol: 'openai',
+    })
+    vi.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    vi.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+    })
+    vi.spyOn(api, 'getActiveDeskSession').mockResolvedValue({
+      session: {
+        session_id: 'desk_blur',
+        experiment_mode: 'B_vision',
+        sleep_guard_enabled: true,
+        sleep_guard_hour: 22,
+        sleep_guard_active: false,
+        pair_code: null,
+        pair_code_expires_in: 0,
+        camera_connected: true,
+        camera_client: 'web-iphone',
+        paused: false,
+        occluded: false,
+        ended: false,
+        problem: {
+          problem_id: 'p_blur',
+          label: '第 23 题',
+          preset: 'challenge',
+          early_min: 6,
+          late_min: 14,
+          effective_late_min: 14,
+          elapsed_sec: 30,
+          has_clean_frame: true,
+          draft_frame_count: 0,
+          draft_revision: 1,
+          blueprint_status: 'failed',
+          problem_extract: {
+            topic_tag: '圆与切线',
+            difficulty_tier: 'challenge',
+            problem_text: '已知圆 O 半径为 5，求证 AB 为切线。',
+            given_conditions: ['圆 O 半径为 5'],
+            target_question: '求证 AB 为切线',
+            condition_regions: [],
+            legible: false,
+          },
+          hints_given: [],
+          hints_used: 0,
+          max_hints: 2,
+          misread_count: 0,
+          pending_invite: null,
+          late_reminded: false,
+        },
+      },
+    })
+
+    render(
+      <MemoryRouter>
+        <Desk />
+      </MemoryRouter>
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('⚠️ 原题偏糊或被遮挡 · 建议重拍')).toBeInTheDocument()
+      expect(screen.getByText('核对已识题干')).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByText('核对已识题干'))
+    await waitFor(() => {
+      expect(screen.getByText('已知圆 O 半径为 5，求证 AB 为切线。')).toBeInTheDocument()
+      expect(screen.getByText('拍歪了，远程重拍原题')).toBeInTheDocument()
+    })
+  })
 })

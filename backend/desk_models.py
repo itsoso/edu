@@ -98,13 +98,20 @@ def crop_normalized_region(raw: bytes, region: dict[str, Any], pad: float = 0.08
         y1, y2 = max(0.0, min(y1, y2) - pad), min(1.0, max(y1, y2) + pad)
         if (x2 - x1) < 0.04 or (y2 - y1) < 0.04:
             return None
-        from PIL import Image, ImageOps
+        from PIL import Image, ImageEnhance, ImageOps
 
         img = ImageOps.exif_transpose(Image.open(BytesIO(raw)))
         if img.mode not in ("RGB", "L"):
             img = img.convert("RGB")
         w, h = img.size
         cropped = img.crop((int(x1 * w), int(y1 * h), max(1, int(x2 * w)), max(1, int(y2 * h))))
+        # 局部草稿放大并轻度增强对比度/锐度，提升大路灯反光下浅色铅笔笔迹识别率
+        cw, ch = cropped.size
+        if max(cw, ch) < 800 and min(cw, ch) > 0:
+            up = min(2.5, 800.0 / max(cw, ch))
+            cropped = cropped.resize((max(1, int(cw * up)), max(1, int(ch * up))), Image.LANCZOS)
+        cropped = ImageOps.autocontrast(cropped, cutoff=1)
+        cropped = ImageEnhance.Sharpness(cropped).enhance(1.35)
         buf = BytesIO()
         cropped.save(buf, format="JPEG", quality=88, optimize=True)
         return buf.getvalue()
@@ -388,7 +395,7 @@ class DeskVisionClient:
         if not self.configured():
             raise LLMError("desk_vision_not_configured")
 
-        def _invoke(max_edge: int, quality: int, force: bool) -> str:
+        def _invoke(max_edge: int, quality: int, force: bool, include_json_mode: bool = True) -> str:
             content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
             for raw in images:
                 content.append(
@@ -401,13 +408,14 @@ class DeskVisionClient:
                         },
                     }
                 )
-            payload = {
+            payload: dict[str, Any] = {
                 "model": self.model,
                 "messages": [{"role": "user", "content": content}],
                 "temperature": 0.1,
                 "max_tokens": max_tokens,
-                "response_format": {"type": "json_object"},
             }
+            if include_json_mode:
+                payload["response_format"] = {"type": "json_object"}
             url = f"{self.base_url}/chat/completions"
             try:
                 with httpx.Client(timeout=timeout) as client:
@@ -420,15 +428,18 @@ class DeskVisionClient:
                 raise LLMError("vision_network_error")
 
             try:
-                return data["choices"][0]["message"]["content"].strip()
-            except (KeyError, IndexError, TypeError):
+                raw_content = data["choices"][0]["message"].get("content")
+            except (KeyError, IndexError, TypeError, AttributeError):
                 raise LLMError("vision_unexpected_payload")
+            if not isinstance(raw_content, str) or not raw_content.strip():
+                raise LLMError("vision_empty_content")
+            return raw_content.strip()
 
         try:
-            raw_text = _invoke(1600, 82, False)
+            raw_text = _invoke(1600, 82, False, True)
         except LLMError as e:
             if e.args and ("vision_http_400" in str(e) or "vision_http_413" in str(e)):
-                raw_text = _invoke(1024, 60, True)
+                raw_text = _invoke(1024, 60, True, False)
             else:
                 raise
 
@@ -441,7 +452,7 @@ class DeskVisionClient:
         prompt = VISION_EXTRACT_PROBLEM_PROMPT
         if problem_label:
             prompt += f"\n\n学生标记的题号（仅供参考）：{problem_label[:30]}"
-        return self._chat_vision_json(prompt, [clean_image_bytes], timeout=25.0, max_tokens=1800)
+        return self._chat_vision_json(prompt, [clean_image_bytes], timeout=28.0, max_tokens=3072)
 
     def analyze_draft(
         self,
@@ -478,7 +489,7 @@ class DeskVisionClient:
             problem_json=json.dumps(compact_problem, ensure_ascii=False),
             focus_hint=focus_hint,
         )
-        return self._chat_vision_json(prompt, imgs, timeout=22.0, max_tokens=1200)
+        return self._chat_vision_json(prompt, imgs, timeout=25.0, max_tokens=2400)
 
 
 # ---------------------------------------------------------------------------
@@ -582,9 +593,12 @@ class DeskSolverClient:
         except httpx.RequestError:
             raise LLMError("solver_network_error")
         try:
-            return data["choices"][0]["message"]["content"].strip()
-        except (KeyError, IndexError, TypeError):
+            raw_content = data["choices"][0]["message"].get("content")
+        except (KeyError, IndexError, TypeError, AttributeError):
             raise LLMError("solver_unexpected_payload")
+        if not isinstance(raw_content, str) or not raw_content.strip():
+            raise LLMError("solver_empty_content")
+        return raw_content.strip()
 
     def _call_gemini_interactions(
         self, prompt: str, model: str, temperature: float, timeout: float, max_tokens: int
@@ -648,6 +662,7 @@ class DeskSolverClient:
         hint_level: int,
         previous_hints: list[str],
         student_note: str = "",
+        spoiler_retry_feedback: str = "",
     ) -> dict[str, Any]:
         """Tn 秒级引导生成 (max_tokens=2048 防止思考型模型在内部思考耗尽预算导致空 content)."""
         # 给模型精简的蓝图上下文，确保低延迟
@@ -669,6 +684,11 @@ class DeskSolverClient:
             previous_hints_json=json.dumps(previous_hints, ensure_ascii=False),
             student_note=(student_note or "无")[:120],
         )
+        if spoiler_retry_feedback:
+            prompt += (
+                f"\n\n【防泄题重写要求】\n你上一版草稿未通过防泄题审查（原因：{spoiler_retry_feedback[:120]}）。"
+                "请彻底换一种**完全不出现最终数值、选项、目标等式或考点辅助线名称**的纯启发短问句（≤35字）！"
+            )
         return self._call_json(
             prompt, model=self.hint_model, temperature=0.2, timeout=self.hint_timeout, max_tokens=2048
         )

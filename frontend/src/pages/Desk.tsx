@@ -51,6 +51,7 @@ export default function Desk() {
   const [activeHint, setActiveHint] = useState<DeskHintResponse | null>(null)
   const [hintLoading, setHintLoading] = useState(false)
   const [showCleanOverlay, setShowCleanOverlay] = useState(false)
+  const [showExtractPreview, setShowExtractPreview] = useState(false)
 
   // “看错了”局部框选纠偏 & 笔迹澄清回复
   const [showCorrection, setShowCorrection] = useState(false)
@@ -323,6 +324,7 @@ export default function Desk() {
       setProblemLabel('')
       setActiveHint(null)
       setShowCleanOverlay(false)
+      setShowExtractPreview(false)
       setShowCorrection(false)
       setFocusBox(null)
       setCorrectionNote('')
@@ -680,6 +682,9 @@ export default function Desk() {
                     type="text"
                     value={problemLabel}
                     onChange={(e) => setProblemLabel(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void handleStartProblem()
+                    }}
                     placeholder="例如 第 22 题"
                     maxLength={24}
                     className="w-full min-h-12 rounded-2xl border border-[#2a544b] bg-[#0e231f] px-4 text-[#f3f5ec] placeholder-[#5f8276] focus:border-[#78b89b] focus:outline-none"
@@ -850,14 +855,28 @@ export default function Desk() {
                 {problem.blueprint_status === 'solving' && (
                   <span className="animate-pulse text-xs text-emerald-200">后台预解中…</span>
                 )}
-                {problem.blueprint_status === 'ready' && (
+                {problem.blueprint_status === 'ready' && problem.problem_extract?.legible !== false && (
                   <span className="text-xs text-emerald-300">
                     ● 预解就绪{problem.draft_analysis_warm ? ' · 草稿已预热' : ''}
                   </span>
                 )}
+                {(problem.blueprint_status === 'failed' || problem.problem_extract?.legible === false) && (
+                  <span className="rounded-full border border-amber-500/40 bg-amber-950/60 px-2.5 py-0.5 text-xs text-amber-200">
+                    ⚠️ 原题偏糊或被遮挡 · 建议重拍
+                  </span>
+                )}
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {(problem.problem_extract?.problem_text || problem.has_clean_frame) && (
+                  <button
+                    type="button"
+                    onClick={() => setShowExtractPreview((v) => !v)}
+                    className="rounded-xl border border-[#2a544b] px-3 py-1.5 text-xs text-[#cde2d7] hover:bg-[#1a423a]"
+                  >
+                    {showExtractPreview ? '收起题干核对' : '核对已识题干'}
+                  </button>
+                )}
                 {!activeHint && !showCorrection && (problem.hints_given?.length || 0) > 0 && (
                   <button
                     type="button"
@@ -883,6 +902,53 @@ export default function Desk() {
                 </button>
               </div>
             </div>
+
+            {/* 可折叠：核对已识题干与原图构图（纯题目核对，绝不含解答/蓝图） */}
+            {showExtractPreview && (
+              <div className="mt-4 rounded-2xl border border-[#285449] bg-[#0e231f] p-4 text-left space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#91b8a8]">
+                  <span>已识别的原题内容（仅用于核对是否拍清，不含解答）</span>
+                  {session?.camera_connected && (
+                    <button
+                      type="button"
+                      disabled={remoteShutterBusy}
+                      onClick={() => {
+                        setShowExtractPreview(false)
+                        void handleRemoteCameraCapture('capture_clean')
+                      }}
+                      className="rounded-lg border border-[#34695c] px-2.5 py-1 text-[#d7efe2] hover:bg-[#194037] disabled:opacity-50"
+                    >
+                      拍歪了，远程重拍原题
+                    </button>
+                  )}
+                </div>
+                {problem.problem_extract?.problem_text && (
+                  <div className="text-sm leading-relaxed text-[#ecf4ee]">
+                    <MathText text={problem.problem_extract.problem_text} />
+                  </div>
+                )}
+                {problem.problem_extract?.given_conditions &&
+                  problem.problem_extract.given_conditions.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 text-xs">
+                      {problem.problem_extract.given_conditions.map((c, idx) => (
+                        <span
+                          key={idx}
+                          className="rounded-lg bg-[#16362f] px-2 py-0.5 text-[#c0dfd0]"
+                        >
+                          {c}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                {problem.has_clean_frame && (
+                  <img
+                    src={`/api/desk/sessions/${session?.session_id}/clean-frame?rev=${problem.draft_revision}`}
+                    alt="已定格原题预览"
+                    className="max-h-44 rounded-xl border border-[#244a41] object-contain bg-black/40"
+                  />
+                )}
+              </div>
+            )}
 
             {/* 卡片中央核心区 */}
             <div className="my-auto py-8 flex flex-col items-center justify-center">
@@ -936,6 +1002,14 @@ export default function Desk() {
                     type="text"
                     value={correctionNote}
                     onChange={(e) => setCorrectionNote(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !hintLoading) {
+                        void handleRequestHint({
+                          focusRegion: focusBox || undefined,
+                          studentNote: correctionNote.trim() || undefined,
+                        })
+                      }
+                    }}
                     placeholder="可选补充：例如“这一行写的是 DB，不是 AB”"
                     maxLength={80}
                     className="w-full min-h-11 rounded-2xl border border-[#2c584e] bg-[#0c201c] px-4 text-sm text-[#f3f5ec] placeholder-[#68897d]"
@@ -965,6 +1039,11 @@ export default function Desk() {
                         type="text"
                         value={clarifyReply}
                         onChange={(e) => setClarifyReply(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && clarifyReply.trim() && !hintLoading) {
+                            void handleRequestHint({ studentNote: clarifyReply.trim() })
+                          }
+                        }}
                         placeholder="比如：这里写的是 DB"
                         maxLength={60}
                         className="flex-1 min-h-11 rounded-2xl border border-[#306356] bg-[#0c201c] px-3.5 text-sm text-[#f3f5ec]"

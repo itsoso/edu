@@ -40,6 +40,13 @@ T0_BLUEPRINT_WAIT_SEC = 5.0         # T0 识题/预解进行中时, 求助最多
 T0_BLUEPRINT_POLL_SEC = 0.35
 
 
+def _safe_int(val: Any, default: int) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 # ---------------------------------------------------------------------------
 # 鉴权辅助: 相机端点支持临时 camera_token 或学生本人登录态
 # ---------------------------------------------------------------------------
@@ -484,7 +491,7 @@ def request_desk_hint():
     payload = request.get_json(silent=True) or {}
     session_id = str(payload.get("session_id", "")).strip()
     problem_id = payload.get("problem_id")
-    request_seq = int(payload.get("request_seq") or 0)
+    request_seq = max(0, _safe_int(payload.get("request_seq"), 0))
     student_note = str(payload.get("student_note") or "")[:120]
     focus_region = payload.get("focus_region") if isinstance(payload.get("focus_region"), dict) else None
 
@@ -506,7 +513,7 @@ def request_desk_hint():
         return jsonify({"error": err}), code
     assert snap is not None
 
-    requested_level = int(payload.get("hint_level") or snap["next_level"])
+    requested_level = _safe_int(payload.get("hint_level"), snap["next_level"])
     hint_level = 1 if requested_level <= 1 else 2
     previous_hints: list[str] = snap["previous_hints"]
     draft_frames: list[bytes] = list(snap["draft_frames"])
@@ -677,20 +684,60 @@ def request_desk_hint():
     show_clean = bool(hint_raw.get("show_clean_diagram", False)) and hint_level == 2 and snap["clean_frame_bytes"] is not None
     source = "gemini_solver"
 
-    # Step 4: 双层防泄题审查 (Layer A 规则 + Layer B 独立 Gemini 审查)
+    # Step 4: 双层防泄题审查 (Layer A 规则 + Layer B 独立模型审查); 未通过时先做 1 次定向纠偏重写
     safe_a, reason_a = deterministic_spoiler_check(question, previous_hints, snap["blueprint"], action=action)
-    safe_b = True
+    safe_b, reason_b = (True, "skipped")
     if safe_a and action == "ask_question":
-        safe_b, _ = solver.check_spoiler_llm(question, previous_hints, snap["blueprint"])
+        safe_b, reason_b = solver.check_spoiler_llm(question, previous_hints, snap["blueprint"])
 
     if not (safe_a and safe_b):
-        logger.info("desk anti-spoiler guard triggered (rule=%s, llm=%s)", reason_a, safe_b)
-        action = "ask_question"
-        question = pick_fallback_hint(hint_level, previous_hints)
-        region = None
-        show_clean = False
-        reason_tag = "spoiler_guard_fallback"
-        source = "fallback_guard"
+        fail_reason = reason_a if not safe_a else (reason_b or "llm_spoiler_flagged")
+        logger.info("desk anti-spoiler guard triggered (rule=%s, llm=%s) -> 1-shot retry", reason_a, safe_b)
+        retried_ok = False
+        try:
+            retry_raw = solver.generate_hint(
+                problem_extract=snap["problem_extract"],
+                blueprint=snap["blueprint"],
+                draft_analysis=draft_analysis,
+                hint_level=hint_level,
+                previous_hints=previous_hints,
+                student_note=student_note,
+                spoiler_retry_feedback=fail_reason,
+            )
+            r_action = str(retry_raw.get("action") or "ask_question")
+            if r_action not in ("ask_question", "clarify_reading", "hold"):
+                r_action = "ask_question"
+            r_question = str(retry_raw.get("question") or "").strip()
+            r_safe_a, _ = deterministic_spoiler_check(r_question, previous_hints, snap["blueprint"], action=r_action)
+            r_safe_b = True
+            if r_safe_a and r_action == "ask_question":
+                r_safe_b, _ = solver.check_spoiler_llm(r_question, previous_hints, snap["blueprint"])
+            if r_safe_a and r_safe_b:
+                action = r_action
+                question = r_question
+                reason_tag = str(retry_raw.get("reason_tag") or reason_tag)[:32]
+                region = (
+                    _resolve_region_bbox(snap["problem_extract"], retry_raw.get("highlight_label"))
+                    if hint_level == 2
+                    else None
+                )
+                show_clean = (
+                    bool(retry_raw.get("show_clean_diagram", False))
+                    and hint_level == 2
+                    and snap["clean_frame_bytes"] is not None
+                )
+                source = "gemini_solver_retried"
+                retried_ok = True
+        except Exception as e:
+            logger.info("desk anti-spoiler retry skipped/failed: %s", e)
+
+        if not retried_ok:
+            action = "ask_question"
+            question = pick_fallback_hint(hint_level, previous_hints)
+            region = None
+            show_clean = False
+            reason_tag = "spoiler_guard_fallback"
+            source = "fallback_guard"
 
     result = {
         "action": action,
@@ -797,7 +844,7 @@ def finish_desk_problem(session_id: str):
 @student_only
 def list_desk_logs():
     """学生查看最近两周陪练与 ABBA/BAAB 实验统计."""
-    days = max(1, min(30, int(request.args.get("days", 14))))
+    days = max(1, min(30, _safe_int(request.args.get("days"), 14)))
     cutoff = (dt.date.today() - dt.timedelta(days=days - 1)).isoformat()
     with db() as conn:
         rows = conn.execute(
@@ -813,7 +860,7 @@ def list_desk_logs():
 @student_only
 def desk_experiment_stats():
     """按 A_timer / B_vision 分组汇总近 N 天家庭对照实验指标."""
-    days = max(1, min(60, int(request.args.get("days", 14))))
+    days = max(1, min(60, _safe_int(request.args.get("days"), 14)))
     cutoff = (dt.date.today() - dt.timedelta(days=days - 1)).isoformat()
     with db() as conn:
         rows = conn.execute(

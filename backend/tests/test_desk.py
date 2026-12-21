@@ -732,4 +732,71 @@ def test_hint_waits_briefly_for_inflight_t0_blueprint(client, helpers, monkeypat
     assert seen_bp["blueprint"]["final_answer_tokens"] == ["90度"]
 
 
+def test_anti_spoiler_one_shot_self_correction_and_bad_param_safety(client, helpers, monkeypatch):
+    import routes.desk as desk_route
+    from desk_models import crop_normalized_region
+    from desk_store import desk_store
+    from PIL import Image
+
+    _, sess = _create_student_and_session(client, helpers, username="retry_kid")
+    sid = sess["session_id"]
+    pid = client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 26 题"}).get_json()["problem"]["problem_id"]
+    desk_store.update_blueprint(
+        sid,
+        pid,
+        {"internal_solution": "连接OC证垂直", "final_answer_tokens": ["16"], "forbidden_constructions": ["连接OC"]},
+        ok=True,
+    )
+
+    calls = []
+
+    class FakeVision:
+        def configured(self):
+            return True
+
+    class SelfCorrectingSolver:
+        def configured(self):
+            return True
+
+        def generate_hint(self, **kw):
+            fb = kw.get("spoiler_retry_feedback", "")
+            calls.append(fb)
+            if not fb:
+                # 第一次故意泄露禁止辅助线 '连接OC'
+                return {"action": "ask_question", "question": "试着连接OC看看能不能出现直角？", "reason_tag": "check_condition"}
+            # 第二次根据反馈纠偏为不泄题的苏格拉底反问
+            return {"action": "ask_question", "question": "题目里的切点信息，和圆心放在一起能想到什么性质？", "reason_tag": "check_condition"}
+
+        def check_spoiler_llm(self, *_a, **_kw):
+            return True, "ok"
+
+    monkeypatch.setattr(desk_route, "get_desk_vision", lambda: FakeVision())
+    monkeypatch.setattr(desk_route, "get_desk_solver", lambda: SelfCorrectingSolver())
+
+    # 传非法 hint_level / request_seq 字符串也不应 500
+    r = client.post(
+        "/api/desk/hint",
+        json={"session_id": sid, "problem_id": pid, "request_seq": "bad", "hint_level": "oops"},
+    )
+    assert r.status_code == 200
+    data = r.get_json()
+    assert data["source"] == "gemini_solver_retried"
+    assert "连接OC" not in data["question"]
+    assert "切点" in data["question"]
+    assert len(calls) == 2 and "forbidden_construction:连接OC" in calls[1]
+
+    # /logs 与 /stats 传入非法 days 参数不 500
+    assert client.get("/api/desk/logs?days=not_a_num").status_code == 200
+    assert client.get("/api/desk/stats?days=not_a_num").status_code == 200
+
+    # 验证 crop_normalized_region 自动放大浅色小区域并输出合法 JPEG
+    buf = BytesIO()
+    Image.new("RGB", (600, 400), "white").save(buf, format="JPEG")
+    cropped = crop_normalized_region(buf.getvalue(), {"x1": 0.2, "y1": 0.2, "x2": 0.4, "y2": 0.4})
+    assert cropped is not None and cropped.startswith(b"\xff\xd8")
+    out_img = Image.open(BytesIO(cropped))
+    assert max(out_img.size) >= 400
+
+
+
 

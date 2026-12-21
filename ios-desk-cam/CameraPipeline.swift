@@ -230,7 +230,7 @@ final class CameraPipeline: NSObject, ObservableObject {
     private func captureStillJPEG() async -> Data? {
         await withCheckedContinuation { cont in
             sessionQueue.async { [weak self] in
-                guard let self else {
+                guard let self, self.captureSession.isRunning, self.pendingPhotoContinuation == nil else {
                     cont.resume(returning: nil)
                     return
                 }
