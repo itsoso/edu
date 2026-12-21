@@ -13,6 +13,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import random
 import secrets
 import sqlite3
 import tempfile
@@ -344,15 +345,40 @@ class DeskSessionStore:
         if self._initialized and self._db_path.exists():
             return
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self._db_path, timeout=5.0, isolation_level=None)
-        try:
-            conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA synchronous = OFF")  # 纯易失内存 tmpfs, 零刷盘延迟
-            conn.execute("PRAGMA busy_timeout = 5000")
-            conn.executescript(EPHEMERAL_SCHEMA)
-        finally:
-            conn.close()
+        last_err: Exception | None = None
+        for attempt in range(4):
+            conn = sqlite3.connect(self._db_path, timeout=5.0, isolation_level=None)
+            try:
+                conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA synchronous = OFF")  # 纯易失内存 tmpfs, 零刷盘延迟
+                conn.execute("PRAGMA busy_timeout = 5000")
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for stmt in EPHEMERAL_SCHEMA.split(";"):
+                        sql = stmt.strip()
+                        if sql:
+                            conn.execute(sql)
+                    conn.execute("COMMIT")
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+                last_err = None
+                break
+            except sqlite3.OperationalError as e:
+                last_err = e
+                msg = str(e).lower()
+                if ("locked" in msg or "busy" in msg) and attempt < 3:
+                    time.sleep(0.05 * (attempt + 1) + random.uniform(0.01, 0.06))
+                    continue
+                raise
+            finally:
+                conn.close()
+        if last_err is not None:
+            raise last_err
         try:
             os.chmod(self._db_path, 0o600)
         except OSError:
@@ -367,7 +393,17 @@ class DeskSessionStore:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout = 5000")
             try:
-                conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                begin_sql = "BEGIN IMMEDIATE" if write else "BEGIN"
+                for attempt in range(4):
+                    try:
+                        conn.execute(begin_sql)
+                        break
+                    except sqlite3.OperationalError as e:
+                        msg = str(e).lower()
+                        if ("locked" in msg or "busy" in msg) and attempt < 3:
+                            time.sleep(0.04 * (attempt + 1) + random.uniform(0.01, 0.05))
+                            continue
+                        raise
                 yield conn
                 conn.execute("COMMIT")
             except Exception:
@@ -547,24 +583,64 @@ class DeskSessionStore:
 
     def pair_camera(self, code: str, client_kind: str = "web") -> dict[str, Any] | None:
         """原子消费一次性配对码 (跨多 worker 绝不重复消费)."""
+        paired, _err = self.pair_camera_atomic(code, client_kind=client_kind, client_ip=None)
+        return paired
+
+    def pair_camera_atomic(
+        self,
+        code: str,
+        client_kind: str = "web",
+        client_ip: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """在同一 BEGIN IMMEDIATE 事务内原子完成 IP 频控校验、一次性配对码消费与失败记账 (消除 TOCTOU)."""
         now_ts = _now()
         norm = (code or "").strip().upper()
-        if not norm:
-            return None
+        ip = (client_ip or "").strip()[:64] if client_ip else None
+        cutoff = now_ts - PAIR_RATE_WINDOW_SEC
+
         with self._tx(write=True) as conn:
             self._cleanup_expired(conn, now_ts)
+            if ip:
+                cnt = conn.execute(
+                    "SELECT COUNT(*) FROM desk_pair_attempts WHERE client_ip = ? AND attempted_at >= ?",
+                    (ip, cutoff),
+                ).fetchone()[0]
+                if cnt >= PAIR_RATE_MAX_FAILS:
+                    return None, "too_many_pair_attempts"
+
+            if not norm:
+                if ip:
+                    conn.execute(
+                        "INSERT INTO desk_pair_attempts (client_ip, attempted_at) VALUES (?, ?)",
+                        (ip, now_ts),
+                    )
+                return None, "invalid_or_expired_pair_code"
+
             row = conn.execute(
                 "SELECT session_id FROM desk_sessions WHERE pair_code = ? AND ended = 0",
                 (norm,),
             ).fetchone()
             if not row:
-                return None
+                if ip:
+                    conn.execute(
+                        "INSERT INTO desk_pair_attempts (client_ip, attempted_at) VALUES (?, ?)",
+                        (ip, now_ts),
+                    )
+                return None, "invalid_or_expired_pair_code"
+
             s = self._load(conn, row["session_id"])
             if not s or s.ended or now_ts >= s.pair_code_expires_at:
                 if s:
                     s.pair_code = ""
-                    self._save(conn, s)
-                return None
+                    s.pair_code_expires_at = 0.0
+                    self._save(conn, s, "pair_code_expired")
+                if ip:
+                    conn.execute(
+                        "INSERT INTO desk_pair_attempts (client_ip, attempted_at) VALUES (?, ?)",
+                        (ip, now_ts),
+                    )
+                return None, "invalid_or_expired_pair_code"
+
             s.pair_code = ""
             s.pair_code_expires_at = 0.0
             s.camera_token = secrets.token_urlsafe(32)
@@ -573,12 +649,14 @@ class DeskSessionStore:
             s.camera_client = (client_kind or "web")[:24]
             s.updated_at = now_ts
             self._save(conn, s, "camera_paired")
+            if ip:
+                conn.execute("DELETE FROM desk_pair_attempts WHERE client_ip = ?", (ip,))
             return {
                 "session_id": s.session_id,
                 "camera_token": s.camera_token,
                 "experiment_mode": s.experiment_mode,
                 "problem": s.public_problem_view(now_ts),
-            }
+            }, None
 
     def get_session_for_student(self, session_id: str, owner_user_id: int) -> DeskSession | None:
         with self._tx(write=False) as conn:
@@ -644,18 +722,29 @@ class DeskSessionStore:
             return dict(cmd)
 
     def verify_camera_token(self, session_id: str, token: str | None) -> DeskSession | None:
+        """只读校验 camera_token; 仅当心跳超过 15s 或离线重连时才开写事务更新 camera_last_seen (避免轮询写锁放大)."""
         if not token:
             return None
-        with self._tx(write=True) as conn:
+        now_ts = _now()
+        with self._tx(write=False) as conn:
             s = self._load(conn, session_id)
             if not s or s.ended or not s.camera_token:
                 return None
-            if secrets.compare_digest(s.camera_token, token):
-                s.camera_last_seen = _now()
-                s.camera_connected = True
-                self._save(conn, s)
-                return s
-            return None
+            if not secrets.compare_digest(s.camera_token, token):
+                return None
+            need_heartbeat_write = (not s.camera_connected) or ((now_ts - s.camera_last_seen) >= 15.0)
+        if not need_heartbeat_write:
+            return s
+        with self._tx(write=True) as conn:
+            fresh = self._load(conn, session_id)
+            if not fresh or fresh.ended or not fresh.camera_token:
+                return None
+            if not secrets.compare_digest(fresh.camera_token, token):
+                return None
+            fresh.camera_last_seen = now_ts
+            fresh.camera_connected = True
+            self._save(conn, fresh)
+            return fresh
 
     def _end_session_in_tx(self, conn: sqlite3.Connection, s: DeskSession) -> None:
         s.ended = True

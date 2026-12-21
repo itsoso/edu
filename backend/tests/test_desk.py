@@ -798,5 +798,75 @@ def test_anti_spoiler_one_shot_self_correction_and_bad_param_safety(client, help
     assert max(out_img.size) >= 400
 
 
+def test_layer_b_guard_fails_closed_and_image_pixel_bomb_blocked(client, helpers, monkeypatch):
+    import desk_models
+    import routes.desk as desk_route
+    from desk_store import desk_store
+    from llm import LLMError
+    from PIL import Image
+
+    # 1. Layer B 独立防泄题模型超时/故障时必须 fail-closed 直接走安全兜底，且不重试 solver
+    _, sess = _create_student_and_session(client, helpers, username="failclosed_kid")
+    sid = sess["session_id"]
+    pid = client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 27 题"}).get_json()["problem"]["problem_id"]
+    desk_store.update_blueprint(
+        sid,
+        pid,
+        {"internal_solution": "配方求最值", "final_answer_tokens": ["-3"], "forbidden_constructions": []},
+        ok=True,
+    )
+
+    solver_calls = {"n": 0}
+
+    class FakeVision:
+        def configured(self):
+            return True
+
+    class FailClosedSolver(desk_models.DeskSolverClient):
+        def __init__(self):
+            self.api_key = "dummy"
+            self.protocol = "openai"
+            self.base_url = "http://invalid"
+            self.model = "qwen4-max"
+            self.hint_model = "qwen4-max"
+            self.guard_model = "deepseek-v4.1-flash-1214"
+            self.hint_timeout = 5.0
+            self.use_llm_spoiler_guard = True
+
+        def generate_hint(self, **_kw):
+            solver_calls["n"] += 1
+            return {"action": "ask_question", "question": "你看看顶点横坐标落在区间里了吗？"}
+
+        def _call_json(self, *_a, **_kw):
+            raise LLMError("guard_timeout")
+
+    monkeypatch.setattr(desk_route, "get_desk_vision", lambda: FakeVision())
+    monkeypatch.setattr(desk_route, "get_desk_solver", lambda: FailClosedSolver())
+
+    r = client.post("/api/desk/hint", json={"session_id": sid, "problem_id": pid, "request_seq": 1})
+    assert r.status_code == 200
+    assert r.get_json()["source"] == "fallback_guard"
+    assert solver_calls["n"] == 1  # guard_unavailable 时不浪费二次重试
+
+    # 2. 超像素图像触发 MAX_IMAGE_PIXELS 拦截 (防解压炸弹透传)
+    monkeypatch.setattr(desk_models, "MAX_IMAGE_PIXELS", 1000)
+    big_buf = BytesIO()
+    Image.new("RGB", (50, 50), "white").save(big_buf, format="JPEG")  # 2500 > 1000
+    with pytest.raises(LLMError, match="image_too_large"):
+        desk_models.image_bytes_to_data_url(big_buf.getvalue())
+
+    # 3. verify_camera_token 15 秒内重复校验不重复写库
+    paired, err = desk_store.pair_camera_atomic(sess["pair_code"], client_kind="web", client_ip="198.51.100.9")
+    assert err is None and paired is not None
+    tok = paired["camera_token"]
+    s_first = desk_store.verify_camera_token(sid, tok)
+    assert s_first is not None
+    ts1 = s_first.camera_last_seen
+    s_second = desk_store.verify_camera_token(sid, tok)
+    assert s_second is not None
+    assert s_second.camera_last_seen == ts1
+
+
+
 
 

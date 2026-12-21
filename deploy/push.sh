@@ -96,7 +96,13 @@ ok "service active"
 
 # ---------------------------------------------------------------
 step "5/5 verify"
-health=$($SSH "curl -sf http://127.0.0.1:5060/api/health" || echo "FAIL")
+health="FAIL"
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    health=$($SSH "curl -sf http://127.0.0.1:5060/api/health" || echo "FAIL")
+    health_compact=$(tr -d '[:space:]' <<<"$health")
+    [[ "$health_compact" == '{"ok":true}' ]] && break
+    sleep 1
+done
 health_compact=$(tr -d '[:space:]' <<<"$health")
 [[ "$health_compact" == '{"ok":true}' ]] || fail "backend health: $health"
 ok "backend /api/health"

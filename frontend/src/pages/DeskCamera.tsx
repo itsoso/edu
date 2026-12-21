@@ -161,6 +161,22 @@ export default function DeskCamera() {
   const zoomRef = useRef<ZoomPreset>(zoom)
   const rotationRef = useRef<RotationDeg>(rotation)
   const autoResumedRef = useRef(false)
+  const mountedRef = useRef(true)
+  const remoteEndedRef = useRef(false)
+  const cameraStartingRef = useRef(false)
+  const cleanLockInFlightRef = useRef(false)
+  const draftInFlightRef = useRef(false)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    remoteEndedRef.current = remoteEnded
+  }, [remoteEnded])
 
   useEffect(() => {
     zoomRef.current = zoom
@@ -209,11 +225,13 @@ export default function DeskCamera() {
   }, [releaseWakeLock])
 
   const startCamera = useCallback(async () => {
+    if (cameraStartingRef.current || streamRef.current) return
     setError(null)
     if (!navigator.mediaDevices?.getUserMedia) {
       setError('当前浏览器不支持相机采集，请使用 HTTPS 或本地局域网 Safari 打开')
       return
     }
+    cameraStartingRef.current = true
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
@@ -223,6 +241,15 @@ export default function DeskCamera() {
           height: { ideal: 1440 },
         },
       })
+      // 若等待授权期间组件已卸载或远端已结束会话，立即停止 MediaStream 防止后置摄像头泄漏
+      if (!mountedRef.current || remoteEndedRef.current) {
+        stream.getTracks().forEach((t) => t.stop())
+        return
+      }
+      const existingStream = streamRef.current as MediaStream | null
+      if (existingStream) {
+        existingStream.getTracks().forEach((t) => t.stop())
+      }
       streamRef.current = stream
       if (videoRef.current) {
         videoRef.current.srcObject = stream
@@ -232,7 +259,11 @@ export default function DeskCamera() {
       void requestWakeLock()
       setStatusText('后置主摄已就绪 · 可直接在 iPad 远程拍原题')
     } catch (e: any) {
-      setError(`相机启动失败：${e?.message || '请允许 Safari 使用后置摄像头'}`)
+      if (mountedRef.current) {
+        setError(`相机启动失败：${e?.message || '请允许 Safari 使用后置摄像头'}`)
+      }
+    } finally {
+      cameraStartingRef.current = false
     }
   }, [requestWakeLock])
 
@@ -329,9 +360,10 @@ export default function DeskCamera() {
   }, [])
 
   const handleLockCleanFrame = useCallback(async () => {
-    if (!paired || !cameraReady || remotePaused || remoteEnded) return
+    if (!paired || !cameraReady || remotePaused || remoteEnded || cleanLockInFlightRef.current) return
     const dataUrl = captureFrameDataUrl(1800, 0.88)
     if (!dataUrl) return
+    cleanLockInFlightRef.current = true
     setBusy(true)
     setError(null)
     try {
@@ -347,27 +379,38 @@ export default function DeskCamera() {
     } catch (e: any) {
       setError(e?.message || '上传原题失败')
     } finally {
+      cleanLockInFlightRef.current = false
       setBusy(false)
     }
   }, [paired, cameraReady, remotePaused, remoteEnded, captureFrameDataUrl])
 
   const handleSendDraftNow = useCallback(
     async (hasNewStroke = true) => {
-      if (!paired || !cameraReady || remotePaused || remoteEnded) return
+      if (!paired || !cameraReady || remotePaused || remoteEnded || draftInFlightRef.current) return
       const dataUrl = captureFrameDataUrl(1400, 0.82)
       if (!dataUrl) return
+      draftInFlightRef.current = true
       try {
         await api.uploadDeskDraftFrame(paired.sessionId, dataUrl, hasNewStroke, paired.cameraToken)
         setDraftCount((c) => c + 1)
         setStatusText(`草稿已同步 (${new Date().toLocaleTimeString()})`)
       } catch {
         /* 可能处于暂停态 */
+      } finally {
+        draftInFlightRef.current = false
       }
     },
     [paired, cameraReady, remotePaused, remoteEnded, captureFrameDataUrl]
   )
 
-  // 每 2.5 秒同步 iPad 会话生命周期 + 执行远程快门指令 (换题重置、暂停静默、结束自动关摄像头)
+  const lockCleanRef = useRef(handleLockCleanFrame)
+  const sendDraftRef = useRef(handleSendDraftNow)
+  useEffect(() => {
+    lockCleanRef.current = handleLockCleanFrame
+    sendDraftRef.current = handleSendDraftNow
+  }, [handleLockCleanFrame, handleSendDraftNow])
+
+  // 每 2.5 秒同步 iPad 会话生命周期 + 执行远程快门指令 (回调通过 ref 读取，避免状态变化重建定时器)
   useEffect(() => {
     if (!paired || remoteEnded) return
     const poll = window.setInterval(() => {
@@ -401,10 +444,10 @@ export default function DeskCamera() {
             void api.getDeskCameraStatus(paired.sessionId, paired.cameraToken, cmd.id).catch(() => {})
             if (cmd.action === 'capture_clean') {
               setStatusText('📡 收到 iPad 远程快门：正在定格干净原题…')
-              void handleLockCleanFrame()
+              void lockCleanRef.current()
             } else if (cmd.action === 'capture_draft') {
               setStatusText('📡 收到 iPad 远程快门：正在同步草稿…')
-              void handleSendDraftNow(false)
+              void sendDraftRef.current(false)
             }
           }
         })
@@ -419,7 +462,7 @@ export default function DeskCamera() {
         })
     }, 2500)
     return () => window.clearInterval(poll)
-  }, [paired, remoteEnded, stopCamera, handleLockCleanFrame, handleSendDraftNow])
+  }, [paired, remoteEnded, stopCamera])
 
   // 页面切后台通知冻结；切回前台自动重申 Screen Wake Lock
   useEffect(() => {

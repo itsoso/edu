@@ -359,18 +359,16 @@ def _client_ip() -> str:
 
 @bp.post("/api/desk/pair")
 def pair_camera():
-    """iPhone 采集端消费一次性 6 位配对码, 换取本会话专属的临时 camera_token (含防暴力猜码频控)."""
+    """iPhone 采集端消费一次性 6 位配对码, 换取本会话专属的临时 camera_token (原子防暴力猜码频控)."""
     ip = _client_ip()
-    if desk_store.is_pair_rate_limited(ip):
-        return jsonify({"error": "too_many_pair_attempts"}), 429
     payload = request.get_json(silent=True) or {}
     code = payload.get("code", "")
     client_kind = payload.get("client", "web")
-    paired = desk_store.pair_camera(code, client_kind=client_kind)
+    paired, err = desk_store.pair_camera_atomic(code, client_kind=client_kind, client_ip=ip)
+    if err == "too_many_pair_attempts":
+        return jsonify({"error": "too_many_pair_attempts"}), 429
     if not paired:
-        desk_store.record_pair_failure(ip)
         return jsonify({"error": "invalid_or_expired_pair_code"}), 404
-    desk_store.clear_pair_failures(ip)
     return jsonify(paired)
 
 
@@ -692,44 +690,46 @@ def request_desk_hint():
 
     if not (safe_a and safe_b):
         fail_reason = reason_a if not safe_a else (reason_b or "llm_spoiler_flagged")
-        logger.info("desk anti-spoiler guard triggered (rule=%s, llm=%s) -> 1-shot retry", reason_a, safe_b)
+        logger.info("desk anti-spoiler guard triggered (rule=%s, llm=%s, reason=%s)", reason_a, safe_b, fail_reason)
         retried_ok = False
-        try:
-            retry_raw = solver.generate_hint(
-                problem_extract=snap["problem_extract"],
-                blueprint=snap["blueprint"],
-                draft_analysis=draft_analysis,
-                hint_level=hint_level,
-                previous_hints=previous_hints,
-                student_note=student_note,
-                spoiler_retry_feedback=fail_reason,
-            )
-            r_action = str(retry_raw.get("action") or "ask_question")
-            if r_action not in ("ask_question", "clarify_reading", "hold"):
-                r_action = "ask_question"
-            r_question = str(retry_raw.get("question") or "").strip()
-            r_safe_a, _ = deterministic_spoiler_check(r_question, previous_hints, snap["blueprint"], action=r_action)
-            r_safe_b = True
-            if r_safe_a and r_action == "ask_question":
-                r_safe_b, _ = solver.check_spoiler_llm(r_question, previous_hints, snap["blueprint"])
-            if r_safe_a and r_safe_b:
-                action = r_action
-                question = r_question
-                reason_tag = str(retry_raw.get("reason_tag") or reason_tag)[:32]
-                region = (
-                    _resolve_region_bbox(snap["problem_extract"], retry_raw.get("highlight_label"))
-                    if hint_level == 2
-                    else None
+        # 若因 Layer B 模型不可用/超时触发 fail-closed，直接降级安全模板，不再浪费额外重试耗时
+        if fail_reason != "guard_unavailable":
+            try:
+                retry_raw = solver.generate_hint(
+                    problem_extract=snap["problem_extract"],
+                    blueprint=snap["blueprint"],
+                    draft_analysis=draft_analysis,
+                    hint_level=hint_level,
+                    previous_hints=previous_hints,
+                    student_note=student_note,
+                    spoiler_retry_feedback=fail_reason,
                 )
-                show_clean = (
-                    bool(retry_raw.get("show_clean_diagram", False))
-                    and hint_level == 2
-                    and snap["clean_frame_bytes"] is not None
-                )
-                source = "gemini_solver_retried"
-                retried_ok = True
-        except Exception as e:
-            logger.info("desk anti-spoiler retry skipped/failed: %s", e)
+                r_action = str(retry_raw.get("action") or "ask_question")
+                if r_action not in ("ask_question", "clarify_reading", "hold"):
+                    r_action = "ask_question"
+                r_question = str(retry_raw.get("question") or "").strip()
+                r_safe_a, _ = deterministic_spoiler_check(r_question, previous_hints, snap["blueprint"], action=r_action)
+                r_safe_b = True
+                if r_safe_a and r_action == "ask_question":
+                    r_safe_b, _ = solver.check_spoiler_llm(r_question, previous_hints, snap["blueprint"])
+                if r_safe_a and r_safe_b:
+                    action = r_action
+                    question = r_question
+                    reason_tag = str(retry_raw.get("reason_tag") or reason_tag)[:32]
+                    region = (
+                        _resolve_region_bbox(snap["problem_extract"], retry_raw.get("highlight_label"))
+                        if hint_level == 2
+                        else None
+                    )
+                    show_clean = (
+                        bool(retry_raw.get("show_clean_diagram", False))
+                        and hint_level == 2
+                        and snap["clean_frame_bytes"] is not None
+                    )
+                    source = "gemini_solver_retried"
+                    retried_ok = True
+            except Exception as e:
+                logger.info("desk anti-spoiler retry skipped/failed: %s", e)
 
         if not retried_ok:
             action = "ask_question"
@@ -778,7 +778,7 @@ def finish_desk_problem(session_id: str):
 
     with db() as conn:
         if save_to_mistakes:
-            q_text = snap["problem_text"] or snap["problem_label"]
+            q_text = (snap["problem_text"] or snap["problem_label"] or "")[:4000]
             cur_m = conn.execute(
                 """INSERT INTO mistakes
                    (owner_user_id, subject, exam_name, question_text, wrong_answer,

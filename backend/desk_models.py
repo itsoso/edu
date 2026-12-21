@@ -45,6 +45,9 @@ DEFAULT_HINT_MODEL = "gemini-4-hydrogen"
 # 图像纯内存压缩工具 (不触碰磁盘)
 # ---------------------------------------------------------------------------
 
+MAX_IMAGE_PIXELS = 40_000_000  # 防高压缩比 PIL 解压炸弹 (40MP 上限)
+
+
 def image_bytes_to_data_url(
     raw: bytes,
     max_edge: int = 1600,
@@ -57,26 +60,41 @@ def image_bytes_to_data_url(
     mime = "image/jpeg"
     data = raw
     need_compress = force_compress or len(raw) > 1_200_000 or not raw.startswith(b"\xff\xd8")
-    if need_compress:
-        try:
-            from PIL import Image, ImageOps
+    try:
+        from PIL import Image, ImageOps
 
-            img = Image.open(BytesIO(raw))
-            img = ImageOps.exif_transpose(img)
-            if img.mode not in ("RGB", "L"):
-                img = img.convert("RGB")
-            w, h = img.size
-            long_edge = max(w, h)
-            if long_edge > max_edge:
-                scale = max_edge / long_edge
-                img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
-            buf = BytesIO()
-            img.save(buf, format="JPEG", quality=quality, optimize=True)
-            data = buf.getvalue()
-            mime = "image/jpeg"
-        except Exception:
-            # 测试环境的假字节或非标准图降级透传, 不在日志暴露原始内容
-            pass
+        prev_max = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+        try:
+            with Image.open(BytesIO(raw)) as probe:
+                w, h = probe.size
+                if w * h > MAX_IMAGE_PIXELS:
+                    raise LLMError("image_too_large")
+                if need_compress or max(w, h) > max_edge:
+                    img = ImageOps.exif_transpose(probe)
+                    if img.mode not in ("RGB", "L"):
+                        img = img.convert("RGB")
+                    iw, ih = img.size
+                    long_edge = max(iw, ih)
+                    if long_edge > max_edge:
+                        scale = max_edge / long_edge
+                        img = img.resize(
+                            (max(1, int(iw * scale)), max(1, int(ih * scale))), Image.LANCZOS
+                        )
+                    buf = BytesIO()
+                    img.save(buf, format="JPEG", quality=quality, optimize=True)
+                    data = buf.getvalue()
+                    mime = "image/jpeg"
+        except Image.DecompressionBombError:
+            raise LLMError("image_too_large")
+        finally:
+            Image.MAX_IMAGE_PIXELS = prev_max
+    except LLMError:
+        raise
+    except Exception:
+        # 测试环境的假字节降级透传, 生产真实图片如解码异常则抛出明确错误
+        if os.environ.get("EDU_TEST_MODE") != "1":
+            raise LLMError("image_decode_failed")
     b64 = base64.b64encode(data).decode("ascii")
     return f"data:{mime};base64,{b64}"
 
@@ -100,7 +118,15 @@ def crop_normalized_region(raw: bytes, region: dict[str, Any], pad: float = 0.08
             return None
         from PIL import Image, ImageEnhance, ImageOps
 
-        img = ImageOps.exif_transpose(Image.open(BytesIO(raw)))
+        prev_max = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+        try:
+            with Image.open(BytesIO(raw)) as src:
+                if src.size[0] * src.size[1] > MAX_IMAGE_PIXELS:
+                    return None
+                img = ImageOps.exif_transpose(src)
+        finally:
+            Image.MAX_IMAGE_PIXELS = prev_max
         if img.mode not in ("RGB", "L"):
             img = img.convert("RGB")
         w, h = img.size
@@ -115,7 +141,8 @@ def crop_normalized_region(raw: bytes, region: dict[str, Any], pad: float = 0.08
         buf = BytesIO()
         cropped.save(buf, format="JPEG", quality=88, optimize=True)
         return buf.getvalue()
-    except Exception:
+    except Exception as e:
+        logger.debug("crop_normalized_region skipped: %s", type(e).__name__)
         return None
 
 
@@ -699,7 +726,7 @@ class DeskSolverClient:
         previous_hints: list[str],
         blueprint: dict[str, Any] | None,
     ) -> tuple[bool, str]:
-        """Layer B 独立防泄题模型复核 (超时或异常时保守放行给 Layer A 或降级模板)."""
+        """Layer B 独立防泄题模型复核 (严格 fail-closed: 不可用/超时时降级预审安全问句并打告警日志)."""
         if not self.use_llm_spoiler_guard or not blueprint:
             return True, "skipped"
         bp_guard = {
@@ -717,9 +744,9 @@ class DeskSolverClient:
             )
             safe = bool(res.get("safe", False))
             return safe, str(res.get("reason", ""))[:80]
-        except LLMError:
-            # 独立复核超时：若 Layer A 已过，不为了二次审查阻塞超过 8s；记录状态即可
-            return True, "guard_timeout_fallback"
+        except LLMError as e:
+            logger.warning("desk Layer B spoiler guard unavailable (%s); failing closed to safe template", e)
+            return False, "guard_unavailable"
 
 
 # 单例工厂 (测试中可通过 monkeypatch 替换)

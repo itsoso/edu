@@ -93,9 +93,13 @@ def create_app() -> Flask:
                                 'auth.register', 'auth.token_register', 'auth.delete_me',
                                 'desk.pair_camera'}:
             return None
-        # Ephemeral desk camera token is only accepted on desk camera endpoints after verification.
+        # Ephemeral desk camera token is only accepted on the 3 camera upload/observe endpoints.
         cam_token = request.headers.get('X-Desk-Camera-Token', '').strip()
-        if cam_token and (request.endpoint or '').startswith('desk.'):
+        if cam_token and request.endpoint in {
+            'desk.upload_clean_frame',
+            'desk.upload_draft_frame',
+            'desk.post_observation',
+        }:
             from desk_store import desk_store
             sid = (request.view_args or {}).get('session_id', '')
             if sid and desk_store.verify_camera_token(sid, cam_token) is not None:
