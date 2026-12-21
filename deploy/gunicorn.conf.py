@@ -14,4 +14,6 @@ keepalive = 5
 accesslog = "-"       # stdout (supervisor/systemd 捕获)
 errorlog = "-"
 loglevel = "info"
-preload_app = True
+# 禁止在 fork 前 preload_app：create_app() 会启动后台 cleanup 线程并访问 SQLite/logging，
+# preload_app=True 会导致 fork-with-threads 继承孤儿锁，偶发 worker 首次请求 504 卡死。
+preload_app = False
