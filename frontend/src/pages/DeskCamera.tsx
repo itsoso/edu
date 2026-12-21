@@ -8,8 +8,66 @@ type PairedInfo = {
   experimentMode: 'A_timer' | 'B_vision'
 }
 
+type RotationDeg = 0 | 90 | 180 | 270
+type ZoomPreset = 1 | 1.5 | 2
+
 const GRID_COLS = 6
 const GRID_ROWS = 4
+const CAM_SESSION_KEY = 'edu_desk_cam_session_v1'
+const CAM_PREFS_KEY = 'edu_desk_cam_prefs_v1'
+
+function loadCameraPrefs(): { zoom: ZoomPreset; rotation: RotationDeg } {
+  try {
+    const raw = localStorage.getItem(CAM_PREFS_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      const zoom: ZoomPreset = parsed.zoom === 1.5 || parsed.zoom === 2 ? parsed.zoom : 1
+      const rotation: RotationDeg =
+        parsed.rotation === 90 || parsed.rotation === 180 || parsed.rotation === 270
+          ? parsed.rotation
+          : 0
+      return { zoom, rotation }
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+  return { zoom: 1, rotation: 0 }
+}
+
+function saveCameraPrefs(zoom: ZoomPreset, rotation: RotationDeg) {
+  try {
+    localStorage.setItem(CAM_PREFS_KEY, JSON.stringify({ zoom, rotation }))
+  } catch {
+    /* ignore */
+  }
+}
+
+function loadSavedPairing(): PairedInfo | null {
+  try {
+    const raw = sessionStorage.getItem(CAM_SESSION_KEY)
+    if (!raw) return null
+    const p = JSON.parse(raw)
+    if (p?.sessionId && p?.cameraToken) {
+      return {
+        sessionId: String(p.sessionId),
+        cameraToken: String(p.cameraToken),
+        experimentMode: p.experimentMode === 'B_vision' ? 'B_vision' : 'A_timer',
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return null
+}
+
+function savePairing(info: PairedInfo | null) {
+  try {
+    if (info) sessionStorage.setItem(CAM_SESSION_KEY, JSON.stringify(info))
+    else sessionStorage.removeItem(CAM_SESSION_KEY)
+  } catch {
+    /* ignore */
+  }
+}
 
 function computeBlockLumas(rgba: Uint8ClampedArray, w: number, h: number): number[] {
   const blocks = new Array(GRID_COLS * GRID_ROWS).fill(0)
@@ -29,20 +87,54 @@ function computeBlockLumas(rgba: Uint8ClampedArray, w: number, h: number): numbe
 }
 
 /**
+ * 将高分辨率视频流按当前变焦倍率居中裁切，并按机位旋转角度校正为正向画面。
+ * 同时用于上传给视觉模型的高清抓拍与 1fps 本地运动/擦改检测，保证旁桌干扰不入画面。
+ */
+function drawZoomedRotatedFrame(
+  ctx: CanvasRenderingContext2D,
+  video: HTMLVideoElement,
+  outW: number,
+  outH: number,
+  zoom: ZoomPreset,
+  rotation: RotationDeg
+) {
+  const vw = video.videoWidth
+  const vh = video.videoHeight
+  const sw = vw / zoom
+  const sh = vh / zoom
+  const sx = (vw - sw) / 2
+  const sy = (vh - sh) / 2
+
+  ctx.save()
+  ctx.translate(outW / 2, outH / 2)
+  if (rotation !== 0) {
+    ctx.rotate((rotation * Math.PI) / 180)
+  }
+  const drawW = rotation === 90 || rotation === 270 ? outH : outW
+  const drawH = rotation === 90 || rotation === 270 ? outW : outH
+  ctx.drawImage(video, sx, sy, sw, sh, -drawW / 2, -drawH / 2, drawW, drawH)
+  ctx.restore()
+}
+
+/**
  * iPhone 17 Pro Max 零安装 Safari 俯拍采集端 (/desk/camera)
  *
  * 特点:
- * - 免登录，凭 iPad 上生成的 6 位一次性配对码或扫码兑换临时 camera_token
- * - 仅开后置视频，绝不请求麦克风权限，绝不录制视频文件
- * - 支持一键定格 4K 干净原题帧 (T0 -> 后台识题 + 预解蓝图)
- * - 1fps 轻量本地 Canvas 帧差 + 手部遮挡 + 局部反复擦改检测 (repeated_erase)
- * - 每 5 秒与 iPad 会话同步生命周期: 换题自动重置、暂停静默、结束伴学自动关摄像头
+ * - 免登录，凭 iPad 上生成的 6 位一次性配对码或扫码兑换临时 camera_token（刷新自动续接）
+ * - 仅开后置视频，绝不请求麦克风权限，绝不录制视频文件，自动启用 Screen Wake Lock 防息屏
+ * - 支持 1× / 1.5× / 2× 高清中心裁切变焦 + 0°/90°/180°/270° 机位旋转校准（本地持久化记忆）
+ * - 支持接收 iPad 远程快门指令（capture_clean / capture_draft），全程免起身碰灯杆
+ * - 1fps 轻量本地 Canvas 帧差 + 手部遮挡 + 局部反复擦改检测（限定在变焦纸面区域内，屏蔽邻桌干扰）
  */
 export default function DeskCamera() {
   const [params] = useSearchParams()
+  const initialPrefs = loadCameraPrefs()
   const [codeInput, setCodeInput] = useState((params.get('code') || '').toUpperCase())
   const [paired, setPaired] = useState<PairedInfo | null>(null)
   const [cameraReady, setCameraReady] = useState(false)
+  const [wakeLocked, setWakeLocked] = useState(false)
+  const [zoom, setZoom] = useState<ZoomPreset>(initialPrefs.zoom)
+  const [rotation, setRotation] = useState<RotationDeg>(initialPrefs.rotation)
   const [remotePaused, setRemotePaused] = useState(false)
   const [remoteEnded, setRemoteEnded] = useState(false)
   const [remoteProblemLabel, setRemoteProblemLabel] = useState<string>('')
@@ -56,6 +148,7 @@ export default function DeskCamera() {
 
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
+  const wakeLockRef = useRef<any>(null)
   const prevSampleRef = useRef<Uint8ClampedArray | null>(null)
   const prevSettledBlocksRef = useRef<number[] | null>(null)
   const darkenedBlockTsRef = useRef<Record<number, number>>({})
@@ -64,14 +157,56 @@ export default function DeskCamera() {
   const pendingStrokeRef = useRef(false)
   const occludedRef = useRef(false)
   const remoteProblemIdRef = useRef<string | null>(null)
+  const handledCmdIdsRef = useRef<Set<string>>(new Set())
+  const zoomRef = useRef<ZoomPreset>(zoom)
+  const rotationRef = useRef<RotationDeg>(rotation)
+  const autoResumedRef = useRef(false)
+
+  useEffect(() => {
+    zoomRef.current = zoom
+    rotationRef.current = rotation
+    saveCameraPrefs(zoom, rotation)
+    // 切换变焦或旋转时重置帧差基准，防止误判一次整屏大变化
+    prevSampleRef.current = null
+    prevSettledBlocksRef.current = null
+    darkenedBlockTsRef.current = {}
+    eraseHistoryRef.current = {}
+  }, [zoom, rotation])
+
+  const releaseWakeLock = useCallback(() => {
+    if (wakeLockRef.current) {
+      void wakeLockRef.current.release?.().catch(() => {})
+      wakeLockRef.current = null
+    }
+    setWakeLocked(false)
+  }, [])
+
+  const requestWakeLock = useCallback(async () => {
+    const wl = (navigator as any)?.wakeLock
+    if (!wl?.request || document.visibilityState !== 'visible') return
+    try {
+      const sentinel = await wl.request('screen')
+      wakeLockRef.current = sentinel
+      setWakeLocked(true)
+      sentinel.addEventListener?.('release', () => {
+        if (wakeLockRef.current === sentinel) {
+          wakeLockRef.current = null
+          setWakeLocked(false)
+        }
+      })
+    } catch {
+      setWakeLocked(false)
+    }
+  }, [])
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop())
       streamRef.current = null
     }
+    releaseWakeLock()
     setCameraReady(false)
-  }, [])
+  }, [releaseWakeLock])
 
   const startCamera = useCallback(async () => {
     setError(null)
@@ -94,11 +229,12 @@ export default function DeskCamera() {
         await videoRef.current.play()
       }
       setCameraReady(true)
-      setStatusText('后置主摄已就绪 · 请对准题干与草稿区')
+      void requestWakeLock()
+      setStatusText('后置主摄已就绪 · 可直接在 iPad 远程拍原题')
     } catch (e: any) {
       setError(`相机启动失败：${e?.message || '请允许 Safari 使用后置摄像头'}`)
     }
-  }, [])
+  }, [requestWakeLock])
 
   const doPair = useCallback(
     async (rawCode: string) => {
@@ -108,22 +244,28 @@ export default function DeskCamera() {
       setError(null)
       try {
         const res = await api.pairDeskCamera(clean, 'web-iphone')
-        setPaired({
+        const info: PairedInfo = {
           sessionId: res.session_id,
           cameraToken: res.camera_token,
           experimentMode: res.experiment_mode,
-        })
+        }
+        savePairing(info)
+        setPaired(info)
         setRemoteEnded(false)
         setRemotePaused(false)
         remoteProblemIdRef.current = res.problem?.problem_id || null
         setRemoteProblemLabel(res.problem?.label || '')
+        setCleanLocked(Boolean(res.problem?.has_clean_frame))
+        setDraftCount(res.problem?.draft_frame_count || 0)
         setStatusText('已与 iPad 配对，正在打开后置主摄…')
         await startCamera()
       } catch (e: any) {
         setError(
           e?.message === 'invalid_or_expired_pair_code'
             ? '配对码无效或已过期，请在 iPad 刷新'
-            : e?.message || '配对失败'
+            : e?.message === 'too_many_pair_attempts'
+              ? '尝试次数过多，请稍后再试'
+              : e?.message || '配对失败'
         )
       } finally {
         setBusy(false)
@@ -132,85 +274,62 @@ export default function DeskCamera() {
     [startCamera]
   )
 
-  // URL 带有 ?code= 时自动配对
+  // URL 带有 ?code= 时自动配对；否则尝试从 sessionStorage 无感续接活跃会话
   useEffect(() => {
+    if (autoResumedRef.current) return
+    autoResumedRef.current = true
     const initial = params.get('code')
-    if (initial && !paired) {
+    if (initial) {
       void doPair(initial)
+      return
     }
-  }, [params, paired, doPair])
+    const saved = loadSavedPairing()
+    if (!saved) return
+    void api
+      .getDeskCameraStatus(saved.sessionId, saved.cameraToken)
+      .then((st) => {
+        if (st.ended) {
+          savePairing(null)
+          return
+        }
+        setPaired(saved)
+        setRemotePaused(st.paused)
+        remoteProblemIdRef.current = st.problem?.problem_id || null
+        setRemoteProblemLabel(st.problem?.label || '')
+        setCleanLocked(Boolean(st.problem?.has_clean_frame))
+        setDraftCount(st.problem?.draft_frame_count || 0)
+        setStatusText('已自动续接 iPad 会话，正在恢复摄像头…')
+        void startCamera()
+      })
+      .catch(() => {
+        savePairing(null)
+      })
+  }, [params, doPair, startCamera])
 
-  // 每 5 秒同步 iPad 会话生命周期 (换题自动重置、暂停静默、结束自动关闭摄像头!)
-  useEffect(() => {
-    if (!paired || remoteEnded) return
-    const poll = window.setInterval(() => {
-      void api
-        .getDeskCameraStatus(paired.sessionId, paired.cameraToken)
-        .then((st) => {
-          if (st.ended) {
-            setRemoteEnded(true)
-            setDimScreen(false)
-            stopCamera()
-            setStatusText('今晚伴学已结束，摄像头已自动关闭')
-            return
-          }
-          setRemotePaused(st.paused)
-          const pid = st.problem?.problem_id || null
-          setRemoteProblemLabel(st.problem?.label || '')
-          if (pid && pid !== remoteProblemIdRef.current) {
-            remoteProblemIdRef.current = pid
-            setCleanLocked(Boolean(st.problem?.has_clean_frame))
-            setDraftCount(st.problem?.draft_frame_count || 0)
-            prevSampleRef.current = null
-            prevSettledBlocksRef.current = null
-            darkenedBlockTsRef.current = {}
-            eraseHistoryRef.current = {}
-            setStatusText(`已切换到 ${st.problem?.label || '新题'} · 落笔前点「定格干净原题」`)
-          }
-        })
-        .catch((err: any) => {
-          if (err?.status === 401) {
-            setRemoteEnded(true)
-            setDimScreen(false)
-            stopCamera()
-            setStatusText('伴学会话已结束，摄像头已自动关闭')
-          }
-        })
-    }, 5000)
-    return () => window.clearInterval(poll)
-  }, [paired, remoteEnded, stopCamera])
-
-  // 页面切后台时立刻通知冻结判断并释放资源
-  useEffect(() => {
-    const onVisibility = () => {
-      if (document.visibilityState === 'hidden' && paired && !remoteEnded) {
-        void api.postDeskObservation(paired.sessionId, 'paper_moved', paired.cameraToken).catch(() => {})
-      }
-    }
-    document.addEventListener('visibilitychange', onVisibility)
-    return () => {
-      document.removeEventListener('visibilitychange', onVisibility)
-      stopCamera()
-    }
-  }, [paired, remoteEnded, stopCamera])
-
-  const captureFrameDataUrl = (maxWidth = 1600, quality = 0.85): string | null => {
+  const captureFrameDataUrl = useCallback((maxLongEdge = 1600, quality = 0.85): string | null => {
     const v = videoRef.current
     if (!v || !v.videoWidth || !v.videoHeight) return null
-    const scale = Math.min(1, maxWidth / Math.max(v.videoWidth, v.videoHeight))
-    const w = Math.max(1, Math.round(v.videoWidth * scale))
-    const h = Math.max(1, Math.round(v.videoHeight * scale))
+    const curZoom = zoomRef.current
+    const curRot = rotationRef.current
+    const croppedW = v.videoWidth / curZoom
+    const croppedH = v.videoHeight / curZoom
+    const logicalW = curRot === 90 || curRot === 270 ? croppedH : croppedW
+    const logicalH = curRot === 90 || curRot === 270 ? croppedW : croppedH
+    const scale = Math.min(1, maxLongEdge / Math.max(logicalW, logicalH))
+    const outW = Math.max(1, Math.round(logicalW * scale))
+    const outH = Math.max(1, Math.round(logicalH * scale))
+
     const canvas = document.createElement('canvas')
-    canvas.width = w
-    canvas.height = h
+    canvas.width = outW
+    canvas.height = outH
     const ctx = canvas.getContext('2d')
     if (!ctx) return null
-    ctx.drawImage(v, 0, 0, w, h)
+    drawZoomedRotatedFrame(ctx, v, outW, outH, curZoom, curRot)
     return canvas.toDataURL('image/jpeg', quality)
-  }
+  }, [])
 
-  const handleLockCleanFrame = async () => {
-    if (!paired || !cameraReady || busy || remotePaused || remoteEnded) return
+  const handleLockCleanFrame = useCallback(async () => {
+    if (!paired || !cameraReady || remotePaused || remoteEnded) return
     const dataUrl = captureFrameDataUrl(1800, 0.88)
     if (!dataUrl) return
     setBusy(true)
@@ -230,7 +349,7 @@ export default function DeskCamera() {
     } finally {
       setBusy(false)
     }
-  }
+  }, [paired, cameraReady, remotePaused, remoteEnded, captureFrameDataUrl])
 
   const handleSendDraftNow = useCallback(
     async (hasNewStroke = true) => {
@@ -245,10 +364,83 @@ export default function DeskCamera() {
         /* 可能处于暂停态 */
       }
     },
-    [paired, cameraReady, remotePaused, remoteEnded]
+    [paired, cameraReady, remotePaused, remoteEnded, captureFrameDataUrl]
   )
 
-  // 1fps 轻量本地 Canvas 帧差 + 局部反复擦改检测 (repeated_erase)
+  // 每 2.5 秒同步 iPad 会话生命周期 + 执行远程快门指令 (换题重置、暂停静默、结束自动关摄像头)
+  useEffect(() => {
+    if (!paired || remoteEnded) return
+    const poll = window.setInterval(() => {
+      void api
+        .getDeskCameraStatus(paired.sessionId, paired.cameraToken)
+        .then((st) => {
+          if (st.ended) {
+            savePairing(null)
+            setRemoteEnded(true)
+            setDimScreen(false)
+            stopCamera()
+            setStatusText('今晚伴学已结束，摄像头已自动关闭')
+            return
+          }
+          setRemotePaused(st.paused)
+          const pid = st.problem?.problem_id || null
+          setRemoteProblemLabel(st.problem?.label || '')
+          if (pid && pid !== remoteProblemIdRef.current) {
+            remoteProblemIdRef.current = pid
+            setCleanLocked(Boolean(st.problem?.has_clean_frame))
+            setDraftCount(st.problem?.draft_frame_count || 0)
+            prevSampleRef.current = null
+            prevSettledBlocksRef.current = null
+            darkenedBlockTsRef.current = {}
+            eraseHistoryRef.current = {}
+            setStatusText(`已切换到 ${st.problem?.label || '新题'} · 可在 iPad 远程拍原题`)
+          }
+          const cmd = st.pending_command
+          if (!st.paused && cmd && !handledCmdIdsRef.current.has(cmd.id)) {
+            handledCmdIdsRef.current.add(cmd.id)
+            void api.getDeskCameraStatus(paired.sessionId, paired.cameraToken, cmd.id).catch(() => {})
+            if (cmd.action === 'capture_clean') {
+              setStatusText('📡 收到 iPad 远程快门：正在定格干净原题…')
+              void handleLockCleanFrame()
+            } else if (cmd.action === 'capture_draft') {
+              setStatusText('📡 收到 iPad 远程快门：正在同步草稿…')
+              void handleSendDraftNow(false)
+            }
+          }
+        })
+        .catch((err: any) => {
+          if (err?.status === 401) {
+            savePairing(null)
+            setRemoteEnded(true)
+            setDimScreen(false)
+            stopCamera()
+            setStatusText('伴学会话已结束，摄像头已自动关闭')
+          }
+        })
+    }, 2500)
+    return () => window.clearInterval(poll)
+  }, [paired, remoteEnded, stopCamera, handleLockCleanFrame, handleSendDraftNow])
+
+  // 页面切后台通知冻结；切回前台自动重申 Screen Wake Lock
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden' && paired && !remoteEnded) {
+        void api.postDeskObservation(paired.sessionId, 'paper_moved', paired.cameraToken).catch(() => {})
+      } else if (document.visibilityState === 'visible' && paired && !remoteEnded && cameraReady) {
+        void requestWakeLock()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [paired, remoteEnded, cameraReady, requestWakeLock])
+
+  useEffect(() => {
+    return () => stopCamera()
+  }, [stopCamera])
+
+  // 1fps 轻量本地 Canvas 帧差 + 局部反复擦改检测 (严格限定在当前变焦+旋转后的作业纸面内)
   useEffect(() => {
     if (!paired || !cameraReady || !autoWatch || remotePaused || remoteEnded) return
     const sampleCanvas = document.createElement('canvas')
@@ -261,7 +453,7 @@ export default function DeskCamera() {
     const timer = window.setInterval(() => {
       const v = videoRef.current
       if (!v || !v.videoWidth) return
-      ctx.drawImage(v, 0, 0, 96, 54)
+      drawZoomedRotatedFrame(ctx, v, 96, 54, zoomRef.current, rotationRef.current)
       const frame = ctx.getImageData(0, 0, 96, 54).data
       const prev = prevSampleRef.current
 
@@ -301,7 +493,6 @@ export default function DeskCamera() {
           }
           if (pendingStrokeRef.current && stableTicksRef.current >= 2) {
             pendingStrokeRef.current = false
-            // 检测局部暗→亮擦除往复 (非整页亮度变化)
             const curBlocks = computeBlockLumas(frame, 96, 54)
             const prevBlocks = prevSettledBlocksRef.current
             const nowMs = Date.now()
@@ -315,7 +506,11 @@ export default function DeskCamera() {
                   const adj = deltas[b] - globalShift
                   if (adj < -6) {
                     darkenedBlockTsRef.current[b] = nowMs
-                  } else if (adj > 6 && darkenedBlockTsRef.current[b] && nowMs - darkenedBlockTsRef.current[b] < 120000) {
+                  } else if (
+                    adj > 6 &&
+                    darkenedBlockTsRef.current[b] &&
+                    nowMs - darkenedBlockTsRef.current[b] < 120000
+                  ) {
                     const hist = (eraseHistoryRef.current[b] || []).filter((ts) => nowMs - ts < 120000)
                     hist.push(nowMs)
                     eraseHistoryRef.current[b] = hist
@@ -347,9 +542,13 @@ export default function DeskCamera() {
     return () => window.clearInterval(timer)
   }, [paired, cameraReady, autoWatch, remotePaused, remoteEnded, handleSendDraftNow])
 
+  const cycleRotation = () => {
+    setRotation((prev) => (((prev + 90) % 360) as RotationDeg))
+  }
+
   return (
     <div className="min-h-screen bg-black text-[#eef4ec] flex flex-col">
-      {/* 极暗省电防发热罩 */}
+      {/* 极暗省电防发热罩（保持 Wake Lock 与远程快门常驻） */}
       {dimScreen && !remoteEnded && (
         <button
           type="button"
@@ -357,7 +556,9 @@ export default function DeskCamera() {
           className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-3 bg-black/95 text-[#66897b]"
         >
           <span className="text-sm">🌙 低亮省电观察中（轻点任意处唤醒）</span>
-          <span className="text-xs opacity-70">{statusText}</span>
+          <span className="text-xs opacity-70">
+            {statusText} · {zoom}× · {rotation}°{wakeLocked ? ' · 防息屏' : ''}
+          </span>
         </button>
       )}
 
@@ -405,6 +606,7 @@ export default function DeskCamera() {
           <button
             type="button"
             onClick={() => {
+              savePairing(null)
               setPaired(null)
               setRemoteEnded(false)
               setCodeInput('')
@@ -416,17 +618,32 @@ export default function DeskCamera() {
         </div>
       ) : (
         <div className="flex flex-1 flex-col">
-          {/* 视频取景框 + 题干/草稿参考线 */}
+          {/* 视频取景框 + 实时预览同步变焦与旋转 */}
           <div className="relative flex-1 bg-black overflow-hidden">
-            <video ref={videoRef} playsInline muted className="h-full w-full object-cover" />
+            <video
+              ref={videoRef}
+              playsInline
+              muted
+              style={{ transform: `rotate(${rotation}deg) scale(${zoom})` }}
+              className="h-full w-full object-cover transition-transform duration-200"
+            />
             <div className="pointer-events-none absolute inset-4 flex flex-col justify-between rounded-2xl border border-emerald-300/35">
               <div className="flex items-center justify-between border-b border-dashed border-emerald-300/35 px-3 py-1.5 text-[11px] text-emerald-200/85">
-                <span>上方：题干与图形区</span>
-                {remoteProblemLabel && (
-                  <span className="rounded bg-black/50 px-2 py-0.5 text-emerald-100">
-                    {remoteProblemLabel}
-                  </span>
-                )}
+                <span>
+                  上方：题干与图形区 ({zoom}× · {rotation}°)
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {wakeLocked && (
+                    <span className="rounded bg-black/50 px-1.5 py-0.5 text-[10px] text-amber-200">
+                      常亮
+                    </span>
+                  )}
+                  {remoteProblemLabel && (
+                    <span className="rounded bg-black/50 px-2 py-0.5 text-emerald-100">
+                      {remoteProblemLabel}
+                    </span>
+                  )}
+                </div>
               </div>
               <div className="px-3 py-1.5 text-[11px] text-emerald-200/80">
                 下方：草稿与作答区 · 已同步 {draftCount} 帧
@@ -447,6 +664,35 @@ export default function DeskCamera() {
                 🌙 低亮省电
               </button>
             </div>
+
+            {/* 机位构图微调：高杆裁切变焦 + 倒装/横装旋转 */}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[#88ab9c]">裁切变焦:</span>
+                {([1, 1.5, 2] as ZoomPreset[]).map((z) => (
+                  <button
+                    key={z}
+                    type="button"
+                    onClick={() => setZoom(z)}
+                    className={`rounded-lg px-2.5 py-1 font-mono ${
+                      zoom === z
+                        ? 'bg-[#daf1ce] font-semibold text-[#11392e]'
+                        : 'border border-[#285046] bg-[#132f29] text-[#bfd9cd]'
+                    }`}
+                  >
+                    {z}×
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={cycleRotation}
+                className="rounded-lg border border-[#285046] bg-[#132f29] px-2.5 py-1 text-[#bfd9cd]"
+              >
+                🔄 画面旋转 ({rotation}°)
+              </button>
+            </div>
+
             {error && <div className="text-xs text-rose-300">{error}</div>}
             <div className="grid grid-cols-2 gap-3">
               <button
@@ -467,7 +713,7 @@ export default function DeskCamera() {
               </button>
             </div>
             <label className="flex items-center justify-between text-xs text-[#92b4a6]">
-              <span>1fps 本地自动感知草稿、手部遮挡与反复擦改</span>
+              <span>1fps 自动感知变焦纸面内的草稿、遮挡与反复擦改</span>
               <input
                 type="checkbox"
                 checked={autoWatch}

@@ -609,3 +609,127 @@ def test_multi_worker_shared_ram_store(tmp_path):
     assert worker2.get_clean_frame_bytes(s1.session_id, 7) is None
 
 
+def test_active_session_resume_and_remote_camera_shutter(client, helpers):
+    # 尚未开会话时 active 返回 null
+    helpers.register_student(client, username="resume_kid")
+    assert client.get("/api/desk/sessions/active").get_json() == {"session": None}
+
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    pair = client.post("/api/desk/pair", json={"code": sess["pair_code"]}).get_json()
+    cam_token = pair["camera_token"]
+
+    # 刷新 iPad 后通过 /active 恢复原会话
+    resumed = client.get("/api/desk/sessions/active").get_json()["session"]
+    assert resumed is not None
+    assert resumed["session_id"] == sid
+    assert resumed["camera_connected"] is True
+
+    # iPad 发送远程快门指令 (capture_clean) -> iPhone 在 camera-status 中立即收到
+    cmd_resp = client.post(f"/api/desk/sessions/{sid}/camera-command", json={"action": "capture_clean"})
+    assert cmd_resp.status_code == 200
+    cmd_id = cmd_resp.get_json()["command"]["id"]
+
+    st1 = client.get(
+        f"/api/desk/sessions/{sid}/camera-status",
+        headers={"X-Desk-Camera-Token": cam_token},
+    ).get_json()
+    assert st1["pending_command"]["id"] == cmd_id
+    assert st1["pending_command"]["action"] == "capture_clean"
+
+    # iPhone ack_cmd_id 后指令消费清空，不重复执行
+    st2 = client.get(
+        f"/api/desk/sessions/{sid}/camera-status?ack_cmd_id={cmd_id}",
+        headers={"X-Desk-Camera-Token": cam_token},
+    ).get_json()
+    assert st2["pending_command"] is None
+
+    # 非法动作被 400 拒绝
+    assert client.post(f"/api/desk/sessions/{sid}/camera-command", json={"action": "record_video"}).status_code == 400
+
+    # 结束会话后 active 回归 null
+    assert client.post(f"/api/desk/sessions/{sid}/end").status_code == 200
+    assert client.get("/api/desk/sessions/active").get_json() == {"session": None}
+
+
+def test_pair_endpoint_rate_limit_blocks_brute_force(client, helpers):
+    from desk_store import PAIR_RATE_MAX_FAILS
+
+    _, sess = _create_student_and_session(client, helpers, username="rate_kid")
+    headers = {"X-Real-IP": "203.0.113.42"}
+
+    for _ in range(PAIR_RATE_MAX_FAILS):
+        r = client.post("/api/desk/pair", json={"code": "BAD999"}, headers=headers)
+        assert r.status_code == 404
+
+    # 达到阈值后返回 429
+    blocked = client.post("/api/desk/pair", json={"code": sess["pair_code"]}, headers=headers)
+    assert blocked.status_code == 429
+    assert blocked.get_json()["error"] == "too_many_pair_attempts"
+
+    # 其他正常 IP 不受影响且可正常配对
+    ok = client.post("/api/desk/pair", json={"code": sess["pair_code"]}, headers={"X-Real-IP": "198.51.100.7"})
+    assert ok.status_code == 200
+
+
+def test_hint_waits_briefly_for_inflight_t0_blueprint(client, helpers, monkeypatch):
+    import routes.desk as desk_route
+    from desk_store import desk_store
+
+    _, sess = _create_student_and_session(client, helpers, username="t0wait_kid")
+    sid = sess["session_id"]
+    pid = client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 21 题"}).get_json()["problem"]["problem_id"]
+    s_obj = desk_store.get_session_for_student(sid, 1)
+    desk_store.set_clean_frame(s_obj, b"clean-frame")
+    # 此时 blueprint_status == 'extracting'
+
+    monkeypatch.setattr(desk_route, "T0_BLUEPRINT_WAIT_SEC", 5.0)
+    monkeypatch.setattr(desk_route, "T0_BLUEPRINT_POLL_SEC", 0.01)
+    monkeypatch.setattr(desk_route.time, "sleep", lambda _sec: None)
+
+    orig_get_presolve = desk_store.get_problem_presolve_state
+    polls = {"n": 0}
+
+    def fake_get_presolve(session_id, owner_id, problem_id):
+        polls["n"] += 1
+        if polls["n"] >= 2:
+            desk_store.update_problem_extract(
+                session_id, problem_id, {"topic_tag": "圆切线", "problem_text": "证明 AB 是切线", "legible": True}
+            )
+            desk_store.update_blueprint(
+                session_id,
+                problem_id,
+                {"internal_solution": "连半径证垂直", "final_answer_tokens": ["90度"], "forbidden_constructions": []},
+                ok=True,
+            )
+        return orig_get_presolve(session_id, owner_id, problem_id)
+
+    monkeypatch.setattr(desk_store, "get_problem_presolve_state", fake_get_presolve)
+
+    seen_bp = {}
+
+    class FakeVision:
+        def configured(self):
+            return True
+
+    class FakeSolver:
+        def configured(self):
+            return True
+
+        def generate_hint(self, **kw):
+            seen_bp["blueprint"] = kw.get("blueprint")
+            return {"action": "ask_question", "question": "要证切线，圆心和切点之间有什么关系？"}
+
+        def check_spoiler_llm(self, *_a, **_kw):
+            return True, "ok"
+
+    monkeypatch.setattr(desk_route, "get_desk_vision", lambda: FakeVision())
+    monkeypatch.setattr(desk_route, "get_desk_solver", lambda: FakeSolver())
+
+    resp = client.post("/api/desk/hint", json={"session_id": sid, "problem_id": pid, "request_seq": 1})
+    assert resp.status_code == 200
+    assert seen_bp["blueprint"] is not None
+    assert seen_bp["blueprint"]["final_answer_tokens"] == ["90度"]
+
+
+

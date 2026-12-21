@@ -30,7 +30,7 @@ final class PreviewLayerView: UIView {
 }
 
 struct DeskCamRootView: View {
-    @AppStorage("desk_server_url") private var serverURL: String = "http://192.168.1.10:5060"
+    @AppStorage("desk_server_url") private var serverURL: String = "https://edu.executor.life"
     @State private var pairCode: String = ""
     @State private var pairedSessionId: String?
     @State private var dimOverlay: Bool = false

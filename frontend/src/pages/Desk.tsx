@@ -67,8 +67,12 @@ export default function Desk() {
   const [copiedPair, setCopiedPair] = useState(false)
   const [statusNotice, setStatusNotice] = useState<string | null>(null)
   const [sseDegraded, setSseDegraded] = useState(false)
+  const [subQuestionFocus, setSubQuestionFocus] = useState<'' | '第(1)问' | '第(2)问' | '第(3)问'>('')
+  const [remoteShutterBusy, setRemoteShutterBusy] = useState(false)
 
   const reqSeqRef = useRef(0)
+  const hintShownAtRef = useRef(0)
+  const wakeLockRef = useRef<any>(null)
   const inviteAutoHideRef = useRef<number | null>(null)
   const draftFileInputRef = useRef<HTMLInputElement | null>(null)
   const cleanFileInputRef = useRef<HTMLInputElement | null>(null)
@@ -85,19 +89,23 @@ export default function Desk() {
     }
   }, [])
 
-  // 初始化: 加载模型配置 + 最近 14 天实验记录与 A/B 对比
+  // 初始化: 加载模型配置 + 自动续接活跃会话 (刷新/切页回来免重新扫码) + 最近 14 天实验记录
   useEffect(() => {
     if (!isStudent) return
     let active = true
     void (async () => {
       try {
-        const [cfg, recent, st] = await Promise.all([
+        const [cfg, activeRes, recent, st] = await Promise.all([
           api.getDeskConfig(),
+          api.getActiveDeskSession().catch(() => ({ session: null })),
           api.listDeskLogs(14),
           api.getDeskStats(14).catch(() => null),
         ])
         if (!active) return
         setConfig(cfg)
+        if (activeRes?.session && !activeRes.session.ended) {
+          setSession(activeRes.session)
+        }
         setLogs(recent)
         setStats(st)
       } catch (e: any) {
@@ -108,6 +116,41 @@ export default function Desk() {
       active = false
     }
   }, [isStudent])
+
+  // iPad 做题期间自动保持防息屏常亮 (Screen Wake Lock), 暂停/结束自动释放
+  useEffect(() => {
+    const shouldHold = Boolean(session && !session.ended && !session.paused && session.problem)
+    const release = () => {
+      if (wakeLockRef.current) {
+        void wakeLockRef.current.release?.().catch(() => {})
+        wakeLockRef.current = null
+      }
+    }
+    const acquire = async () => {
+      const wl = (navigator as any)?.wakeLock
+      if (!wl?.request || document.visibilityState !== 'visible') return
+      try {
+        wakeLockRef.current = await wl.request('screen')
+      } catch {
+        /* 浏览器不支持或低电量模式时静默跳过 */
+      }
+    }
+    if (shouldHold) {
+      void acquire()
+    } else {
+      release()
+    }
+    const onVisible = () => {
+      if (shouldHold && document.visibilityState === 'visible') {
+        void acquire()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible)
+      release()
+    }
+  }, [session?.session_id, session?.ended, session?.paused, session?.problem?.problem_id])
 
   // 建立 SSE 实时同步 + 断线自动降级轮询兜底
   useEffect(() => {
@@ -123,14 +166,20 @@ export default function Desk() {
         const payload = JSON.parse(ev.data)
         if (payload?.state) {
           setSession(payload.state)
-          if (payload.type === 'progress_detected' || payload.type === 'draft_updated') {
-            // 她落笔开始新步骤时, 提示温柔退场
-            setActiveHint(null)
-            setShowCleanOverlay(false)
-            setShowCorrection(false)
+          if (payload.type === 'progress_detected' || payload.type === 'draft_stroke') {
+            // 至少留出 12 秒静读窗口, 避免提示刚弹出就被后台自动帧清掉
+            if (Date.now() - hintShownAtRef.current >= 12000) {
+              setActiveHint(null)
+              setShowCleanOverlay(false)
+              setShowCorrection(false)
+            }
           }
           if (payload.type === 'camera_paired') {
             setStatusNotice('iPhone 观察端已连接')
+            window.setTimeout(() => setStatusNotice(null), 3000)
+          }
+          if (payload.type === 'clean_frame_locked') {
+            setStatusNotice('✓ 头顶 iPhone 已定格干净原题，正在后台识题预解')
             window.setTimeout(() => setStatusNotice(null), 3000)
           }
         }
@@ -278,11 +327,49 @@ export default function Desk() {
       setFocusBox(null)
       setCorrectionNote('')
       setClarifyReply('')
+      setSubQuestionFocus('')
       setShowParkModal(false)
       reqSeqRef.current = 0
     } catch (e: any) {
       setError(e?.message || '开题失败')
     }
+  }
+
+  const handleRemoteCameraCapture = async (action: 'capture_clean' | 'capture_draft') => {
+    if (!session?.session_id || remoteShutterBusy) return
+    setError(null)
+    setRemoteShutterBusy(true)
+    try {
+      await api.sendDeskCameraCommand(session.session_id, action)
+      setStatusNotice(
+        action === 'capture_clean'
+          ? '已通知头顶 iPhone 拍摄干净原题，请移开手保持纸面静止约 2 秒…'
+          : '已通知头顶 iPhone 同步最新草稿…'
+      )
+      window.setTimeout(() => setStatusNotice(null), 3500)
+    } catch (e: any) {
+      setError(e?.message || '远程快门指令发送失败')
+    } finally {
+      window.setTimeout(() => setRemoteShutterBusy(false), 2500)
+    }
+  }
+
+  const handleReopenLastHint = () => {
+    const list = session?.problem?.hints_given || []
+    if (list.length === 0) return
+    const last = list[list.length - 1]
+    hintShownAtRef.current = Date.now()
+    setActiveHint({
+      action: 'ask_question',
+      question: last.question,
+      region: last.region || null,
+      show_clean_diagram: Boolean(last.show_clean_diagram),
+      hint_level: last.level,
+      hints_used: list.length,
+      max_hints: session?.problem?.max_hints || 2,
+      source: last.source,
+    })
+    setShowCorrection(false)
   }
 
   const handleRequestHint = async (opts?: {
@@ -296,19 +383,22 @@ export default function Desk() {
     const seq = ++reqSeqRef.current
     try {
       const nextLevel = (session.problem.hints_used >= 1 ? 2 : 1) as 1 | 2
+      const composedNote =
+        opts?.studentNote || (subQuestionFocus ? `当前主要卡在${subQuestionFocus}` : undefined)
       const res = await api.requestDeskHint({
         session_id: session.session_id,
         problem_id: session.problem.problem_id,
         hint_level: nextLevel,
         request_seq: seq,
         draft_image_b64: opts?.inlineDraftB64,
-        student_note: opts?.studentNote,
+        student_note: composedNote,
         focus_region: opts?.focusRegion,
       })
       if (res.action === 'stale_discarded') {
         setStatusNotice('检测到新笔迹，旧提示已自动退场')
         window.setTimeout(() => setStatusNotice(null), 2500)
       } else {
+        hintShownAtRef.current = Date.now()
         setActiveHint(res)
         setShowCleanOverlay(false)
         setShowCorrection(false)
@@ -477,6 +567,9 @@ export default function Desk() {
   const pendingInvite = problem?.pending_invite || null
   const hintsUsed = problem?.hints_used || 0
   const maxHints = problem?.max_hints || 2
+  const cameraStale = Boolean(
+    session?.camera_connected && (session.camera_last_seen_age_sec ?? 0) > 45
+  )
 
   return (
     <div className="min-h-screen bg-[#0c1f1b] text-[#f3f5ec] flex flex-col">
@@ -521,9 +614,11 @@ export default function Desk() {
                   />
                   {session.occluded
                     ? '手部遮挡 · 已冻结计时'
-                    : session.camera_connected
-                      ? `纸面已连接 (${session.camera_client || 'cam'})`
-                      : '未连相机 · 单机可用'}
+                    : cameraStale
+                      ? '相机心跳延迟 · 请轻点唤醒 iPhone'
+                      : session.camera_connected
+                        ? `纸面已连接 (${session.camera_client || 'cam'})`
+                        : '未连相机 · 单机可用'}
                 </span>
                 <button
                   type="button"
@@ -763,6 +858,15 @@ export default function Desk() {
               </div>
 
               <div className="flex items-center gap-2">
+                {!activeHint && !showCorrection && (problem.hints_given?.length || 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleReopenLastHint}
+                    className="rounded-xl border border-[#2a544b] px-3 py-1.5 text-xs text-[#cde2d7] hover:bg-[#1a423a]"
+                  >
+                    回顾上次线索
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setShowClock((v) => !v)}
@@ -953,6 +1057,27 @@ export default function Desk() {
               )}
             </div>
 
+            {/* 压轴多问可选聚焦标签 (帮模型直接对准卡住的小问) */}
+            {!session?.paused && !activeHint && !showCorrection && !pendingInvite && hintsUsed < maxHints && (
+              <div className="mb-3 flex flex-wrap items-center justify-center gap-1.5 text-xs">
+                <span className="text-[#7fa395]">求助聚焦：</span>
+                {(['', '第(1)问', '第(2)问', '第(3)问'] as const).map((tag) => (
+                  <button
+                    key={tag || 'all'}
+                    type="button"
+                    onClick={() => setSubQuestionFocus(tag)}
+                    className={`rounded-xl px-2.5 py-1 transition ${
+                      subQuestionFocus === tag
+                        ? 'bg-[#215749] text-[#eff7f1] border border-[#4c8f7b]'
+                        : 'border border-[#244940] text-[#95b8aa] hover:bg-[#173932]'
+                    }`}
+                  >
+                    {tag || '整题'}
+                  </button>
+                ))}
+              </div>
+            )}
+
             {/* 卡片底栏按钮 (克制、大触控区) */}
             <div className="flex flex-wrap items-center justify-center gap-3">
               {session?.paused ? (
@@ -1096,8 +1221,34 @@ export default function Desk() {
               )}
             </div>
 
-            {/* 未连 iPhone 时的单机补救入口 */}
-            {!session?.camera_connected && !session?.paused && !showCorrection && (
+            {/* 已连 iPhone 时的远程快门控制条 (免起身、不碰灯杆) */}
+            {session?.camera_connected && !session?.paused && !showCorrection && (
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-3 border-t border-[#1c4038] pt-4 text-xs">
+                <button
+                  type="button"
+                  disabled={remoteShutterBusy}
+                  onClick={() => void handleRemoteCameraCapture('capture_clean')}
+                  className={`rounded-xl px-3.5 py-2 font-medium transition disabled:opacity-50 ${
+                    !problem.has_clean_frame
+                      ? 'bg-[#215749] text-[#e7f6ec] border border-[#4d937e]'
+                      : 'border border-[#2b584d] text-[#b4d4c6] hover:bg-[#183d35]'
+                  }`}
+                >
+                  {problem.has_clean_frame ? '📸 远程重拍原题 (T0)' : '📸 远程拍原题 (T0)'}
+                </button>
+                <button
+                  type="button"
+                  disabled={remoteShutterBusy}
+                  onClick={() => void handleRemoteCameraCapture('capture_draft')}
+                  className="rounded-xl border border-[#2b584d] px-3.5 py-2 text-[#b4d4c6] hover:bg-[#183d35] disabled:opacity-50"
+                >
+                  📝 远程同步草稿
+                </button>
+              </div>
+            )}
+
+            {/* 未连 iPhone 或相机失联时的单机补救入口 */}
+            {(!session?.camera_connected || cameraStale) && !session?.paused && !showCorrection && (
               <div className="mt-5 flex flex-wrap items-center justify-center gap-4 border-t border-[#1c4038] pt-4 text-xs text-[#83a99a]">
                 <input
                   ref={cleanFileInputRef}

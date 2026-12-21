@@ -20,12 +20,18 @@ struct DeskProblemBrief: Decodable {
     let draft_frame_count: Int
 }
 
+struct DeskCameraCommand: Decodable {
+    let id: String
+    let action: String
+}
+
 struct DeskCameraStatusResponse: Decodable {
     let session_id: String
     let paused: Bool
     let ended: Bool
     let experiment_mode: String
     let problem: DeskProblemBrief?
+    let pending_command: DeskCameraCommand?
 }
 
 enum DeskAPIError: LocalizedError {
@@ -94,8 +100,9 @@ final class DeskAPIClient {
         _ = try? await session.data(for: req)
     }
 
-    func fetchCameraStatus(sessionId: String, token: String) async throws -> DeskCameraStatusResponse {
-        guard let url = URL(string: "\(baseURL)/api/desk/sessions/\(sessionId)/camera-status") else {
+    func fetchCameraStatus(sessionId: String, token: String, ackCmdId: String? = nil) async throws -> DeskCameraStatusResponse {
+        let query = ackCmdId.map { "?ack_cmd_id=\($0)" } ?? ""
+        guard let url = URL(string: "\(baseURL)/api/desk/sessions/\(sessionId)/camera-status\(query)") else {
             throw DeskAPIError.invalidURL
         }
         var req = URLRequest(url: url)

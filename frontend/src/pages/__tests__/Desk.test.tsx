@@ -38,6 +38,7 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       hint_model: 'qwen4-max',
       solver_protocol: 'openai',
     })
+    vi.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: null })
     vi.spyOn(api, 'listDeskLogs').mockResolvedValue([])
     vi.spyOn(api, 'getDeskStats').mockResolvedValue({
       days: 14,
@@ -135,6 +136,117 @@ describe('Desk (下一笔 iPad 副屏)', () => {
     await waitFor(() => {
       expect(misreadSpy).toHaveBeenCalledWith('desk_1')
       expect(screen.getByText('已撤回旧提示 · 告诉我应该看哪一行')).toBeInTheDocument()
+    })
+  })
+
+  it('刷新页面可自动续接活跃会话，支持远程快门拍原题与压轴分问聚焦', async () => {
+    vi.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen4-max',
+      solver_configured: true,
+      solver_model: 'qwen4-max',
+      hint_model: 'qwen4-max',
+      solver_protocol: 'openai',
+    })
+    vi.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    vi.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+    })
+
+    const activeSession = {
+      session_id: 'desk_live',
+      experiment_mode: 'B_vision' as const,
+      sleep_guard_enabled: true,
+      sleep_guard_hour: 22,
+      sleep_guard_active: false,
+      pair_code: null,
+      pair_code_expires_in: 0,
+      camera_connected: true,
+      camera_client: 'web-iphone',
+      camera_last_seen_age_sec: 2,
+      paused: false,
+      occluded: false,
+      ended: false,
+      problem: {
+        problem_id: 'p_2',
+        label: '第 25 题',
+        preset: 'challenge' as const,
+        early_min: 6,
+        late_min: 14,
+        effective_late_min: 14,
+        elapsed_sec: 200,
+        has_clean_frame: false,
+        draft_frame_count: 1,
+        draft_revision: 1,
+        blueprint_status: 'idle' as const,
+        problem_extract: null,
+        hints_given: [
+          {
+            level: 1,
+            question: '先看第一问给出的垂直条件怎么传递到第二问？',
+            reason_tag: 'check',
+            region: null,
+            show_clean_diagram: false,
+            source: 'gemini_solver',
+            ts: 1000,
+          },
+        ],
+        hints_used: 1,
+        max_hints: 2,
+        misread_count: 0,
+        pending_invite: null,
+        late_reminded: false,
+      },
+    }
+
+    vi.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: activeSession })
+    const cmdSpy = vi.spyOn(api, 'sendDeskCameraCommand').mockResolvedValue({
+      ok: true,
+      command: { id: 'cmd_1', action: 'capture_clean', ts: Date.now() / 1000 },
+    })
+    const hintSpy = vi.spyOn(api, 'requestDeskHint').mockResolvedValue({
+      action: 'ask_question',
+      question: '第二问里哪两条线段构成直角三角形？',
+      hint_level: 2,
+      hints_used: 2,
+      max_hints: 2,
+      revision: 1,
+      source: 'gemini_solver',
+    })
+    vi.spyOn(api, 'getDeskSession').mockResolvedValue(activeSession)
+
+    render(
+      <MemoryRouter>
+        <Desk />
+      </MemoryRouter>
+    )
+
+    // 自动续接后直接展示题号与远程快门按钮
+    await waitFor(() => {
+      expect(screen.getByText('第 25 题')).toBeInTheDocument()
+      expect(screen.getByText('📸 远程拍原题 (T0)')).toBeInTheDocument()
+      expect(screen.getByText('回顾上次线索')).toBeInTheDocument()
+    })
+
+    // 点击远程拍原题
+    fireEvent.click(screen.getByText('📸 远程拍原题 (T0)'))
+    await waitFor(() => {
+      expect(cmdSpy).toHaveBeenCalledWith('desk_live', 'capture_clean')
+    })
+
+    // 选中第(2)问并求助
+    fireEvent.click(screen.getByText('第(2)问'))
+    fireEvent.click(screen.getByText('试过了，再给一句'))
+    await waitFor(() => {
+      expect(hintSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          session_id: 'desk_live',
+          student_note: '当前主要卡在第(2)问',
+        })
+      )
     })
   })
 })

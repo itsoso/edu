@@ -28,6 +28,7 @@ final class CameraPipeline: NSObject, ObservableObject {
     private var cameraToken: String?
     private var statusPollTask: Task<Void, Never>?
     private var currentProblemId: String?
+    private var lastHandledCommandId: String?
 
     private var lastSampleTime: TimeInterval = 0
     private var lastIdleTickTime: TimeInterval = 0
@@ -59,12 +60,12 @@ final class CameraPipeline: NSObject, ObservableObject {
         }
     }
 
-    /// 每 5 秒轮询 iPad 会话状态: 换题自动重置、暂停停止采样、结束伴学自动关闭摄像头释放传感器
+    /// 每 2.5 秒轮询 iPad 会话状态与远程快门指令: 换题重置、远程拍原题/草稿、暂停静默、结束自动停流
     private func startStatusPolling() {
         statusPollTask?.cancel()
         statusPollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
                 guard let self, let api = self.api, let sid = self.deskSessionId, let tok = self.cameraToken else { return }
                 do {
                     let st = try await api.fetchCameraStatus(sessionId: sid, token: tok)
@@ -88,7 +89,16 @@ final class CameraPipeline: NSObject, ObservableObject {
                             self.prevSettledBlocks = nil
                             self.darkenedBlockTs.removeAll()
                             self.eraseHistory.removeAll()
-                            self.statusText = "已切换到 \(st.problem?.label ?? "新题") · 落笔前点「定格干净原题」"
+                            self.statusText = "已切换到 \(st.problem?.label ?? "新题") · 可在 iPad 远程拍原题"
+                        }
+                    }
+                    if !st.paused, let cmd = st.pending_command, cmd.id != self.lastHandledCommandId {
+                        self.lastHandledCommandId = cmd.id
+                        _ = try? await api.fetchCameraStatus(sessionId: sid, token: tok, ackCmdId: cmd.id)
+                        if cmd.action == "capture_clean" {
+                            await self.captureCleanProblemFrame()
+                        } else if cmd.action == "capture_draft" {
+                            await self.captureDraftNow(hasNewStroke: false)
                         }
                     }
                 } catch DeskAPIError.httpStatus(401, _) {

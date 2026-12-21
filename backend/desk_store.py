@@ -25,6 +25,9 @@ from typing import Any
 
 PAIR_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 PAIR_CODE_TTL_SEC = 10 * 60       # 一次性配对码 10 分钟失效
+PAIR_RATE_WINDOW_SEC = 5 * 60     # 配对暴力破解防刷时间窗 (5 分钟)
+PAIR_RATE_MAX_FAILS = 15          # 单 IP 5 分钟内最多允许 15 次无效配对尝试
+CAMERA_CMD_TTL_SEC = 45           # iPad 远程快门指令 45 秒内有效
 SESSION_TTL_SEC = 4 * 3600        # 4 小时无活动自动清理
 INVITE_COOLDOWN_SEC = 3 * 60      # 拒绝/忽略后至少 3 分钟不再询问
 STALL_WINDOW_SEC = 150            # 近 2.5 分钟无实质新增笔迹视为停滞候选
@@ -60,6 +63,12 @@ CREATE TABLE IF NOT EXISTS desk_frames (
     data        BLOB    NOT NULL,
     PRIMARY KEY (session_id, problem_id, kind, seq)
 );
+
+CREATE TABLE IF NOT EXISTS desk_pair_attempts (
+    client_ip   TEXT    NOT NULL,
+    attempted_at REAL   NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_desk_pair_attempts_ip ON desk_pair_attempts(client_ip, attempted_at);
 """
 
 
@@ -183,6 +192,7 @@ class DeskSession:
     camera_connected: bool = False
     camera_last_seen: float = 0.0
     camera_client: str = ""
+    pending_camera_cmd: dict[str, Any] | None = None
 
     paused: bool = False
     occluded: bool = False
@@ -207,6 +217,7 @@ class DeskSession:
             "camera_connected": self.camera_connected,
             "camera_last_seen": self.camera_last_seen,
             "camera_client": self.camera_client,
+            "pending_camera_cmd": self.pending_camera_cmd,
             "paused": self.paused,
             "occluded": self.occluded,
             "ended": self.ended,
@@ -293,6 +304,14 @@ class DeskSession:
     ) -> dict[str, Any]:
         now_ts = now_ts or _now()
         sleep_active = _is_sleep_guard_time(now_dt, self.sleep_guard_enabled, self.sleep_guard_hour)
+        cmd = self.pending_camera_cmd
+        if cmd and (now_ts - float(cmd.get("ts", 0))) > CAMERA_CMD_TTL_SEC:
+            cmd = None
+        last_seen_age = (
+            max(0, int(now_ts - self.camera_last_seen))
+            if (self.camera_connected and self.camera_last_seen > 0)
+            else None
+        )
         return {
             "session_id": self.session_id,
             "experiment_mode": self.experiment_mode,
@@ -303,6 +322,8 @@ class DeskSession:
             "pair_code_expires_in": max(0, int(self.pair_code_expires_at - now_ts)) if self.pair_code else 0,
             "camera_connected": self.camera_connected,
             "camera_client": self.camera_client,
+            "camera_last_seen_age_sec": last_seen_age,
+            "pending_camera_cmd": cmd,
             "paused": self.paused,
             "occluded": self.occluded,
             "ended": self.ended,
@@ -325,6 +346,7 @@ class DeskSessionStore:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self._db_path, timeout=5.0, isolation_level=None)
         try:
+            conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = OFF")  # 纯易失内存 tmpfs, 零刷盘延迟
             conn.execute("PRAGMA busy_timeout = 5000")
@@ -404,6 +426,15 @@ class DeskSessionStore:
         for sid in expired:
             conn.execute("DELETE FROM desk_frames WHERE session_id = ?", (sid,))
             conn.execute("DELETE FROM desk_sessions WHERE session_id = ?", (sid,))
+        conn.execute(
+            "DELETE FROM desk_pair_attempts WHERE attempted_at < ?",
+            (now_ts - PAIR_RATE_WINDOW_SEC,),
+        )
+        if expired:
+            try:
+                conn.execute("PRAGMA incremental_vacuum(64)")
+            except sqlite3.Error:
+                pass
 
     def _gen_pair_code(self, conn: sqlite3.Connection) -> str:
         for _ in range(20):
@@ -421,6 +452,39 @@ class DeskSessionStore:
         with self._tx(write=True) as conn:
             conn.execute("DELETE FROM desk_frames")
             conn.execute("DELETE FROM desk_sessions")
+            conn.execute("DELETE FROM desk_pair_attempts")
+
+    def is_pair_rate_limited(self, client_ip: str, now_ts: float | None = None) -> bool:
+        """跨 worker 校验公网配对端点暴力猜码频控."""
+        ip = (client_ip or "unknown").strip()[:64]
+        now_ts = now_ts or _now()
+        cutoff = now_ts - PAIR_RATE_WINDOW_SEC
+        with self._tx(write=False) as conn:
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM desk_pair_attempts WHERE client_ip = ? AND attempted_at >= ?",
+                (ip, cutoff),
+            ).fetchone()[0]
+            return cnt >= PAIR_RATE_MAX_FAILS
+
+    def record_pair_failure(self, client_ip: str, now_ts: float | None = None) -> int:
+        ip = (client_ip or "unknown").strip()[:64]
+        now_ts = now_ts or _now()
+        cutoff = now_ts - PAIR_RATE_WINDOW_SEC
+        with self._tx(write=True) as conn:
+            conn.execute("DELETE FROM desk_pair_attempts WHERE attempted_at < ?", (cutoff,))
+            conn.execute(
+                "INSERT INTO desk_pair_attempts (client_ip, attempted_at) VALUES (?, ?)",
+                (ip, now_ts),
+            )
+            return conn.execute(
+                "SELECT COUNT(*) FROM desk_pair_attempts WHERE client_ip = ? AND attempted_at >= ?",
+                (ip, cutoff),
+            ).fetchone()[0]
+
+    def clear_pair_failures(self, client_ip: str) -> None:
+        ip = (client_ip or "unknown").strip()[:64]
+        with self._tx(write=True) as conn:
+            conn.execute("DELETE FROM desk_pair_attempts WHERE client_ip = ?", (ip,))
 
     def get_state_version(self, session_id: str, owner_user_id: int) -> tuple[int, str, dict[str, Any]] | None:
         """供有界 SSE 读取跨 worker 最新版本号与公开状态."""
@@ -523,6 +587,62 @@ class DeskSessionStore:
                 return None
             return s
 
+    def get_active_session_for_student(self, owner_user_id: int) -> DeskSession | None:
+        """恢复学生当前未结束的活跃伴学会话 (iPad 刷新/切页回来免重新扫码)."""
+        now_ts = _now()
+        cutoff = now_ts - SESSION_TTL_SEC
+        with self._tx(write=False) as conn:
+            row = conn.execute(
+                """SELECT session_id FROM desk_sessions
+                   WHERE owner_user_id = ? AND ended = 0 AND updated_at >= ?
+                   ORDER BY updated_at DESC LIMIT 1""",
+                (owner_user_id, cutoff),
+            ).fetchone()
+            if not row:
+                return None
+            s = self._load(conn, row["session_id"])
+            if not s or s.ended:
+                return None
+            return s
+
+    def issue_camera_command(
+        self, session_id: str, owner_user_id: int, action: str
+    ) -> dict[str, Any] | None:
+        """由 iPad 发出远程快门指令 (capture_clean / capture_draft), 供头顶 iPhone 自动执行."""
+        if action not in ("capture_clean", "capture_draft"):
+            return None
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended or s.paused:
+                return None
+            cmd = {
+                "id": f"cmd_{secrets.token_hex(4)}",
+                "action": action,
+                "ts": now_ts,
+            }
+            s.pending_camera_cmd = cmd
+            s.updated_at = now_ts
+            self._save(conn, s, "camera_cmd_issued")
+            return cmd
+
+    def get_pending_camera_command(self, session_id: str, ack_cmd_id: str | None = None) -> dict[str, Any] | None:
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.ended:
+                return None
+            cmd = s.pending_camera_cmd
+            if not cmd:
+                return None
+            if (now_ts - float(cmd.get("ts", 0))) > CAMERA_CMD_TTL_SEC or (
+                ack_cmd_id and cmd.get("id") == ack_cmd_id
+            ):
+                s.pending_camera_cmd = None
+                self._save(conn, s)
+                return None
+            return dict(cmd)
+
     def verify_camera_token(self, session_id: str, token: str | None) -> DeskSession | None:
         if not token:
             return None
@@ -542,6 +662,7 @@ class DeskSessionStore:
         s.paused = True
         s.camera_connected = False
         s.camera_token = None
+        s.pending_camera_cmd = None
         s.pair_code = ""
         s.pair_code_expires_at = 0.0
         if s.problem:
@@ -680,6 +801,8 @@ class DeskSessionStore:
             p.problem_extract = None
             p.blueprint_status = "extracting"
             p.draft_revision += 1
+            if s.pending_camera_cmd and s.pending_camera_cmd.get("action") == "capture_clean":
+                s.pending_camera_cmd = None
             s.updated_at = now_ts
             self._save(conn, s, "clean_frame_locked")
             return p.problem_id, p.draft_revision
@@ -742,9 +865,11 @@ class DeskSessionStore:
             if has_new_stroke:
                 p.last_progress_at = now_ts
                 p.pending_invite = None
+            if s.pending_camera_cmd and s.pending_camera_cmd.get("action") == "capture_draft":
+                s.pending_camera_cmd = None
             s.occluded = False
             s.updated_at = now_ts
-            self._save(conn, s, "draft_updated")
+            self._save(conn, s, "draft_stroke" if has_new_stroke else "draft_synced")
             return p.draft_revision
 
     def get_clean_frame_bytes(self, session_id: str, owner_user_id: int) -> bytes | None:
@@ -988,6 +1113,7 @@ class DeskSessionStore:
                 "draft_frames": [bytes(r["data"]) for r in draft_rows],
                 "problem_extract": dict(p.problem_extract) if p.problem_extract else {},
                 "blueprint": dict(p.blueprint) if p.blueprint else None,
+                "blueprint_status": p.blueprint_status,
                 "cached_draft_analysis": (
                     dict(p.last_draft_analysis)
                     if (p.last_draft_analysis and p.cached_draft_revision == p.draft_revision)
@@ -996,6 +1122,23 @@ class DeskSessionStore:
                 "previous_hints": [h["question"] for h in p.hints_given],
                 "next_level": min(MAX_HINTS_PER_PROBLEM, len(p.hints_given) + 1),
             }, None
+
+    def get_problem_presolve_state(
+        self, session_id: str, owner_user_id: int, problem_id: str
+    ) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+        """读取最新 T0 预解状态, 供求助接口在 T0 进行中短暂等待几秒以拿到完整蓝图."""
+        with self._tx(write=False) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended or not s.problem:
+                return "inactive", {}, None
+            p = s.problem
+            if p.problem_id != problem_id:
+                return "changed", {}, None
+            return (
+                p.blueprint_status,
+                dict(p.problem_extract) if p.problem_extract else {},
+                dict(p.blueprint) if p.blueprint else None,
+            )
 
     def commit_hint_if_fresh(
         self,

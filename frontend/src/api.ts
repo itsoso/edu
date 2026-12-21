@@ -997,6 +997,8 @@ export const api = {
 
   // 下一笔 (Desk Copilot · 初三数学双屏陪练)
   getDeskConfig: () => request<DeskConfig>('/desk/config'),
+  getActiveDeskSession: () =>
+    request<{ session: DeskSessionState | null }>('/desk/sessions/active'),
   createDeskSession: (payload?: {
     experiment_mode?: 'A_timer' | 'B_vision'
     sleep_guard_enabled?: boolean
@@ -1008,6 +1010,14 @@ export const api = {
     }),
   getDeskSession: (sessionId: string) =>
     request<DeskSessionState>(`/desk/sessions/${sessionId}`),
+  sendDeskCameraCommand: (sessionId: string, action: 'capture_clean' | 'capture_draft') =>
+    request<{ ok: boolean; command: DeskCameraCommand }>(
+      `/desk/sessions/${sessionId}/camera-command`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      }
+    ),
   refreshDeskPairCode: (sessionId: string) =>
     request<DeskSessionState>(`/desk/sessions/${sessionId}/pair-code`, {
       method: 'POST',
@@ -1088,16 +1098,20 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ code, client }),
     }),
-  getDeskCameraStatus: (sessionId: string, cameraToken: string) =>
+  getDeskCameraStatus: (sessionId: string, cameraToken: string, ackCmdId?: string) =>
     request<{
       session_id: string
       paused: boolean
       ended: boolean
       experiment_mode: 'A_timer' | 'B_vision'
       problem: DeskProblemState | null
-    }>(`/desk/sessions/${sessionId}/camera-status`, {
-      headers: { 'X-Desk-Camera-Token': cameraToken },
-    }),
+      pending_command?: DeskCameraCommand | null
+    }>(
+      `/desk/sessions/${sessionId}/camera-status${ackCmdId ? `?ack_cmd_id=${encodeURIComponent(ackCmdId)}` : ''}`,
+      {
+        headers: { 'X-Desk-Camera-Token': cameraToken },
+      }
+    ),
   uploadDeskCleanFrame: (sessionId: string, imageB64: string, cameraToken?: string) =>
     request<{ ok: boolean; problem_id: string; revision: number; blueprint_status: string }>(
       `/desk/sessions/${sessionId}/clean-frame`,
@@ -1487,6 +1501,12 @@ export type DeskProblemState = {
   late_reminded: boolean
 }
 
+export type DeskCameraCommand = {
+  id: string
+  action: 'capture_clean' | 'capture_draft'
+  ts: number
+}
+
 export type DeskSessionState = {
   session_id: string
   experiment_mode: 'A_timer' | 'B_vision'
@@ -1497,6 +1517,8 @@ export type DeskSessionState = {
   pair_code_expires_in: number
   camera_connected: boolean
   camera_client: string
+  camera_last_seen_age_sec?: number | null
+  pending_camera_cmd?: DeskCameraCommand | null
   paused: boolean
   occluded: boolean
   ended: boolean

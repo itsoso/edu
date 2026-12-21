@@ -36,6 +36,8 @@ logger = logging.getLogger(__name__)
 bp = Blueprint("desk", __name__)
 
 MAX_FRAME_BYTES = 12 * 1024 * 1024  # 12MB 单帧上限
+T0_BLUEPRINT_WAIT_SEC = 5.0         # T0 识题/预解进行中时, 求助最多短暂等待 5s 拿到完整蓝图
+T0_BLUEPRINT_POLL_SEC = 0.35
 
 
 # ---------------------------------------------------------------------------
@@ -176,6 +178,14 @@ def create_desk_session():
     return jsonify(s.public_state()), 201
 
 
+@bp.get("/api/desk/sessions/active")
+@student_only
+def get_active_desk_session():
+    """恢复学生当前活跃伴学会话 (iPad 刷新/切页免重新扫码)."""
+    s = desk_store.get_active_session_for_student(g.owner_id)
+    return jsonify({"session": s.public_state() if s else None})
+
+
 @bp.get("/api/desk/sessions/<session_id>")
 @student_only
 def get_desk_session(session_id: str):
@@ -183,6 +193,20 @@ def get_desk_session(session_id: str):
     if not s:
         return jsonify({"error": "session_not_found"}), 404
     return jsonify(s.public_state())
+
+
+@bp.post("/api/desk/sessions/<session_id>/camera-command")
+@student_only
+def issue_camera_command(session_id: str):
+    """由 iPad 远程触发头顶 iPhone 拍照 (capture_clean / capture_draft), 避免起身晃动灯杆."""
+    payload = request.get_json(silent=True) or {}
+    action = str(payload.get("action", "")).strip()
+    if action not in ("capture_clean", "capture_draft"):
+        return jsonify({"error": "invalid_camera_action"}), 400
+    cmd = desk_store.issue_camera_command(session_id, g.owner_id, action)
+    if not cmd:
+        return jsonify({"error": "session_not_active"}), 409
+    return jsonify({"ok": True, "command": cmd})
 
 
 @bp.post("/api/desk/sessions/<session_id>/pair-code")
@@ -316,15 +340,30 @@ def stream_desk_events(session_id: str):
 # 相机端配对与推帧接口 (一次性配对码 -> 临时 camera_token)
 # ---------------------------------------------------------------------------
 
+def _client_ip() -> str:
+    real_ip = (request.headers.get("X-Real-IP") or "").strip()
+    if real_ip:
+        return real_ip
+    fwd = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    if fwd:
+        return fwd
+    return request.remote_addr or "unknown"
+
+
 @bp.post("/api/desk/pair")
 def pair_camera():
-    """iPhone 采集端消费一次性 6 位配对码, 换取本会话专属的临时 camera_token."""
+    """iPhone 采集端消费一次性 6 位配对码, 换取本会话专属的临时 camera_token (含防暴力猜码频控)."""
+    ip = _client_ip()
+    if desk_store.is_pair_rate_limited(ip):
+        return jsonify({"error": "too_many_pair_attempts"}), 429
     payload = request.get_json(silent=True) or {}
     code = payload.get("code", "")
     client_kind = payload.get("client", "web")
     paired = desk_store.pair_camera(code, client_kind=client_kind)
     if not paired:
+        desk_store.record_pair_failure(ip)
         return jsonify({"error": "invalid_or_expired_pair_code"}), 404
+    desk_store.clear_pair_failures(ip)
     return jsonify(paired)
 
 
@@ -333,6 +372,8 @@ def camera_status(session_id: str):
     s, err = _resolve_camera_or_student_session(session_id)
     if err:
         return err
+    ack_id = (request.args.get("ack_cmd_id") or "").strip() or None
+    pending_cmd = desk_store.get_pending_camera_command(s.session_id, ack_cmd_id=ack_id)
     return jsonify(
         {
             "session_id": s.session_id,
@@ -340,6 +381,7 @@ def camera_status(session_id: str):
             "ended": s.ended,
             "experiment_mode": s.experiment_mode,
             "problem": s.public_problem_view(),
+            "pending_command": pending_cmd,
         }
     )
 
@@ -491,6 +533,22 @@ def request_desk_hint():
         return jsonify(committed), (200 if fresh else 409)
 
     t_req_start = time.perf_counter()
+    # 若后台 T0 识题/预解正在进行中，最多短暂等待几秒以拿到完整蓝图与防泄题词表
+    if snap.get("blueprint_status") in ("extracting", "solving") and T0_BLUEPRINT_WAIT_SEC > 0:
+        wait_deadline = time.monotonic() + T0_BLUEPRINT_WAIT_SEC
+        while time.monotonic() < wait_deadline:
+            time.sleep(T0_BLUEPRINT_POLL_SEC)
+            bp_status, latest_ext, latest_bp = desk_store.get_problem_presolve_state(
+                session_id, g.owner_id, snap["problem_id"]
+            )
+            if latest_ext:
+                snap["problem_extract"] = latest_ext
+            if latest_bp:
+                snap["blueprint"] = latest_bp
+            snap["blueprint_status"] = bp_status
+            if bp_status not in ("extracting", "solving"):
+                break
+
     # Step 1: 优先复用当前版本的后台预分析缓存 (0.0s 视觉等待!); 否则由 Qwen 实时读取草稿
     draft_analysis: dict[str, Any] = {
         "legible": True,
