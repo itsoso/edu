@@ -22,16 +22,79 @@
 #      [都不配] 自动启动 Transporter app, 你拖一下点 Deliver
 #
 # 用法:
-#   ./deploy/testflight.sh                    # 普通发布
+#   ./deploy/testflight.sh                    # 本机发布
+#   ./deploy/testflight.sh --studio           # 调度至 Mac Studio (M3 Ultra 32核) 极速打包上传
 #   SKIP_UPLOAD=1 ./deploy/testflight.sh      # 只 archive + export, 不上传 (sanity)
 #   ARCHIVE_ONLY=1 ./deploy/testflight.sh     # 只 archive 不 export 不 upload
 #   SKIP_BUILD_BUMP=1 ./deploy/testflight.sh  # 使用已提交的 build 号, 保持源码干净
 
 set -euo pipefail
 
+STUDIO_HOST="${EDU_STUDIO_HOST:-holism@172.24.57.238}"
+STUDIO_REPO="${EDU_STUDIO_REPO:-~/Works/edu}"
+
+for arg in "$@"; do
+    case "$arg" in
+        --studio) RUN_ON_STUDIO=1 ;;
+    esac
+done
+
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PROJ_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 IOS_DIR="$PROJ_ROOT/mobile/ios"
+
+# 在 Mac Studio (32 核 M3 Ultra) 远端执行打包 + 预检 + TestFlight 上传
+if [[ -n "${RUN_ON_STUDIO:-}" && "$(hostname -s)" != "holism-MS" ]]; then
+    printf '\033[1;36m==> Offloading TestFlight archive & upload to Mac Studio (%s)\033[0m\n' "$STUDIO_HOST"
+    PBXPROJ_LOCAL="$IOS_DIR/EduMobile.xcodeproj/project.pbxproj"
+    if [[ -z "${SKIP_BUILD_BUMP:-}" ]]; then
+        CUR_B=$(grep -m1 -E '^[[:space:]]+CURRENT_PROJECT_VERSION = [0-9]+;' "$PBXPROJ_LOCAL" | grep -oE '[0-9]+' | head -1)
+        NEXT_B=$((CUR_B + 1))
+        sed -i '' "s/CURRENT_PROJECT_VERSION = $CUR_B;/CURRENT_PROJECT_VERSION = $NEXT_B;/g" "$PBXPROJ_LOCAL"
+        printf '\033[1;32m✓ local build bumped: %s → %s\033[0m\n' "$CUR_B" "$NEXT_B"
+    fi
+    ssh "$STUDIO_HOST" "mkdir -p $STUDIO_REPO"
+    rsync -az --delete \
+        --exclude='.git' \
+        --exclude='node_modules' \
+        --exclude='frontend/node_modules' \
+        --exclude='mobile/node_modules' \
+        --exclude='mobile/ios/Pods' \
+        --exclude='mobile/ios/build' \
+        --exclude='mobile/ios/build-archive' \
+        --exclude='backend/.venv' \
+        --exclude='backend/data/*.db*' \
+        "$PROJ_ROOT/" "$STUDIO_HOST:$STUDIO_REPO/"
+    REMOTE_ENV="SKIP_BUILD_BUMP=1"
+    [[ -n "${ARCHIVE_ONLY:-}" ]] && REMOTE_ENV="$REMOTE_ENV ARCHIVE_ONLY=1"
+    [[ -n "${SKIP_UPLOAD:-}" ]] && REMOTE_ENV="$REMOTE_ENV SKIP_UPLOAD=1"
+    ssh "$STUDIO_HOST" "bash -lc '
+      export PATH=\"/opt/homebrew/opt/ruby@3.3/bin:/opt/homebrew/bin:\$HOME/.volta/bin:\$PATH\"
+      export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+      cd $STUDIO_REPO
+      if [ ! -d mobile/node_modules ]; then
+        (cd mobile && npm ci --registry=https://registry.npmjs.org)
+      fi
+      if [ ! -d mobile/ios/Pods ] || ! cmp -s mobile/ios/Podfile.lock mobile/ios/Pods/Manifest.lock; then
+        (cd mobile/ios && pod install)
+      fi
+      $REMOTE_ENV ./deploy/testflight.sh
+    '"
+    exit $?
+fi
+
+# 本机 / Studio 均自动优先选用已安装的最新 Xcode 27.x (支持 iPhone Duo SDK)，否则沿用默认 Xcode
+if [[ -z "${DEVELOPER_DIR:-}" ]]; then
+    for xapp in /Applications/Xcode-27*.app /Applications/Xcode.app /Applications/Xcode-26*.app; do
+        if [[ -d "$xapp/Contents/Developer" ]]; then
+            ver=$("$xapp/Contents/Developer/usr/bin/xcodebuild" -version 2>/dev/null | head -n 1 || true)
+            if [[ "$ver" == Xcode\ 27.* ]]; then
+                export DEVELOPER_DIR="$xapp/Contents/Developer"
+                break
+            fi
+        fi
+    done
+fi
 
 WORKSPACE="$IOS_DIR/EduMobile.xcworkspace"
 SCHEME="EduMobile"
@@ -56,7 +119,7 @@ fi
 
 # 若未显式传 EDU_ASC_*，自动从本机 .env 读取共享 App Store Connect API Key（绝不打印值）
 if [[ -z "${EDU_ASC_KEY_ID:-}" || -z "${EDU_ASC_ISSUER_ID:-}" ]]; then
-    for env_candidate in "$PROJ_ROOT/.env" "$HOME/.env" "$HOME/work/personal/health-llm-driven/.env"; do
+    for env_candidate in "$PROJ_ROOT/.env" "$HOME/.env" "$HOME/work/personal/health-llm-driven/.env" "$HOME/Works/health-llm-driven/.env"; do
         if [[ -f "$env_candidate" ]]; then
             # 仅提取所需两个变量，避免污染其他环境变量
             _kid=$(grep -E '^APP_STORE_CONNECT_API_KEY=' "$env_candidate" | head -n 1 | cut -d= -f2- | tr -d "\"' \r") || true

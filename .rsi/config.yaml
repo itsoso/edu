@@ -1,0 +1,67 @@
+project:
+  id: edu
+  name: 下一笔 (EduMobile)
+  slug: edu
+repo:
+  default_branch: main
+  remote: origin
+  local_path: /Users/liqiuhua/work/personal/edu
+  remote_url: https://github.com/itsoso/edu.git
+  search_roots:
+  - backend
+  - frontend/src
+  - mobile/src
+  - mobile/ios/EduMobile
+  - deploy
+  - scripts
+cluster:
+  studio_host: mac-studio
+  studio_repo: ~/Works/edu
+  studio_slots_dir: ~/Works/edu-slots
+  studio_inbox_dir: ~/Works/edu-inbox
+  studio_worktree_prefix: edu-hub-
+  node_modules_link_dirs:
+  - frontend/node_modules
+  - mobile/node_modules
+feedback:
+  backend_url: https://edu.executor.life
+ci:
+  scoped_cmd:
+  - python3
+  - scripts/ci_local.py
+  - --scoped
+  full_cmd:
+  - python3
+  - scripts/ci_local.py
+  - --full
+  receipt_cache: ~/.cache/edu/ci-local/receipts
+rsi:
+  studio_reports_dir: ~/Works/edu-rsi-reports
+  review_contract: .rsi/review_contract.md
+  suppressions_file: .rsi/review_suppressions.md
+  eval_suite_cmd: ""
+router:
+  t4_paths:
+  - backend/auth.py
+  - backend/app.py
+  - backend/db.py
+  - backend/desk_models.py
+  - backend/desk_store.py
+  - backend/routes/desk.py
+  - mobile/ios/EduMobile/EduDeskCameraModule.mm
+  - mobile/ios/EduMobile/AppDelegate.mm
+  t4_keywords:
+  - anti-spoiler
+  - 防泄题
+  - 隐私
+  - 家长越权
+  - camera_token
+  - device_token
+  - X-Desk-
+  - Health SSO
+  - UIScene
+  - AVCapture
+  - Vision
+  t3_paths:
+  - mobile/
+  - frontend/src/
