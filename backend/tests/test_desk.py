@@ -918,6 +918,132 @@ def test_remote_camera_calibration_settings_and_ephemeral_preview_frame(client, 
     assert client.get(f"/api/desk/sessions/{sid}/preview-frame").status_code == 404
 
 
+def test_trusted_lamp_camera_binding_auto_connect_and_revoke(client, helpers):
+    """固定灯杆机位一次扫码绑定 -> 无会话保持关摄待机 -> 次晚免扫码自动连 -> 一键解绑立刻失效."""
+    helpers.register_student(client, username="lamp_kid")
+    s1 = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid1 = s1["session_id"]
+
+    # 首次扫码带 remember_device=True
+    pair = client.post(
+        "/api/desk/pair",
+        json={
+            "code": s1["pair_code"],
+            "client": "ios-app",
+            "remember_device": True,
+            "device_name": "大路灯 iPhone 17 Pro Max",
+        },
+    ).get_json()
+    assert "owner_user_id" not in pair
+    trusted = pair["trusted_device"]
+    assert trusted["device_name"] == "大路灯 iPhone 17 Pro Max"
+    dev_token = trusted["device_token"]
+    dev_id = trusted["device_id"]
+
+    # 学生列表可见绑定设备，但不返回 token 摘要
+    listed = client.get("/api/desk/trusted-cameras").get_json()
+    assert len(listed) == 1
+    assert listed[0]["id"] == dev_id
+    assert "token_hash" not in listed[0]
+
+    # 今晚结束伴学 -> 灯杆机位探测 auto-connect 只能得到 waiting=True（绝不私自建会话）
+    client.post(f"/api/desk/sessions/{sid1}/end")
+    wait_res = client.post(
+        "/api/desk/camera/auto-connect",
+        json={"client": "ios-app"},
+        headers={"X-Desk-Device-Token": dev_token},
+    )
+    assert wait_res.status_code == 200
+    assert wait_res.get_json()["waiting"] is True
+
+    # 次晚学生在 iPad 开了新会话 -> 灯杆机位免扫码静默自动连入
+    s2 = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid2 = s2["session_id"]
+    auto_res = client.post(
+        "/api/desk/camera/auto-connect",
+        json={"client": "ios-app"},
+        headers={"X-Desk-Device-Token": dev_token},
+    )
+    assert auto_res.status_code == 200
+    auto_body = auto_res.get_json()
+    assert auto_body["waiting"] is False
+    assert auto_body["session_id"] == sid2
+    cam_tok2 = auto_body["camera_token"]
+    assert cam_tok2
+
+    # iPad 立刻看到相机已连
+    st2 = client.get(f"/api/desk/sessions/{sid2}").get_json()
+    assert st2["camera_connected"] is True
+
+    # 学生一键解绑 -> 设备 token 401 且当前会话相机 token 立刻失效
+    del_res = client.delete(f"/api/desk/trusted-cameras/{dev_id}")
+    assert del_res.status_code == 200
+    assert (
+        client.post(
+            "/api/desk/camera/auto-connect",
+            headers={"X-Desk-Device-Token": dev_token},
+        ).status_code
+        == 401
+    )
+    assert (
+        client.get(
+            f"/api/desk/sessions/{sid2}/camera-status",
+            headers={"X-Desk-Camera-Token": cam_tok2},
+        ).status_code
+        == 401
+    )
+
+
+def test_stuck_reason_classification_mistake_enrichment_and_weekend_drill(client, helpers, monkeypatch):
+    """卡壳错因分类沉淀到错题本（不泄题）+ stats 分布统计 + 周末同类微练生成."""
+    from desk_models import get_desk_solver
+
+    helpers.register_student(client, username="drill_kid")
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 23 题"})
+
+    # 模拟体面跳过并显式选定「辅助线/模型卡壳」且入错题本
+    fin = client.post(
+        f"/api/desk/sessions/{sid}/finish-problem",
+        json={
+            "parked": True,
+            "park_note": "我已知道：AB=AC；还没弄懂：怎么构造相似三角形辅助线",
+            "stuck_reason": "aux_line",
+            "save_to_mistakes": True,
+        },
+    )
+    assert fin.status_code == 200
+    fbody = fin.get_json()
+    assert fbody["summary"]["stuck_reason"] == "aux_line"
+    assert fbody["summary"]["stuck_reason_label"] == "辅助线/模型卡壳"
+    assert fbody["saved_mistake_id"] is not None
+
+    # 错题本记录不含答案但带精准卡壳原因
+    mistakes = client.get("/api/mistakes").get_json()
+    saved = [m for m in mistakes if m["id"] == fbody["saved_mistake_id"]][0]
+    assert "辅助线/模型卡壳" in saved["reason"]
+    assert saved["correct_answer"] == ""
+
+    # stats 返回卡壳分布和周末聚焦点
+    stats = client.get("/api/desk/stats?days=14").get_json()
+    assert stats["stuck_breakdown"][0]["reason"] == "aux_line"
+    assert stats["weekend_focus"]["top_reason"] == "aux_line"
+    assert stats["weekend_focus"]["top_label"] == "辅助线/模型卡壳"
+
+    # 周末同类微练（在无外部 API 密钥时走安全兜底模板也能返回结构化微练题）
+    monkeypatch.setattr(get_desk_solver(), "api_key", None)
+    drill_res = client.post("/api/desk/weekend-drill", json={"days": 14, "count": 2})
+    assert drill_res.status_code == 200
+    dbody = drill_res.get_json()
+    assert dbody["focus_reason"] == "aux_line"
+    assert dbody["focus_label"] == "辅助线/模型卡壳"
+    assert len(dbody["drills"]) == 2
+    assert dbody["drills"][0]["first_step_goal"]
+    assert dbody["drills"][0]["self_check_clue"]
+
+
+
 
 
 

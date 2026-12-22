@@ -1189,7 +1189,12 @@ export const api = {
     }),
   finishDeskProblem: (
     sessionId: string,
-    payload: { parked: boolean; park_note?: string; save_to_mistakes?: boolean }
+    payload: {
+      parked: boolean
+      park_note?: string
+      save_to_mistakes?: boolean
+      stuck_reason?: DeskStuckReason | ''
+    }
   ) =>
     request<DeskFinishResponse>(`/api/desk/sessions/${sessionId}/finish-problem`, {
       method: 'POST',
@@ -1197,6 +1202,20 @@ export const api = {
     }),
   listDeskLogs: (days = 14) => request<DeskLogItem[]>(`/api/desk/logs?days=${days}`),
   getDeskStats: (days = 14) => request<DeskExperimentStats>(`/api/desk/stats?days=${days}`),
+  generateDeskWeekendDrill: (payload?: {
+    days?: number
+    focus_reason?: DeskStuckReason | ''
+    count?: number
+  }) =>
+    request<DeskWeekendDrillResponse>('/api/desk/weekend-drill', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
+  listDeskTrustedCameras: () => request<DeskTrustedCameraItem[]>('/api/desk/trusted-cameras'),
+  revokeDeskTrustedCamera: (deviceId: number) =>
+    request<{ ok: boolean; id: number }>(`/api/desk/trusted-cameras/${deviceId}`, {
+      method: 'DELETE',
+    }),
   updateDeskTransfer: (
     logId: number,
     transfer_status: 'pending' | 'step1_ok' | 'full_ok' | 'skipped'
@@ -1208,11 +1227,37 @@ export const api = {
         body: JSON.stringify({ transfer_status }),
       }
     ),
-  pairDeskCamera: (code: string, client = 'ios-app') =>
+  pairDeskCamera: (
+    code: string,
+    client = 'ios-app',
+    opts?: { rememberDevice?: boolean; deviceName?: string }
+  ) =>
     request<DeskPairResponse>('/api/desk/pair', {
       method: 'POST',
       skipAuth: true,
-      body: JSON.stringify({ code, client }),
+      body: JSON.stringify({
+        code,
+        client,
+        remember_device: Boolean(opts?.rememberDevice),
+        device_name: opts?.deviceName || '灯杆观察眼',
+      }),
+    }),
+  bindDeskTrustedCamera: (sessionId: string, cameraToken: string, deviceName = '灯杆观察眼') =>
+    request<{ ok: boolean; trusted_device: DeskTrustedDeviceCredentials }>(
+      `/api/desk/sessions/${sessionId}/camera/bind`,
+      {
+        method: 'POST',
+        skipAuth: true,
+        headers: { 'X-Desk-Camera-Token': cameraToken },
+        body: JSON.stringify({ device_name: deviceName, client: 'ios-app' }),
+      }
+    ),
+  autoConnectDeskCamera: (deviceToken: string, client = 'ios-app') =>
+    request<DeskAutoConnectResponse>('/api/desk/camera/auto-connect', {
+      method: 'POST',
+      skipAuth: true,
+      headers: { 'X-Desk-Device-Token': deviceToken },
+      body: JSON.stringify({ client }),
     }),
   getDeskCameraStatus: (sessionId: string, cameraToken: string, ackCmdId?: string) =>
     request<{
@@ -1636,11 +1681,39 @@ export type DeskStatsBucket = {
   transfer_pass_rate: number | null
 }
 
+export type DeskStuckReason =
+  | 'read_miss'
+  | 'aux_line'
+  | 'algebra_slip'
+  | 'case_split'
+  | 'concept_gap'
+
 export type DeskExperimentStats = {
   days: number
   overall: DeskStatsBucket
   A_timer: DeskStatsBucket
   B_vision: DeskStatsBucket
+  stuck_breakdown?: { reason: DeskStuckReason | string; label: string; count: number }[]
+  weekend_focus?: {
+    top_reason: string
+    top_label: string
+    recent_topics: string[]
+  }
+}
+
+export type DeskTrustedDeviceCredentials = {
+  device_id: number
+  device_token: string
+  device_name: string
+  client_type: string
+}
+
+export type DeskTrustedCameraItem = {
+  id: number
+  device_name: string
+  client_type: string
+  created_at: string
+  last_seen_at: string | null
 }
 
 export type DeskPairResponse = {
@@ -1648,6 +1721,36 @@ export type DeskPairResponse = {
   camera_token: string
   experiment_mode: 'A_timer' | 'B_vision'
   problem: DeskProblemState | null
+  camera_settings?: DeskCameraSettings
+  trusted_device?: DeskTrustedDeviceCredentials
+}
+
+export type DeskAutoConnectResponse =
+  | { waiting: true; device_name: string }
+  | {
+      waiting: false
+      device_name: string
+      session_id: string
+      camera_token: string
+      experiment_mode: 'A_timer' | 'B_vision'
+      problem: DeskProblemState | null
+      camera_settings?: DeskCameraSettings
+    }
+
+export type DeskWeekendDrillItem = {
+  title: string
+  topic_tag: string
+  stuck_reason_label: string
+  problem_text: string
+  first_step_goal: string
+  self_check_clue: string
+}
+
+export type DeskWeekendDrillResponse = {
+  focus_reason: string
+  focus_label: string
+  source_count: number
+  drills: DeskWeekendDrillItem[]
 }
 
 export type DeskFinishResponse = {
@@ -1662,6 +1765,8 @@ export type DeskFinishResponse = {
     misread_count: number
     parked: boolean
     park_note: string
+    stuck_reason?: string
+    stuck_reason_label?: string
     transfer_prompt: string
   }
 }
@@ -1677,6 +1782,8 @@ export type DeskLogItem = {
   misread_count: number
   parked: number
   park_note: string | null
+  stuck_reason?: string | null
+  stuck_reason_label?: string | null
   transfer_prompt: string | null
   transfer_status: 'pending' | 'step1_ok' | 'full_ok' | 'skipped'
   saved_mistake_id: number | null

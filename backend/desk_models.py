@@ -748,6 +748,100 @@ class DeskSolverClient:
             logger.warning("desk Layer B spoiler guard unavailable (%s); failing closed to safe template", e)
             return False, "guard_unavailable"
 
+    def generate_weekend_drill(
+        self,
+        weak_items: list[dict[str, Any]],
+        focus_reason_label: str,
+        count: int = 3,
+    ) -> list[dict[str, str]]:
+        """基于近两周高频卡壳类型生成 2-3 道「只写第一步」周末同类微练（不给完整答案）."""
+        n = max(1, min(3, int(count or 3)))
+        compact = [
+            {
+                "topic": str(x.get("topic_tag") or "初三数学")[:30],
+                "label": str(x.get("problem_label") or "")[:30],
+                "stuck_reason": str(x.get("stuck_reason_label") or focus_reason_label)[:20],
+                "park_note": str(x.get("park_note") or "")[:100],
+            }
+            for x in weak_items[:8]
+        ]
+        prompt = (
+            "你是初三数学启发式教练。请根据学生近两周的高频卡壳记录，出 "
+            f"{n} 道简短的初三数学「第一步突破微练题」，专攻薄弱点「{focus_reason_label}」。\n"
+            "严格要求：\n"
+            "1. 每道题紧扣中国初三中考数学（二次函数、圆、相似三角形、全等/辅助线、一元二次方程/分类讨论），题干简洁清晰，可用 $...$ 写公式。\n"
+            "2. 只练「破题第一步」（如圈出隐藏条件、画出关键辅助线或列出第一步方程），绝不在题目或线索里直接给完整解题过程或最终数值答案。\n"
+            "3. 严格输出合法 JSON 对象：{\"drills\": [{\"title\": \"短标题\", \"topic_tag\": \"知识点\", "
+            "\"problem_text\": \"题干\", \"first_step_goal\": \"只需写出哪一步（≤28字）\", "
+            "\"self_check_clue\": \"写完第一步后自我核对的一句启发线索（≤40字，不含最终答案）\"}]}\n\n"
+            f"学生近两周卡壳记录：\n{json.dumps(compact, ensure_ascii=False)}"
+        )
+        if not self.configured():
+            return _fallback_weekend_drills(compact, focus_reason_label, n)
+        try:
+            res = self._call_json(
+                prompt, model=self.hint_model, temperature=0.35, timeout=22.0, max_tokens=2048
+            )
+            raw_list = res.get("drills")
+            if not isinstance(raw_list, list) or not raw_list:
+                return _fallback_weekend_drills(compact, focus_reason_label, n)
+            out: list[dict[str, str]] = []
+            for item in raw_list[:n]:
+                if not isinstance(item, dict):
+                    continue
+                pt = str(item.get("problem_text") or "").strip()
+                if not pt:
+                    continue
+                out.append(
+                    {
+                        "title": str(item.get("title") or f"{focus_reason_label}微练")[:40],
+                        "topic_tag": str(item.get("topic_tag") or "初三数学")[:24],
+                        "stuck_reason_label": focus_reason_label,
+                        "problem_text": pt[:600],
+                        "first_step_goal": str(item.get("first_step_goal") or "写出第一步关键关系式或辅助线")[:60],
+                        "self_check_clue": str(item.get("self_check_clue") or "检查题干里有没有尚未用上的等量或隐藏条件")[:100],
+                    }
+                )
+            return out or _fallback_weekend_drills(compact, focus_reason_label, n)
+        except LLMError as e:
+            logger.warning("desk weekend drill generation failed: %s", e)
+            return _fallback_weekend_drills(compact, focus_reason_label, n)
+
+
+def _fallback_weekend_drills(
+    compact: list[dict[str, Any]], focus_reason_label: str, n: int
+) -> list[dict[str, str]]:
+    topics = [x.get("topic") or "初三数学" for x in compact if x.get("topic")]
+    t1 = topics[0] if topics else "几何综合"
+    t2 = topics[1] if len(topics) > 1 else "二次函数"
+    templates = [
+        {
+            "title": f"第一步破题 · {t1}",
+            "topic_tag": t1,
+            "stuck_reason_label": focus_reason_label,
+            "problem_text": "已知 $\\triangle ABC$ 中 $AB=AC$，$D$ 为 $BC$ 上一点，过 $D$ 作 $DE \\perp AB$ 于 $E$，$DF \\perp AC$ 于 $F$，求证 $DE+DF$ 为定值。",
+            "first_step_goal": "只写第一步：标出可用的等面积拆分或辅助线",
+            "self_check_clue": "把 $\\triangle ABC$ 沿 $AD$ 拆成两个小三角形，高分别是哪两条？",
+        },
+        {
+            "title": f"第一步破题 · {t2}",
+            "topic_tag": t2,
+            "stuck_reason_label": focus_reason_label,
+            "problem_text": "已知抛物线 $y = x^2 - 2mx + m^2 - 1$ 与直线 $y = x + 1$ 有两个不同交点，求 $m$ 的取值范围。",
+            "first_step_goal": "只写第一步：联立化为标准一元二次方程并写出判别条件",
+            "self_check_clue": "先整理成 $ax^2+bx+c=0$ 的形式，再检查 $\\Delta > 0$ 是否漏掉符号。",
+        },
+        {
+            "title": "第一步破题 · 分类讨论防漏解",
+            "topic_tag": "方程与几何分类",
+            "stuck_reason_label": focus_reason_label,
+            "problem_text": "已知等腰三角形的一条边长为 $4$，另一条边长为 $9$，或方程 $(k-1)x^2 - 2x + 1 = 0$ 有实数根，求对应参数的所有可能情况。",
+            "first_step_goal": "只写第一步：列出所有需要分类的前提分支",
+            "self_check_clue": "先检查最高次项系数能否为 $0$，以及三边不等式是否成立。",
+        },
+    ]
+    return templates[:n]
+
 
 # 单例工厂 (测试中可通过 monkeypatch 替换)
 _vision_client: DeskVisionClient | None = None

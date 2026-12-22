@@ -54,6 +54,90 @@ if [[ ! -f "$EXPORT_OPTIONS" ]]; then
     fail "$EXPORT_OPTIONS not found"
 fi
 
+# 若未显式传 EDU_ASC_*，自动从本机 .env 读取共享 App Store Connect API Key（绝不打印值）
+if [[ -z "${EDU_ASC_KEY_ID:-}" || -z "${EDU_ASC_ISSUER_ID:-}" ]]; then
+    for env_candidate in "$PROJ_ROOT/.env" "$HOME/.env" "$HOME/work/personal/health-llm-driven/.env"; do
+        if [[ -f "$env_candidate" ]]; then
+            # 仅提取所需两个变量，避免污染其他环境变量
+            _kid=$(grep -E '^APP_STORE_CONNECT_API_KEY=' "$env_candidate" | head -n 1 | cut -d= -f2- | tr -d "\"' \r") || true
+            _iss=$(grep -E '^APP_STORE_CONNECT_ISSUER_ID=' "$env_candidate" | head -n 1 | cut -d= -f2- | tr -d "\"' \r") || true
+            if [[ -n "$_kid" && -n "$_iss" && -f "$HOME/.appstoreconnect/private_keys/AuthKey_${_kid}.p8" ]]; then
+                EDU_ASC_KEY_ID="$_kid"
+                EDU_ASC_ISSUER_ID="$_iss"
+                EDU_ASC_KEY_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_${_kid}.p8"
+                break
+            fi
+        fi
+    done
+fi
+
+# 自动匹配本机有效 Distribution 证书 SHA-1 与 App Store Provisioning Profile（避免无 Xcode GUI 登录时自动签名失败）
+AUTO_SIGN_ARGS=()
+ACTIVE_EXPORT_OPTIONS="$EXPORT_OPTIONS"
+PROFILE_MATCH=$(python3 - <<'PY' 2>/dev/null || true
+import glob, hashlib, os, plistlib, subprocess, datetime
+
+try:
+    id_out = subprocess.check_output(["security", "find-identity", "-v", "-p", "codesigning"], text=True)
+except Exception:
+    raise SystemExit(0)
+
+local_sha1s = set()
+for line in id_out.splitlines():
+    parts = line.strip().split()
+    if len(parts) >= 2 and len(parts[1]) == 40 and "Distribution" in line:
+        local_sha1s.add(parts[1].upper())
+
+now = datetime.datetime.now(datetime.timezone.utc)
+best = None
+for root in (
+    os.path.expanduser("~/Library/Developer/Xcode/UserData/Provisioning Profiles"),
+    os.path.expanduser("~/Library/MobileDevice/Provisioning Profiles"),
+):
+    if not os.path.isdir(root):
+        continue
+    for p in glob.glob(os.path.join(root, "*.mobileprovision")):
+        try:
+            raw = subprocess.check_output(["security", "cms", "-D", "-i", p], stderr=subprocess.DEVNULL)
+            pl = plistlib.loads(raw)
+        except Exception:
+            continue
+        ent = pl.get("Entitlements") or {}
+        if ent.get("application-identifier") != "QA2U724DAN.life.executor.edu.mobile":
+            continue
+        if ent.get("get-task-allow") is not False:
+            continue
+        if pl.get("IsXcodeManaged") or str(pl.get("Name", "")).startswith("iOS Team "):
+            continue
+        exp = pl.get("ExpirationDate")
+        if not exp or exp.replace(tzinfo=datetime.timezone.utc) <= now:
+            continue
+        matched_sha1 = None
+        for cert in pl.get("DeveloperCertificates", []):
+            sha = hashlib.sha1(cert).hexdigest().upper()
+            if sha in local_sha1s:
+                matched_sha1 = sha
+                break
+        if matched_sha1:
+            cand = (exp.timestamp(), matched_sha1, pl.get("Name", ""))
+            if best is None or cand[0] > best[0]:
+                best = cand
+if best:
+    print(f"{best[1]}\t{best[2]}")
+PY
+)
+if [[ -n "$PROFILE_MATCH" ]]; then
+    MATCHED_CERT_SHA1=$(printf '%s' "$PROFILE_MATCH" | cut -f1)
+    MATCHED_PROFILE_NAME=$(printf '%s' "$PROFILE_MATCH" | cut -f2)
+    ok "matched local Distribution cert + profile: $MATCHED_PROFILE_NAME"
+    AUTO_SIGN_ARGS=(
+        CODE_SIGN_STYLE=Manual
+        DEVELOPMENT_TEAM=QA2U724DAN
+        CODE_SIGN_IDENTITY="$MATCHED_CERT_SHA1"
+        PROVISIONING_PROFILE_SPECIFIER="$MATCHED_PROFILE_NAME"
+    )
+fi
+
 # 决定上传方式 (按优先级):
 #   1. ASC API key (.p8 + key id + issuer)            CI 用
 #   2. App-specific password (Apple ID + 16位密码)    日常推荐
@@ -108,14 +192,25 @@ mkdir -p "$BUILD_DIR"
 # ---------------------------------------------------------------
 step "Archiving (Release, generic iOS device)..."
 
-xcodebuild \
-    -workspace "$WORKSPACE" \
-    -scheme "$SCHEME" \
-    -configuration "$CONFIGURATION" \
-    -destination "generic/platform=iOS" \
-    -archivePath "$ARCHIVE_PATH" \
-    -allowProvisioningUpdates \
-    archive
+if [[ ${#AUTO_SIGN_ARGS[@]} -gt 0 ]]; then
+    xcodebuild \
+        -workspace "$WORKSPACE" \
+        -scheme "$SCHEME" \
+        -configuration "$CONFIGURATION" \
+        -destination "generic/platform=iOS" \
+        -archivePath "$ARCHIVE_PATH" \
+        "${AUTO_SIGN_ARGS[@]}" \
+        archive
+else
+    xcodebuild \
+        -workspace "$WORKSPACE" \
+        -scheme "$SCHEME" \
+        -configuration "$CONFIGURATION" \
+        -destination "generic/platform=iOS" \
+        -archivePath "$ARCHIVE_PATH" \
+        -allowProvisioningUpdates \
+        archive
+fi
 
 [[ -d "$ARCHIVE_PATH" ]] || fail "archive failed"
 ok "archive at $ARCHIVE_PATH"
@@ -128,11 +223,43 @@ fi
 # ---------------------------------------------------------------
 step "Exporting IPA..."
 
-xcodebuild \
+if [[ -n "${MATCHED_CERT_SHA1:-}" && -n "${MATCHED_PROFILE_NAME:-}" ]]; then
+    ACTIVE_EXPORT_OPTIONS="$BUILD_DIR/ExportOptionsManual.plist"
+    cat > "$ACTIVE_EXPORT_OPTIONS" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>method</key>
+    <string>app-store-connect</string>
+    <key>teamID</key>
+    <string>QA2U724DAN</string>
+    <key>signingStyle</key>
+    <string>manual</string>
+    <key>signingCertificate</key>
+    <string>${MATCHED_CERT_SHA1}</string>
+    <key>stripSwiftSymbols</key>
+    <true/>
+    <key>uploadSymbols</key>
+    <true/>
+    <key>manageAppVersionAndBuildNumber</key>
+    <false/>
+    <key>provisioningProfiles</key>
+    <dict>
+        <key>life.executor.edu.mobile</key>
+        <string>${MATCHED_PROFILE_NAME}</string>
+    </dict>
+</dict>
+</plist>
+PL
+fi
+
+# 强制系统 /usr/bin/rsync 优先，避免 Homebrew rsync 3.5+ 拒绝 Apple -E 扩展属性参数导致 exportArchive 失败
+PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" xcodebuild \
     -exportArchive \
     -archivePath "$ARCHIVE_PATH" \
     -exportPath "$EXPORT_DIR" \
-    -exportOptionsPlist "$EXPORT_OPTIONS" \
+    -exportOptionsPlist "$ACTIVE_EXPORT_OPTIONS" \
     -allowProvisioningUpdates
 
 IPA_PATH=$(find "$EXPORT_DIR" -name "*.ipa" | head -1)
@@ -159,6 +286,13 @@ case "$UPLOAD_MODE" in
             cp "$EDU_ASC_KEY_PATH" "$EXPECTED_KEY"
             ok "key copied to $EXPECTED_KEY"
         fi
+        xcrun altool --validate-app \
+            -f "$IPA_PATH" \
+            -t ios \
+            --apiKey "$EDU_ASC_KEY_ID" \
+            --apiIssuer "$EDU_ASC_ISSUER_ID" \
+            --output-format json
+        ok "altool validate passed"
         xcrun altool --upload-app \
             -f "$IPA_PATH" \
             -t ios \

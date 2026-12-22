@@ -664,10 +664,65 @@ class DeskSessionStore:
                 conn.execute("DELETE FROM desk_pair_attempts WHERE client_ip = ?", (ip,))
             return {
                 "session_id": s.session_id,
+                "owner_user_id": s.owner_user_id,
                 "camera_token": s.camera_token,
                 "experiment_mode": s.experiment_mode,
                 "problem": s.public_problem_view(now_ts),
+                "camera_settings": dict(s.camera_settings),
             }, None
+
+    def attach_trusted_camera(
+        self, owner_user_id: int, client_kind: str = "ios-app"
+    ) -> dict[str, Any] | None:
+        """固定灯杆观察眼自动接入该学生当前已开启的活跃伴学会话 (无活跃会话时返回 None, 绝不私自建会话)."""
+        now_ts = _now()
+        cutoff = now_ts - SESSION_TTL_SEC
+        with self._tx(write=True) as conn:
+            self._cleanup_expired(conn, now_ts)
+            row = conn.execute(
+                """SELECT session_id FROM desk_sessions
+                   WHERE owner_user_id = ? AND ended = 0 AND updated_at >= ?
+                   ORDER BY updated_at DESC LIMIT 1""",
+                (owner_user_id, cutoff),
+            ).fetchone()
+            if not row:
+                return None
+            s = self._load(conn, row["session_id"])
+            if not s or s.ended:
+                return None
+            s.pair_code = ""
+            s.pair_code_expires_at = 0.0
+            s.camera_token = secrets.token_urlsafe(32)
+            s.camera_connected = True
+            s.camera_last_seen = now_ts
+            s.camera_client = (client_kind or "ios-app")[:24]
+            s.updated_at = now_ts
+            self._save(conn, s, "camera_auto_connected")
+            return {
+                "session_id": s.session_id,
+                "camera_token": s.camera_token,
+                "experiment_mode": s.experiment_mode,
+                "problem": s.public_problem_view(now_ts),
+                "camera_settings": dict(s.camera_settings),
+            }
+
+    def disconnect_camera_for_student(self, owner_user_id: int) -> None:
+        """解绑固定机位时立即失效当前活跃会话的相机 token."""
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            rows = conn.execute(
+                "SELECT session_id FROM desk_sessions WHERE owner_user_id = ? AND ended = 0",
+                (owner_user_id,),
+            ).fetchall()
+            for r in rows:
+                s = self._load(conn, r["session_id"])
+                if not s or s.ended:
+                    continue
+                s.camera_token = None
+                s.camera_connected = False
+                s.pending_camera_cmd = None
+                s.updated_at = now_ts
+                self._save(conn, s, "camera_revoked")
 
     def get_session_for_student(self, session_id: str, owner_user_id: int) -> DeskSession | None:
         with self._tx(write=False) as conn:
@@ -1382,6 +1437,8 @@ class DeskSessionStore:
                 "problem_text": extract.get("problem_text", ""),
                 "duration_sec": elapsed,
                 "hints_count": len(p.hints_given),
+                "hints_given": [str(h.get("question") or "") for h in p.hints_given if h.get("question")],
+                "hint_reason_tags": [str(h.get("reason_tag") or "") for h in p.hints_given if h.get("reason_tag")],
                 "misread_count": p.misread_count,
                 "transfer_prompt": blueprint.get("transfer_prompt", ""),
             }

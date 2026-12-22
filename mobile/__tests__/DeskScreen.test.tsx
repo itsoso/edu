@@ -65,6 +65,15 @@ describe('EduMobile 原生下一笔双屏', () => {
       solver_protocol: 'openai',
     })
     jest.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    jest.spyOn(api, 'listDeskTrustedCameras').mockResolvedValue([
+      {
+        id: 9,
+        device_name: '大路灯 iPhone 17 Pro Max',
+        client_type: 'ios-app',
+        created_at: '2026-12-22T00:00:00Z',
+        last_seen_at: '2026-12-22T00:10:00Z',
+      },
+    ])
     jest.spyOn(api, 'getDeskStats').mockResolvedValue({
       days: 14,
       overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
@@ -146,7 +155,10 @@ describe('EduMobile 原生下一笔双屏', () => {
     })
     await flushPromises()
 
-    expect(pairSpy).toHaveBeenCalledWith('ABC234', 'ios-app')
+    expect(pairSpy).toHaveBeenCalledWith('ABC234', 'ios-app', {
+      rememberDevice: true,
+      deviceName: '灯杆观察眼',
+    })
 
     await act(async () => {
       tree.unmount()
@@ -170,6 +182,7 @@ describe('EduMobile 原生下一笔双屏', () => {
       solver_protocol: 'openai',
     })
     jest.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    jest.spyOn(api, 'listDeskTrustedCameras').mockResolvedValue([])
     jest.spyOn(api, 'getDeskStats').mockResolvedValue({
       days: 14,
       overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
@@ -234,13 +247,102 @@ describe('EduMobile 原生下一笔双屏', () => {
     })
     await flushPromises()
 
-    expect(findByText(tree.root, '对照图与机位侧栏').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '点图问卡点 · 机位侧栏').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '最新草稿').length).toBeGreaterThan(0)
     expect(findByText(tree.root, '单栏专注').length).toBeGreaterThan(0)
 
     await act(async () => {
       findPressableWithText(tree.root, '2×').props.onPress()
     })
     expect(settingsSpy).toHaveBeenCalledWith('desk_ipad_split', { zoom: 2, trigger_preview: true })
+
+    await act(async () => {
+      tree.unmount()
+    })
+  })
+
+  it('支持展示并一键生成周末同类微练与解绑固定灯杆机位', async () => {
+    jest.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen4-max',
+      solver_configured: true,
+      solver_model: 'qwen4-max',
+      hint_model: 'qwen4-max',
+      solver_protocol: 'openai',
+    })
+    jest.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: null })
+    jest.spyOn(api, 'listDeskTrustedCameras').mockResolvedValue([
+      {
+        id: 7,
+        device_name: '大路灯 iPhone',
+        client_type: 'ios-app',
+        created_at: '2026-12-22T00:00:00Z',
+        last_seen_at: '2026-12-22T01:00:00Z',
+      },
+    ])
+    const revokeSpy = jest.spyOn(api, 'revokeDeskTrustedCamera').mockResolvedValue({ ok: true, id: 7 })
+    jest.spyOn(api, 'listDeskLogs').mockResolvedValue([
+      {
+        id: 11,
+        study_date: '2026-12-22',
+        experiment_mode: 'B_vision',
+        problem_label: '第 23 题',
+        topic_tag: '几何综合',
+        duration_sec: 600,
+        hints_count: 2,
+        misread_count: 0,
+        parked: 1,
+        park_note: '不会作辅助线',
+        stuck_reason: 'aux_line',
+        stuck_reason_label: '辅助线/模型卡壳',
+        transfer_prompt: null,
+        transfer_status: 'pending',
+        saved_mistake_id: null,
+        created_at: '2026-12-22T00:00:00Z',
+      },
+    ])
+    jest.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 1, avg_duration_sec: 600, max_duration_sec: 600, avg_hints: 2, misread_total: 0, parked_count: 1, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 1, avg_duration_sec: 600, max_duration_sec: 600, avg_hints: 2, misread_total: 0, parked_count: 1, transfer_checked: 0, transfer_pass_rate: null },
+      stuck_breakdown: [{ reason: 'aux_line', label: '辅助线/模型卡壳', count: 1 }],
+      weekend_focus: { top_reason: 'aux_line', top_label: '辅助线/模型卡壳', recent_topics: ['几何综合'] },
+    })
+    const drillSpy = jest.spyOn(api, 'generateDeskWeekendDrill').mockResolvedValue({
+      focus_reason: 'aux_line',
+      focus_label: '辅助线/模型卡壳',
+      source_count: 1,
+      drills: [
+        {
+          title: '第一步破题 · 几何综合',
+          topic_tag: '几何综合',
+          stuck_reason_label: '辅助线/模型卡壳',
+          problem_text: '已知等腰三角形 ABC 中 AB=AC',
+          first_step_goal: '画出底边上的中线或高',
+          self_check_clue: '三线合一会产生哪两个全等三角形？',
+        },
+      ],
+    })
+
+    let tree!: renderer.ReactTestRenderer
+    await act(async () => {
+      tree = renderer.create(<DeskScreen navigation={{ goBack: jest.fn() }} />)
+    })
+    await flushPromises()
+
+    expect(findByText(tree.root, '大路灯 iPhone').length).toBeGreaterThan(0)
+    await act(async () => {
+      findPressableWithText(tree.root, '解绑').props.onPress()
+    })
+    expect(revokeSpy).toHaveBeenCalledWith(7)
+
+    await act(async () => {
+      findPressableWithText(tree.root, '🎯 周末同类微练').props.onPress()
+    })
+    await flushPromises()
+    expect(drillSpy).toHaveBeenCalled()
+    expect(findByText(tree.root, '第一步破题 · 几何综合').length).toBeGreaterThan(0)
 
     await act(async () => {
       tree.unmount()

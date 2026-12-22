@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import hashlib
 import json
 import logging
+import secrets
 import time
 from typing import Any
 
@@ -38,6 +40,61 @@ bp = Blueprint("desk", __name__)
 MAX_FRAME_BYTES = 12 * 1024 * 1024  # 12MB 单帧上限
 T0_BLUEPRINT_WAIT_SEC = 5.0         # T0 识题/预解进行中时, 求助最多短暂等待 5s 拿到完整蓝图
 T0_BLUEPRINT_POLL_SEC = 0.35
+
+STUCK_REASON_LABELS: dict[str, str] = {
+    "read_miss": "读题漏条件",
+    "aux_line": "辅助线/模型卡壳",
+    "algebra_slip": "代数变形/计算卡壳",
+    "case_split": "分类讨论漏解",
+    "concept_gap": "思路无从下手",
+}
+
+
+def _hash_device_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _create_trusted_camera(
+    owner_user_id: int, device_name: str = "灯杆观察眼", client_type: str = "ios-app"
+) -> dict[str, Any]:
+    raw_token = f"dcam_{secrets.token_urlsafe(32)}"
+    tok_hash = _hash_device_token(raw_token)
+    clean_name = (device_name or "灯杆观察眼").strip()[:40] or "灯杆观察眼"
+    clean_client = (client_type or "ios-app").strip()[:24] or "ios-app"
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    with db() as conn:
+        # 同一学生最多保留 3 台有效常驻灯杆机位，避免历史无用记录堆积
+        cur = conn.execute(
+            """INSERT INTO desk_trusted_cameras
+               (owner_user_id, device_name, client_type, token_hash, last_seen_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (owner_user_id, clean_name, clean_client, tok_hash, now_iso),
+        )
+        device_id = cur.lastrowid
+    return {
+        "device_id": device_id,
+        "device_token": raw_token,
+        "device_name": clean_name,
+        "client_type": clean_client,
+    }
+
+
+def _infer_stuck_reason(
+    explicit: str, park_note: str, topic_tag: str, hint_reason_tags: list[str]
+) -> str:
+    norm = (explicit or "").strip()
+    if norm in STUCK_REASON_LABELS:
+        return norm
+    hay = f"{park_note} {topic_tag} {' '.join(hint_reason_tags)}".lower()
+    if any(k in hay for k in ("分类", "讨论", "漏解", "取值范围", "两种情况", "多种情况")):
+        return "case_split"
+    if any(k in hay for k in ("辅助线", "相似", "全等", "圆", "几何", "中点", "垂线", "模型", "旋转")):
+        return "aux_line"
+    if any(k in hay for k in ("抄错", "漏看", "条件", "读题", "没看清", "看漏", "copy_slip")):
+        return "read_miss"
+    if any(k in hay for k in ("算错", "符号", "配方", "因式", "化简", "方程", "变形", "计算", "移项")):
+        return "algebra_slip"
+    return "concept_gap"
 
 
 def _safe_int(val: Any, default: int) -> int:
@@ -387,17 +444,114 @@ def _client_ip() -> str:
 
 @bp.post("/api/desk/pair")
 def pair_camera():
-    """iPhone 采集端消费一次性 6 位配对码, 换取本会话专属的临时 camera_token (原子防暴力猜码频控)."""
+    """iPhone 采集端消费一次性 6 位配对码, 换取本会话专属的临时 camera_token (可选同时绑定固定灯杆机位)."""
     ip = _client_ip()
     payload = request.get_json(silent=True) or {}
     code = payload.get("code", "")
     client_kind = payload.get("client", "web")
+    remember_device = bool(payload.get("remember_device", False))
+    device_name = str(payload.get("device_name") or "灯杆观察眼").strip()[:40]
     paired, err = desk_store.pair_camera_atomic(code, client_kind=client_kind, client_ip=ip)
     if err == "too_many_pair_attempts":
         return jsonify({"error": "too_many_pair_attempts"}), 429
     if not paired:
         return jsonify({"error": "invalid_or_expired_pair_code"}), 404
+    owner_uid = paired.pop("owner_user_id", None)
+    if remember_device and owner_uid:
+        paired["trusted_device"] = _create_trusted_camera(
+            owner_user_id=int(owner_uid),
+            device_name=device_name,
+            client_type=str(client_kind or "ios-app"),
+        )
     return jsonify(paired)
+
+
+@bp.post("/api/desk/sessions/<session_id>/camera/bind")
+def bind_trusted_camera(session_id: str):
+    """已配对的观察眼一键绑定为常用固定灯杆机位 (免每晚拆机扫码)."""
+    s, err = _resolve_camera_or_student_session(session_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    device_name = str(payload.get("device_name") or "灯杆观察眼").strip()[:40]
+    client_type = str(payload.get("client") or s.camera_client or "ios-app").strip()[:24]
+    bound = _create_trusted_camera(
+        owner_user_id=s.owner_user_id,
+        device_name=device_name,
+        client_type=client_type,
+    )
+    return jsonify({"ok": True, "trusted_device": bound}), 201
+
+
+@bp.post("/api/desk/camera/auto-connect")
+def auto_connect_camera():
+    """固定灯杆观察眼凭 X-Desk-Device-Token 静默探测学生是否已在 iPad 开启伴学会话.
+
+    隐私边界: 无活跃会话时仅返回 waiting=true，相机端保持关闭摄像头待机，绝不私自建会话。
+    """
+    dev_token = request.headers.get("X-Desk-Device-Token", "").strip()
+    if not dev_token:
+        return jsonify({"error": "missing_device_token"}), 401
+    tok_hash = _hash_device_token(dev_token)
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    with db() as conn:
+        row = conn.execute(
+            """SELECT id, owner_user_id, device_name, client_type
+               FROM desk_trusted_cameras
+               WHERE token_hash = ? AND revoked_at IS NULL""",
+            (tok_hash,),
+        ).fetchone()
+        if not row:
+            return jsonify({"error": "invalid_or_revoked_device_token"}), 401
+        conn.execute(
+            "UPDATE desk_trusted_cameras SET last_seen_at = ? WHERE id = ?",
+            (now_iso, row["id"]),
+        )
+        owner_uid = int(row["owner_user_id"])
+        device_name = str(row["device_name"])
+        client_type = str(row["client_type"] or "ios-app")
+
+    payload = request.get_json(silent=True) or {}
+    client_kind = str(payload.get("client") or client_type or "ios-app")[:24]
+    attached = desk_store.attach_trusted_camera(owner_uid, client_kind=client_kind)
+    if not attached:
+        return jsonify({"waiting": True, "device_name": device_name})
+    return jsonify({"waiting": False, "device_name": device_name, **attached})
+
+
+@bp.get("/api/desk/trusted-cameras")
+@student_only
+def list_trusted_cameras():
+    """学生查看已绑定的常驻灯杆观察眼列表."""
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT id, device_name, client_type, created_at, last_seen_at
+               FROM desk_trusted_cameras
+               WHERE owner_user_id = ? AND revoked_at IS NULL
+               ORDER BY id DESC LIMIT 10""",
+            (g.owner_id,),
+        ).fetchall()
+    return jsonify(rows_to_dicts(rows))
+
+
+@bp.delete("/api/desk/trusted-cameras/<int:device_id>")
+@student_only
+def revoke_trusted_camera(device_id: int):
+    """学生一键解绑固定灯杆观察眼，并立即断开当前会话相机令牌."""
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    with db() as conn:
+        row = conn.execute(
+            "SELECT owner_user_id FROM desk_trusted_cameras WHERE id = ? AND revoked_at IS NULL",
+            (device_id,),
+        ).fetchone()
+        if not row or int(row["owner_user_id"]) != g.owner_id:
+            return jsonify({"error": "not_found"}), 404
+        conn.execute(
+            "UPDATE desk_trusted_cameras SET revoked_at = ? WHERE id = ?",
+            (now_iso, device_id),
+        )
+    desk_store.disconnect_camera_for_student(g.owner_id)
+    return jsonify({"ok": True, "id": device_id})
 
 
 @bp.get("/api/desk/sessions/<session_id>/camera-status")
@@ -807,15 +961,28 @@ def request_desk_hint():
 @bp.post("/api/desk/sessions/<session_id>/finish-problem")
 @student_only
 def finish_desk_problem(session_id: str):
-    """结束当前题并记录轻量日志; 仅当 save_to_mistakes=true 时才写入错题本 (且绝不塞入答案)."""
+    """结束当前题并记录轻量日志; 仅当 save_to_mistakes=true 时才写入错题本 (沉淀卡壳类型与线索, 绝不塞入答案)."""
     payload = request.get_json(silent=True) or {}
     parked = bool(payload.get("parked", False))
     park_note = str(payload.get("park_note") or "").strip()[:240]
     save_to_mistakes = bool(payload.get("save_to_mistakes", False))
+    explicit_reason = str(payload.get("stuck_reason") or "").strip()
 
     snap = desk_store.finish_problem_snapshot(session_id, g.owner_id)
     if not snap:
         return jsonify({"error": "no_active_problem"}), 404
+
+    stuck_reason = ""
+    if explicit_reason in STUCK_REASON_LABELS:
+        stuck_reason = explicit_reason
+    elif parked or snap["hints_count"] > 0:
+        stuck_reason = _infer_stuck_reason(
+            explicit_reason,
+            park_note,
+            snap.get("topic_tag", ""),
+            snap.get("hint_reason_tags") or [],
+        )
+    stuck_label = STUCK_REASON_LABELS.get(stuck_reason, "")
 
     today_str = dt.date.today().isoformat()
     saved_mistake_id: int | None = None
@@ -823,6 +990,12 @@ def finish_desk_problem(session_id: str):
     with db() as conn:
         if save_to_mistakes:
             q_text = (snap["problem_text"] or snap["problem_label"] or "")[:4000]
+            clue_line = ""
+            hints_list = snap.get("hints_given") or []
+            if hints_list:
+                clue_line = f"\n[启发线索(非答案)] {hints_list[-1][:120]}"
+            wrong_note = (park_note or "（留待次日独立重写第一步）") + clue_line
+            reason_text = f"{stuck_label} · 待复盘" if stuck_label else ("卡壳待复盘" if parked else "需要巩固")
             cur_m = conn.execute(
                 """INSERT INTO mistakes
                    (owner_user_id, subject, exam_name, question_text, wrong_answer,
@@ -833,9 +1006,9 @@ def finish_desk_problem(session_id: str):
                     "数学",
                     f"下一笔陪练 · {today_str}",
                     q_text,
-                    park_note or "（留待次日独立重写第一步）",
+                    wrong_note[:1000],
                     "",  # 不自动泄露答案, 次日独立做完后再核对
-                    "卡壳待复盘" if parked else "需要巩固",
+                    reason_text,
                     snap["topic_tag"] or "初三数学",
                     "",
                 ),
@@ -846,8 +1019,8 @@ def finish_desk_problem(session_id: str):
             """INSERT INTO desk_problem_logs
                (owner_user_id, study_date, experiment_mode, problem_label, topic_tag,
                 duration_sec, hints_count, misread_count, parked, park_note,
-                transfer_prompt, saved_mistake_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                stuck_reason, transfer_prompt, saved_mistake_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 g.owner_id,
                 today_str,
@@ -859,6 +1032,7 @@ def finish_desk_problem(session_id: str):
                 snap["misread_count"],
                 1 if parked else 0,
                 park_note,
+                stuck_reason,
                 snap["transfer_prompt"],
                 saved_mistake_id,
             ),
@@ -878,6 +1052,8 @@ def finish_desk_problem(session_id: str):
                 "misread_count": snap["misread_count"],
                 "parked": parked,
                 "park_note": park_note,
+                "stuck_reason": stuck_reason,
+                "stuck_reason_label": stuck_label,
                 "transfer_prompt": snap["transfer_prompt"],
             },
         }
@@ -897,18 +1073,23 @@ def list_desk_logs():
                ORDER BY id DESC LIMIT 100""",
             (g.owner_id, cutoff),
         ).fetchall()
-    return jsonify(rows_to_dicts(rows))
+    items = rows_to_dicts(rows)
+    for it in items:
+        r = str(it.get("stuck_reason") or "")
+        it["stuck_reason_label"] = STUCK_REASON_LABELS.get(r, "")
+    return jsonify(items)
 
 
 @bp.get("/api/desk/stats")
 @student_only
 def desk_experiment_stats():
-    """按 A_timer / B_vision 分组汇总近 N 天家庭对照实验指标."""
+    """按 A_timer / B_vision 分组汇总近 N 天家庭对照实验指标 + 高频卡壳类型分布."""
     days = max(1, min(60, _safe_int(request.args.get("days"), 14)))
     cutoff = (dt.date.today() - dt.timedelta(days=days - 1)).isoformat()
     with db() as conn:
         rows = conn.execute(
-            """SELECT experiment_mode, duration_sec, hints_count, misread_count, parked, transfer_status
+            """SELECT experiment_mode, duration_sec, hints_count, misread_count,
+                      parked, transfer_status, stuck_reason, topic_tag
                FROM desk_problem_logs
                WHERE owner_user_id = ? AND study_date >= ?""",
             (g.owner_id, cutoff),
@@ -942,12 +1123,91 @@ def desk_experiment_stats():
         }
 
     all_rows = list(rows)
+    reason_counts: dict[str, int] = {}
+    topic_counts: dict[str, int] = {}
+    for r in all_rows:
+        sr = str(r["stuck_reason"] or "").strip()
+        if sr in STUCK_REASON_LABELS:
+            reason_counts[sr] = reason_counts.get(sr, 0) + 1
+        tt = str(r["topic_tag"] or "").strip()
+        if tt and (int(r["parked"] or 0) == 1 or int(r["hints_count"] or 0) > 0):
+            topic_counts[tt] = topic_counts.get(tt, 0) + 1
+
+    stuck_breakdown = [
+        {"reason": k, "label": STUCK_REASON_LABELS[k], "count": v}
+        for k, v in sorted(reason_counts.items(), key=lambda kv: kv[1], reverse=True)
+    ]
+    top_topics = [k for k, _ in sorted(topic_counts.items(), key=lambda kv: kv[1], reverse=True)[:4]]
+    top_reason = stuck_breakdown[0]["reason"] if stuck_breakdown else ""
+    top_label = stuck_breakdown[0]["label"] if stuck_breakdown else ""
+
     return jsonify(
         {
             "days": days,
             "overall": _agg(all_rows),
             "A_timer": _agg([r for r in all_rows if r["experiment_mode"] == "A_timer"]),
             "B_vision": _agg([r for r in all_rows if r["experiment_mode"] == "B_vision"]),
+            "stuck_breakdown": stuck_breakdown,
+            "weekend_focus": {
+                "top_reason": top_reason,
+                "top_label": top_label,
+                "recent_topics": top_topics,
+            },
+        }
+    )
+
+
+@bp.post("/api/desk/weekend-drill")
+@student_only
+def generate_weekend_drill():
+    """周末同类微练闭环: 按近两周最高频卡壳类型出 2-3 道「只写第一步」突破题."""
+    payload = request.get_json(silent=True) or {}
+    days = max(1, min(60, _safe_int(payload.get("days"), 14)))
+    count = max(1, min(3, _safe_int(payload.get("count"), 3)))
+    focus_reason = str(payload.get("focus_reason") or "").strip()
+    cutoff = (dt.date.today() - dt.timedelta(days=days - 1)).isoformat()
+
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT problem_label, topic_tag, parked, hints_count, park_note, stuck_reason, transfer_status
+               FROM desk_problem_logs
+               WHERE owner_user_id = ? AND study_date >= ?
+               ORDER BY id DESC LIMIT 40""",
+            (g.owner_id, cutoff),
+        ).fetchall()
+
+    items = rows_to_dicts(rows)
+    weak = [
+        it for it in items
+        if int(it.get("parked") or 0) == 1
+        or int(it.get("hints_count") or 0) > 0
+        or it.get("transfer_status") in ("pending", "skipped")
+    ] or items
+
+    if focus_reason not in STUCK_REASON_LABELS:
+        counts: dict[str, int] = {}
+        for it in weak:
+            sr = str(it.get("stuck_reason") or "").strip()
+            if sr in STUCK_REASON_LABELS:
+                counts[sr] = counts.get(sr, 0) + 1
+        if counts:
+            focus_reason = max(counts.items(), key=lambda kv: kv[1])[0]
+        else:
+            focus_reason = "aux_line"
+
+    focus_label = STUCK_REASON_LABELS[focus_reason]
+    filtered = [it for it in weak if str(it.get("stuck_reason") or "") == focus_reason] or weak
+    for it in filtered:
+        it["stuck_reason_label"] = STUCK_REASON_LABELS.get(str(it.get("stuck_reason") or ""), focus_label)
+
+    solver = get_desk_solver()
+    drills = solver.generate_weekend_drill(filtered, focus_reason_label=focus_label, count=count)
+    return jsonify(
+        {
+            "focus_reason": focus_reason,
+            "focus_label": focus_label,
+            "source_count": len(filtered),
+            "drills": drills,
         }
     )
 

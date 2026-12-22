@@ -13,6 +13,8 @@ export type DeskNativeCameraEvent =
   | { type: 'interrupted' }
   | { type: 'settled_stroke' }
   | { type: 'repeated_erase' }
+  | { type: 'low_sharpness' }
+  | { type: 'thermal_state'; level: 'nominal' | 'fair' | 'serious' | 'critical' }
 
 type NativeCameraModuleType = {
   setIdleTimerDisabled: (disabled: boolean) => void

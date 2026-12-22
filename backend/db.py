@@ -620,6 +620,7 @@ CREATE TABLE IF NOT EXISTS desk_problem_logs (
     misread_count      INTEGER NOT NULL DEFAULT 0,
     parked             INTEGER NOT NULL DEFAULT 0,
     park_note          TEXT,                      -- 学生手写: 我已知道___, 还没弄懂___
+    stuck_reason       TEXT    DEFAULT '',        -- read_miss | aux_line | algebra_slip | case_split | concept_gap
     transfer_prompt    TEXT,                      -- 次日盖住旧稿独立写第一步的变式提示
     transfer_status    TEXT    DEFAULT 'pending', -- pending | step1_ok | full_ok | skipped
     saved_mistake_id   INTEGER,
@@ -628,6 +629,21 @@ CREATE TABLE IF NOT EXISTS desk_problem_logs (
 );
 CREATE INDEX IF NOT EXISTS idx_desk_logs_owner_date
     ON desk_problem_logs(owner_user_id, study_date DESC);
+
+-- 固定灯杆机位信任绑定 (仅存 SHA-256 摘要, 随时可一键撤销; 仅在学生主动开启会话时才允许接入)
+CREATE TABLE IF NOT EXISTS desk_trusted_cameras (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_user_id  INTEGER NOT NULL,
+    device_name    TEXT    NOT NULL DEFAULT '灯杆观察眼',
+    client_type    TEXT    NOT NULL DEFAULT 'ios-app',
+    token_hash     TEXT    NOT NULL UNIQUE,
+    created_at     TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_seen_at   TEXT,
+    revoked_at     TEXT,
+    FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_desk_trusted_cameras_owner
+    ON desk_trusted_cameras(owner_user_id, revoked_at);
 """
 
 
@@ -742,6 +758,10 @@ def _run_migrations(conn):
     if _table_exists(conn, "scores"):
         if not _column_exists(conn, "scores", "subject_rank"):
             conn.execute("ALTER TABLE scores ADD COLUMN subject_rank INTEGER")
+    # desk_problem_logs: 结构化卡壳原因 (read_miss / aux_line / algebra_slip / case_split / concept_gap)
+    if _table_exists(conn, "desk_problem_logs"):
+        if not _column_exists(conn, "desk_problem_logs", "stuck_reason"):
+            conn.execute("ALTER TABLE desk_problem_logs ADD COLUMN stuck_reason TEXT DEFAULT ''")
 
 
 def init_db():

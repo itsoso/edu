@@ -6,6 +6,7 @@ import {
   Pressable,
   StatusBar,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
@@ -25,14 +26,24 @@ type PairedInfo = {
   experimentMode: 'A_timer' | 'B_vision'
 }
 
+type TrustedCameraInfo = {
+  deviceId: number
+  deviceToken: string
+  deviceName: string
+}
+
 type ZoomPreset = 1 | 1.5 | 2
 type RotationDeg = 0 | 90 | 180 | 270
 
 const CAM_SESSION_KEY = 'edu.desk.nativeCamSession.v1'
 const CAM_PREFS_KEY = 'edu.desk.nativeCamPrefs.v1'
+const TRUSTED_CAM_KEY = 'edu.desk.trustedCamera.v1'
 
 export default function DeskCameraScreen({ navigation }: any) {
   const [paired, setPaired] = useState<PairedInfo | null>(null)
+  const [trustedCamera, setTrustedCamera] = useState<TrustedCameraInfo | null>(null)
+  const [rememberDevice, setRememberDevice] = useState(true)
+  const [standbyMode, setStandbyMode] = useState(false)
   const [scanMode, setScanMode] = useState(deskCameraNative.isSupported)
   const [codeInput, setCodeInput] = useState('')
   const [cameraReady, setCameraReady] = useState(false)
@@ -51,6 +62,8 @@ export default function DeskCameraScreen({ navigation }: any) {
   const mountedRef = useRef(true)
   const pairingRef = useRef(false)
   const pairedRef = useRef<PairedInfo | null>(null)
+  const trustedRef = useRef<TrustedCameraInfo | null>(null)
+  const rememberDeviceRef = useRef(true)
   const remotePausedRef = useRef(false)
   const remoteEndedRef = useRef(false)
   const remoteProblemIdRef = useRef<string | null>(null)
@@ -62,6 +75,14 @@ export default function DeskCameraScreen({ navigation }: any) {
   useEffect(() => {
     pairedRef.current = paired
   }, [paired])
+
+  useEffect(() => {
+    trustedRef.current = trustedCamera
+  }, [trustedCamera])
+
+  useEffect(() => {
+    rememberDeviceRef.current = rememberDevice
+  }, [rememberDevice])
 
   useEffect(() => {
     remotePausedRef.current = remotePaused
@@ -111,6 +132,45 @@ export default function DeskCameraScreen({ navigation }: any) {
     }
   }, [])
 
+  const enterConnectedSession = useCallback(
+    async (
+      info: PairedInfo,
+      problem: { problem_id?: string; label?: string; has_clean_frame?: boolean; draft_frame_count?: number } | null,
+      cameraSettings?: { zoom?: number; rotation?: number; dim_screen?: boolean },
+      readyMsg = '✓ 原生视觉管道已就绪（10fps 防发热 + 铅笔增锐 + Neural Engine）'
+    ) => {
+      await AsyncStorage.setItem(CAM_SESSION_KEY, JSON.stringify(info)).catch(() => {})
+      if (!mountedRef.current) return
+      pairedRef.current = info
+      setPaired(info)
+      setStandbyMode(false)
+      setScanMode(false)
+      setRemoteEnded(false)
+      setRemotePaused(false)
+      if (cameraSettings) {
+        const nz: ZoomPreset =
+          cameraSettings.zoom === 1.5 || cameraSettings.zoom === 2 ? cameraSettings.zoom : 1
+        const nr: RotationDeg =
+          cameraSettings.rotation === 90 ||
+          cameraSettings.rotation === 180 ||
+          cameraSettings.rotation === 270
+            ? cameraSettings.rotation
+            : 0
+        lastRemoteSettingsKeyRef.current = `${nz}:${nr}:${Boolean(cameraSettings.dim_screen)}`
+        applyLocalCameraConfig(nz, nr)
+        setDimScreen(Boolean(cameraSettings.dim_screen))
+      }
+      remoteProblemIdRef.current = problem?.problem_id || null
+      setProblemLabel(problem?.label || '')
+      setCleanLocked(Boolean(problem?.has_clean_frame))
+      setDraftCount(problem?.draft_frame_count || 0)
+      deskCameraNative.setQrScanEnabled(false)
+      await startNativeCamera(false)
+      if (mountedRef.current) setStatusText(readyMsg)
+    },
+    [applyLocalCameraConfig, startNativeCamera]
+  )
+
   const doPair = useCallback(
     async (rawCode: string) => {
       const clean = rawCode.trim().toUpperCase()
@@ -119,26 +179,27 @@ export default function DeskCameraScreen({ navigation }: any) {
       setBusy(true)
       setError(null)
       try {
-        const res = await api.pairDeskCamera(clean, 'ios-app')
+        const res = await api.pairDeskCamera(clean, 'ios-app', {
+          rememberDevice: rememberDeviceRef.current,
+          deviceName: '灯杆观察眼',
+        })
         if (!mountedRef.current) return
+        if (res.trusted_device?.device_token) {
+          const td: TrustedCameraInfo = {
+            deviceId: res.trusted_device.device_id,
+            deviceToken: res.trusted_device.device_token,
+            deviceName: res.trusted_device.device_name,
+          }
+          trustedRef.current = td
+          setTrustedCamera(td)
+          await AsyncStorage.setItem(TRUSTED_CAM_KEY, JSON.stringify(td)).catch(() => {})
+        }
         const info: PairedInfo = {
           sessionId: res.session_id,
           cameraToken: res.camera_token,
           experimentMode: res.experiment_mode,
         }
-        await AsyncStorage.setItem(CAM_SESSION_KEY, JSON.stringify(info)).catch(() => {})
-        pairedRef.current = info
-        setPaired(info)
-        setScanMode(false)
-        setRemoteEnded(false)
-        setRemotePaused(false)
-        remoteProblemIdRef.current = res.problem?.problem_id || null
-        setProblemLabel(res.problem?.label || '')
-        setCleanLocked(Boolean(res.problem?.has_clean_frame))
-        setDraftCount(res.problem?.draft_frame_count || 0)
-        deskCameraNative.setQrScanEnabled(false)
-        await startNativeCamera(false)
-        setStatusText('✓ 原生视觉管道已就绪（10fps 防发热 + Neural Engine 手部防误判）')
+        await enterConnectedSession(info, res.problem, res.camera_settings)
       } catch (e: any) {
         if (!mountedRef.current) return
         const msg = String(e?.message || '')
@@ -154,8 +215,47 @@ export default function DeskCameraScreen({ navigation }: any) {
         if (mountedRef.current) setBusy(false)
       }
     },
-    [startNativeCamera]
+    [enterConnectedSession]
   )
+
+  const handleBindCurrentCamera = useCallback(async () => {
+    const info = pairedRef.current
+    if (!info || busy) return
+    setBusy(true)
+    setError(null)
+    try {
+      const res = await api.bindDeskTrustedCamera(info.sessionId, info.cameraToken, '灯杆观察眼')
+      if (!mountedRef.current) return
+      const td: TrustedCameraInfo = {
+        deviceId: res.trusted_device.device_id,
+        deviceToken: res.trusted_device.device_token,
+        deviceName: res.trusted_device.device_name,
+      }
+      trustedRef.current = td
+      setTrustedCamera(td)
+      await AsyncStorage.setItem(TRUSTED_CAM_KEY, JSON.stringify(td)).catch(() => {})
+      setStatusText('✓ 已绑定为固定灯杆机位（以后每晚免扫码自动连）')
+    } catch (e: any) {
+      if (mountedRef.current) setError(`固定机位绑定失败：${e?.message || '请稍后重试'}`)
+    } finally {
+      if (mountedRef.current) setBusy(false)
+    }
+  }, [busy])
+
+  const clearTrustedCameraAndScan = useCallback(async () => {
+    trustedRef.current = null
+    setTrustedCamera(null)
+    setStandbyMode(false)
+    setPaired(null)
+    pairedRef.current = null
+    setRemoteEnded(false)
+    await AsyncStorage.removeItem(TRUSTED_CAM_KEY).catch(() => {})
+    await AsyncStorage.removeItem(CAM_SESSION_KEY).catch(() => {})
+    setScanMode(deskCameraNative.isSupported)
+    if (deskCameraNative.isSupported) {
+      await startNativeCamera(true)
+    }
+  }, [startNativeCamera])
 
   const stopAndEndSession = useCallback((message: string) => {
     void AsyncStorage.removeItem(CAM_SESSION_KEY).catch(() => {})
@@ -164,6 +264,13 @@ export default function DeskCameraScreen({ navigation }: any) {
     deskCameraNative.setIdleTimerDisabled(false)
     deskCameraNative.stopCamera()
     setStatusText(message)
+    if (trustedRef.current) {
+      // 固定灯杆机位：关闭摄像头并回到纯黑低功耗待机，等下次 iPad 开会话自动连入
+      setPaired(null)
+      pairedRef.current = null
+      setRemoteEnded(false)
+      setStandbyMode(true)
+    }
   }, [])
 
   const handleCaptureClean = useCallback(async () => {
@@ -285,31 +392,32 @@ export default function DeskCameraScreen({ navigation }: any) {
       }
 
       try {
+        const rawTrusted = await AsyncStorage.getItem(TRUSTED_CAM_KEY)
+        if (rawTrusted) {
+          const td = JSON.parse(rawTrusted) as TrustedCameraInfo
+          if (td?.deviceToken) {
+            trustedRef.current = td
+            setTrustedCamera(td)
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+
+      try {
         const rawSess = await AsyncStorage.getItem(CAM_SESSION_KEY)
         if (rawSess) {
           const saved = JSON.parse(rawSess) as PairedInfo
           if (saved?.sessionId && saved?.cameraToken) {
             const st = await api.getDeskCameraStatus(saved.sessionId, saved.cameraToken)
             if (mountedRef.current && !st.ended) {
-              pairedRef.current = saved
-              setPaired(saved)
-              setScanMode(false)
+              await enterConnectedSession(
+                saved,
+                st.problem,
+                st.camera_settings,
+                '已自动续接 iPad 会话 · 原生观察中'
+              )
               setRemotePaused(st.paused)
-              if (st.camera_settings) {
-                const cs = st.camera_settings
-                const nz: ZoomPreset = cs.zoom === 1.5 || cs.zoom === 2 ? cs.zoom : 1
-                const nr: RotationDeg =
-                  cs.rotation === 90 || cs.rotation === 180 || cs.rotation === 270 ? cs.rotation : 0
-                lastRemoteSettingsKeyRef.current = `${nz}:${nr}:${Boolean(cs.dim_screen)}`
-                applyLocalCameraConfig(nz, nr)
-                setDimScreen(Boolean(cs.dim_screen))
-              }
-              remoteProblemIdRef.current = st.problem?.problem_id || null
-              setProblemLabel(st.problem?.label || '')
-              setCleanLocked(Boolean(st.problem?.has_clean_frame))
-              setDraftCount(st.problem?.draft_frame_count || 0)
-              await startNativeCamera(false)
-              setStatusText('已自动续接 iPad 会话 · 原生观察中')
               return
             }
             await AsyncStorage.removeItem(CAM_SESSION_KEY).catch(() => {})
@@ -317,6 +425,37 @@ export default function DeskCameraScreen({ navigation }: any) {
         }
       } catch {
         await AsyncStorage.removeItem(CAM_SESSION_KEY).catch(() => {})
+      }
+
+      // 若已绑定固定灯杆机位，先尝试自动接入当前活跃会话，否则关摄像头进入灯杆待机（免爬梯扫码）
+      if (mountedRef.current && trustedRef.current?.deviceToken) {
+        try {
+          const autoRes = await api.autoConnectDeskCamera(trustedRef.current.deviceToken, 'ios-app')
+          if (!mountedRef.current) return
+          if (!autoRes.waiting) {
+            await enterConnectedSession(
+              {
+                sessionId: autoRes.session_id,
+                cameraToken: autoRes.camera_token,
+                experimentMode: autoRes.experiment_mode,
+              },
+              autoRes.problem,
+              autoRes.camera_settings,
+              '✓ 固定灯杆机位已免扫码自动连入 iPad'
+            )
+            return
+          }
+          deskCameraNative.stopCamera()
+          setStandbyMode(true)
+          setStatusText('灯杆机位已就绪（摄像头已关闭）· 等待 iPad 开启今晚伴学')
+          return
+        } catch (err: any) {
+          if (err?.status === 401) {
+            trustedRef.current = null
+            setTrustedCamera(null)
+            await AsyncStorage.removeItem(TRUSTED_CAM_KEY).catch(() => {})
+          }
+        }
       }
 
       if (mountedRef.current && deskCameraNative.isSupported) {
@@ -329,7 +468,55 @@ export default function DeskCameraScreen({ navigation }: any) {
       deskCameraNative.setIdleTimerDisabled(false)
       deskCameraNative.stopCamera()
     }
-  }, [startNativeCamera, applyLocalCameraConfig])
+  }, [startNativeCamera, applyLocalCameraConfig, enterConnectedSession])
+
+  // 固定灯杆机位待机轮询：每 4 秒探测 iPad 是否开启新会话（期间摄像头完全关闭，零发热零隐私暴露）
+  useEffect(() => {
+    if (!standbyMode || paired || !trustedCamera?.deviceToken) return
+    let inFlight = false
+    const tokenSnapshot = trustedCamera.deviceToken
+    const probe = async () => {
+      if (inFlight || !mountedRef.current || pairedRef.current) return
+      if (trustedRef.current?.deviceToken !== tokenSnapshot) return
+      inFlight = true
+      try {
+        const res = await api.autoConnectDeskCamera(tokenSnapshot, 'ios-app')
+        if (
+          !mountedRef.current ||
+          pairedRef.current ||
+          trustedRef.current?.deviceToken !== tokenSnapshot
+        ) {
+          return
+        }
+        if (!res.waiting) {
+          await enterConnectedSession(
+            {
+              sessionId: res.session_id,
+              cameraToken: res.camera_token,
+              experimentMode: res.experiment_mode,
+            },
+            res.problem,
+            res.camera_settings,
+            '✓ 已感应到 iPad 开启伴学 · 免扫码自动连入'
+          )
+        }
+      } catch (err: any) {
+        if (!mountedRef.current || trustedRef.current?.deviceToken !== tokenSnapshot) return
+        if (err?.status === 401) {
+          setError('固定机位已在 iPad 端解绑，请重新扫码配对')
+          void clearTrustedCameraAndScan()
+        } else {
+          setStatusText('等待网络恢复后自动连入 iPad…')
+        }
+      } finally {
+        inFlight = false
+      }
+    }
+    const timer = setInterval(() => {
+      void probe()
+    }, 4000)
+    return () => clearInterval(timer)
+  }, [standbyMode, paired, trustedCamera, enterConnectedSession, clearTrustedCameraAndScan])
 
   // 订阅原生 Vision / QR / 中断事件
   useEffect(() => {
@@ -363,6 +550,15 @@ export default function DeskCameraScreen({ navigation }: any) {
         void handleCaptureDraft(false)
       } else if (ev.type === 'settled_stroke') {
         void handleCaptureDraft(true)
+      } else if (ev.type === 'low_sharpness') {
+        setStatusText('⚠️ 画面略偏糊，建议稳定灯杆或调整纸面反光')
+      } else if (ev.type === 'thermal_state') {
+        if (ev.level === 'critical') {
+          setDimScreen(true)
+          setStatusText('🌡 机身偏热 · 已自动熄屏并降频至 0.2fps')
+        } else if (ev.level === 'serious') {
+          setStatusText('🌡 机身微热 · 已自动降频至 0.4fps 防发热')
+        }
       }
     })
     return unsub
@@ -477,7 +673,31 @@ export default function DeskCameraScreen({ navigation }: any) {
         </Pressable>
       )}
 
-      {!paired ? (
+      {!paired && standbyMode && trustedCamera ? (
+        <View style={styles.endedWrap}>
+          <Text style={{ fontSize: 44 }}>📌</Text>
+          <Text style={styles.endedTitle}>灯杆固定机位 · 静默待机中</Text>
+          <Text style={styles.endedSub}>
+            已绑定「{trustedCamera.deviceName}」。当前后置摄像头已完全关闭，女儿在 iPad 点「开始伴学」后本机将免扫码自动连入。
+          </Text>
+          {error && <Text style={styles.errText}>{error}</Text>}
+          <View style={styles.endedBtns}>
+            <Pressable
+              onPress={() => {
+                setStandbyMode(false)
+                setScanMode(deskCameraNative.isSupported)
+                void startNativeCamera(true)
+              }}
+              style={styles.secondaryBtn}
+            >
+              <Text style={styles.secondaryBtnText}>临时扫码配对</Text>
+            </Pressable>
+            <Pressable onPress={() => void clearTrustedCameraAndScan()} style={styles.backBtn}>
+              <Text style={styles.backText}>解除本机绑定</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : !paired ? (
         <View style={styles.pairWrap}>
           <View style={styles.topBar}>
             <Pressable onPress={() => navigation.goBack()} style={styles.backBtn}>
@@ -508,6 +728,15 @@ export default function DeskCameraScreen({ navigation }: any) {
             <Text style={styles.privacyNote}>
               仅开后置主摄拍纸面，不请求麦克风，不录视频文件，免登录接入。
             </Text>
+            <View style={styles.rememberRow}>
+              <Text style={styles.rememberText}>📌 记住为固定灯杆机位（以后每晚免扫码自动连）</Text>
+              <Switch
+                value={rememberDevice}
+                onValueChange={setRememberDevice}
+                trackColor={{ false: '#23453d', true: '#3f8c73' }}
+                thumbColor="#daf1ce"
+              />
+            </View>
             {error && <Text style={styles.errText}>{error}</Text>}
             <View style={styles.codeRow}>
               <TextInput
@@ -616,6 +845,11 @@ export default function DeskCameraScreen({ navigation }: any) {
               <Pressable onPress={cycleRotation} style={styles.smallChip}>
                 <Text style={styles.smallChipText}>🔄 {rotation}°</Text>
               </Pressable>
+              {!trustedCamera && (
+                <Pressable onPress={() => void handleBindCurrentCamera()} style={styles.smallChip}>
+                  <Text style={styles.smallChipText}>📌 设为固定机位</Text>
+                </Pressable>
+              )}
             </View>
 
             {error && <Text style={styles.errText}>{error}</Text>}
@@ -854,4 +1088,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
   },
   retryCamBtnText: { color: '#fde68a', fontSize: 13, fontWeight: '700' },
+  rememberRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingVertical: 4,
+  },
+  rememberText: { color: '#c7e4d6', fontSize: 12, flex: 1 },
 })

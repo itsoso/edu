@@ -121,6 +121,7 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
 
   NSTimeInterval _lastSampleTs;
   NSTimeInterval _lastQrEmitTs;
+  NSTimeInterval _visionIntervalSec;
   NSArray<NSNumber *> *_prevGridLuma;
   NSArray<NSNumber *> *_prevSettledBlocks;
   NSMutableDictionary<NSNumber *, NSNumber *> *_darkenedBlockTs;
@@ -134,6 +135,7 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
   BOOL _pendingDeskew;
   CGFloat _pendingMaxEdge;
   CGFloat _pendingQuality;
+  NSInteger _pendingRetryCount;
 }
 
 + (instancetype)shared {
@@ -159,6 +161,7 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
     _eraseHistory = [NSMutableDictionary dictionary];
     _requestedZoom = 1.0;
     _rotationDeg = 0;
+    _visionIntervalSec = 1.0;
   }
   return self;
 }
@@ -213,8 +216,63 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
     _pendingResolve = nil;
     _pendingReject = nil;
     _pendingPhotoToken = nil;
+    _pendingRetryCount = 0;
     reject(code, msg, nil);
   }
+}
+
+- (void)refocusCenterOnQueue {
+  if (!_videoDevice) return;
+  NSError *err = nil;
+  if ([_videoDevice lockForConfiguration:&err]) {
+    if (_videoDevice.isFocusPointOfInterestSupported) {
+      _videoDevice.focusPointOfInterest = CGPointMake(0.5, 0.5);
+    }
+    if ([_videoDevice isFocusModeSupported:AVCaptureFocusModeContinuousAutoFocus]) {
+      _videoDevice.focusMode = AVCaptureFocusModeContinuousAutoFocus;
+    }
+    if (_videoDevice.isExposurePointOfInterestSupported) {
+      _videoDevice.exposurePointOfInterest = CGPointMake(0.5, 0.5);
+    }
+    if ([_videoDevice isExposureModeSupported:AVCaptureExposureModeContinuousAutoExposure]) {
+      _videoDevice.exposureMode = AVCaptureExposureModeContinuousAutoExposure;
+    }
+    [_videoDevice unlockForConfiguration];
+  }
+}
+
+- (void)updateThermalPolicyOnQueueEmit:(BOOL)shouldEmit {
+  NSProcessInfoThermalState state = [NSProcessInfo processInfo].thermalState;
+  NSString *level = @"nominal";
+  NSTimeInterval nextInterval = 1.0;
+  switch (state) {
+    case NSProcessInfoThermalStateNominal:
+      level = @"nominal";
+      nextInterval = 1.0;
+      break;
+    case NSProcessInfoThermalStateFair:
+      level = @"fair";
+      nextInterval = 1.0;
+      break;
+    case NSProcessInfoThermalStateSerious:
+      level = @"serious";
+      nextInterval = 2.5;
+      break;
+    case NSProcessInfoThermalStateCritical:
+      level = @"critical";
+      nextInterval = 5.0;
+      break;
+  }
+  _visionIntervalSec = nextInterval;
+  if (shouldEmit) {
+    [self emitEvent:@{@"type" : @"thermal_state", @"level" : level}];
+  }
+}
+
+- (void)handleThermalStateChanged:(NSNotification *)note {
+  dispatch_async(_sessionQueue, ^{
+    [self updateThermalPolicyOnQueueEmit:YES];
+  });
 }
 
 - (void)applyThermalThrottleOnQueue:(AVCaptureDevice *)device {
@@ -316,6 +374,8 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
   [_captureSession commitConfiguration];
   [self applyThermalThrottleOnQueue:_videoDevice];
   [self applyZoomOnQueue:_requestedZoom];
+  [self refocusCenterOnQueue];
+  [self updateThermalPolicyOnQueueEmit:NO];
   _configured = YES;
 
   if (!_notificationsRegistered) {
@@ -328,6 +388,10 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
                                              selector:@selector(handleSessionInterruptionEnded:)
                                                  name:AVCaptureSessionInterruptionEndedNotification
                                                object:_captureSession];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleThermalStateChanged:)
+                                                 name:NSProcessInfoThermalStateDidChangeNotification
+                                               object:nil];
   }
 
   completion(YES, nil);
@@ -469,8 +533,9 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
     self->_pendingDeskew = deskew;
     self->_pendingMaxEdge = maxEdge > 0 ? maxEdge : 1600.0;
     self->_pendingQuality = quality > 0.1 && quality <= 1.0 ? quality : 0.84;
+    self->_pendingRetryCount = 0;
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.5 * NSEC_PER_SEC)),
                    self->_sessionQueue, ^{
                      if (self->_pendingPhotoToken && [self->_pendingPhotoToken isEqual:token]) {
                        [self cancelPendingPhotoOnQueueWithCode:@"capture_timeout"
@@ -530,16 +595,84 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
                   }];
 }
 
+- (float)computeSharpnessScore:(CIImage *)ciImg {
+  CGRect ext = ciImg.extent;
+  if (ext.size.width < 16.0 || ext.size.height < 16.0) return 100.0f;
+  const int W = 128, H = 96;
+  CIImage *shifted =
+      [ciImg imageByApplyingTransform:CGAffineTransformMakeTranslation(-ext.origin.x, -ext.origin.y)];
+  CIImage *scaled =
+      [shifted imageByApplyingTransform:CGAffineTransformMakeScale((CGFloat)W / ext.size.width,
+                                                                   (CGFloat)H / ext.size.height)];
+  uint8_t bytes[W * H * 4];
+  CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+  [_ciContext render:scaled
+            toBitmap:bytes
+            rowBytes:W * 4
+              bounds:CGRectMake(0, 0, W, H)
+              format:kCIFormatRGBA8
+          colorSpace:cs];
+  CGColorSpaceRelease(cs);
+
+  float luma[W * H];
+  for (int i = 0; i < W * H; i++) {
+    int b = i * 4;
+    luma[i] = 0.299f * bytes[b] + 0.587f * bytes[b + 1] + 0.114f * bytes[b + 2];
+  }
+  double gradSum = 0.0;
+  int count = 0;
+  for (int y = 1; y < H - 1; y++) {
+    for (int x = 1; x < W - 1; x++) {
+      int idx = y * W + x;
+      float dx = fabsf(luma[idx + 1] - luma[idx - 1]);
+      float dy = fabsf(luma[idx + W] - luma[idx - W]);
+      gradSum += (double)(dx + dy);
+      count++;
+    }
+  }
+  return count > 0 ? (float)(gradSum / (double)count) : 100.0f;
+}
+
+- (CIImage *)enhancePencilLegibility:(CIImage *)ciImg {
+  CIImage *cur = ciImg;
+  CIImage *hs = [cur imageByApplyingFilter:@"CIHighlightShadowAdjust"
+                       withInputParameters:@{
+                         @"inputHighlightAmount" : @0.88,
+                         @"inputShadowAmount" : @0.14,
+                       }];
+  if (hs) cur = hs;
+  CIImage *cc = [cur imageByApplyingFilter:@"CIColorControls"
+                       withInputParameters:@{
+                         @"inputContrast" : @1.14,
+                         @"inputSaturation" : @0.65,
+                         @"inputBrightness" : @0.02,
+                       }];
+  if (cc) cur = cc;
+  CIImage *sharp = [cur imageByApplyingFilter:@"CISharpenLuminance"
+                          withInputParameters:@{
+                            @"inputSharpness" : @0.42,
+                          }];
+  if (sharp) cur = sharp;
+  return cur;
+}
+
 - (NSData *)processCapturedJPEG:(NSData *)rawData
                        rotation:(NSInteger)rotationDeg
                          deskew:(BOOL)deskew
                         maxEdge:(CGFloat)maxEdge
-                        quality:(CGFloat)quality {
+                        quality:(CGFloat)quality
+                   outSharpness:(float *_Nullable)outSharpness {
   CIImage *ci = [CIImage imageWithData:rawData options:@{kCIImageApplyOrientationProperty : @YES}];
   if (!ci) return rawData;
   ci = [self applyExtraRotation:rotationDeg toImage:ci];
   if (deskew) {
     ci = [self deskewPaperIfDetected:ci];
+  }
+  if (outSharpness) {
+    *outSharpness = [self computeSharpnessScore:ci];
+  }
+  if (deskew) {
+    ci = [self enhancePencilLegibility:ci];
   }
   CGRect ext = ci.extent;
   CGFloat longEdge = MAX(ext.size.width, ext.size.height);
@@ -563,25 +696,62 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
   NSData *rawData = (error == nil) ? [photo fileDataRepresentation] : nil;
   dispatch_async(_sessionQueue, ^{
     if (!self->_pendingResolve) return;
-    RCTPromiseResolveBlock resolve = self->_pendingResolve;
-    RCTPromiseRejectBlock reject = self->_pendingReject;
+    NSUUID *token = self->_pendingPhotoToken;
     BOOL deskew = self->_pendingDeskew;
     CGFloat maxEdge = self->_pendingMaxEdge;
     CGFloat quality = self->_pendingQuality;
     NSInteger rot = self->_rotationDeg;
-    self->_pendingResolve = nil;
-    self->_pendingReject = nil;
-    self->_pendingPhotoToken = nil;
 
     if (!rawData) {
+      RCTPromiseRejectBlock reject = self->_pendingReject;
+      self->_pendingResolve = nil;
+      self->_pendingReject = nil;
+      self->_pendingPhotoToken = nil;
+      self->_pendingRetryCount = 0;
       reject(@"capture_failed", error.localizedDescription ?: @"No photo data", error);
       return;
     }
+
+    float sharpness = 100.0f;
     NSData *processed = [self processCapturedJPEG:rawData
                                          rotation:rot
                                            deskew:deskew
                                           maxEdge:maxEdge
-                                          quality:quality];
+                                          quality:quality
+                                     outSharpness:&sharpness];
+
+    // 本地手抖/失焦门禁: 清晰度偏低时自动中心重对焦补拍 1 次，不浪费云端视觉额度
+    if (deskew && sharpness < 4.5f && self->_pendingRetryCount == 0 && self->_captureSession.isRunning) {
+      self->_pendingRetryCount = 1;
+      [self refocusCenterOnQueue];
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.32 * NSEC_PER_SEC)),
+                     self->_sessionQueue, ^{
+                       if (self->_pendingPhotoToken && [self->_pendingPhotoToken isEqual:token] &&
+                           self->_captureSession.isRunning) {
+                         AVCaptureConnection *photoConn =
+                             [self->_photoOutput connectionWithMediaType:AVMediaTypeVideo];
+                         if (photoConn && photoConn.isVideoOrientationSupported) {
+                           photoConn.videoOrientation = AVCaptureVideoOrientationPortrait;
+                         }
+                         AVCapturePhotoSettings *retrySettings =
+                             [AVCapturePhotoSettings photoSettingsWithFormat:@{
+                               AVVideoCodecKey : AVVideoCodecTypeJPEG
+                             }];
+                         [self->_photoOutput capturePhotoWithSettings:retrySettings delegate:self];
+                       }
+                     });
+      return;
+    }
+
+    if (deskew && sharpness < 4.5f) {
+      [self emitEvent:@{@"type" : @"low_sharpness"}];
+    }
+
+    RCTPromiseResolveBlock resolve = self->_pendingResolve;
+    self->_pendingResolve = nil;
+    self->_pendingReject = nil;
+    self->_pendingPhotoToken = nil;
+    self->_pendingRetryCount = 0;
     NSString *b64 = [processed base64EncodedStringWithOptions:0];
     resolve([NSString stringWithFormat:@"data:image/jpeg;base64,%@", b64]);
   });
@@ -715,7 +885,7 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
            fromConnection:(AVCaptureConnection *)connection {
   NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-  if (now - _lastSampleTs < 1.0) return;
+  if (now - _lastSampleTs < _visionIntervalSec) return;
   _lastSampleTs = now;
 
   if (_sessionPaused || _qrScanEnabled) return;
