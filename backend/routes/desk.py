@@ -26,9 +26,11 @@ from auth import get_current_user_id, load_current_user, student_only
 from background import submit as bg_submit
 from db import db, rows_to_dicts
 from desk_models import (
+    crop_clean_problem_region,
     deterministic_spoiler_check,
     get_desk_solver,
     get_desk_vision,
+    pick_best_fallback_hint,
     pick_fallback_hint,
 )
 from desk_store import DeskSession, desk_store
@@ -217,6 +219,7 @@ def desk_config_status():
     """返回脱敏后的模型配置状态 (绝不返回任何 key)."""
     vision = get_desk_vision()
     solver = get_desk_solver()
+    fb_ok = bool(getattr(solver, "fallback_configured", lambda: False)())
     return jsonify(
         {
             "vision_configured": vision.configured(),
@@ -225,6 +228,8 @@ def desk_config_status():
             "solver_model": solver.model,
             "hint_model": solver.hint_model,
             "solver_protocol": solver.protocol,
+            "solver_fallback_configured": fb_ok,
+            "solver_fallback_model": getattr(solver, "fallback_model", "") if fb_ok else "",
         }
     )
 
@@ -615,6 +620,43 @@ def upload_clean_frame(session_id: str):
     ), 202
 
 
+@bp.post("/api/desk/sessions/<session_id>/clean-frame/crop")
+@student_only
+def crop_clean_frame(session_id: str):
+    """学生在 iPad 框选一页多题中的单道原题，纯内存裁剪后立即重新 T0 识题与预解."""
+    payload = request.get_json(silent=True) or {}
+    crop_region = payload.get("crop_region")
+    if not isinstance(crop_region, dict):
+        return jsonify({"error": "invalid_crop_region"}), 400
+    s = desk_store.get_session_for_student(session_id, g.owner_id)
+    if not s or s.ended or s.paused or not s.problem:
+        return jsonify({"error": "session_paused_or_ended"}), 409
+    expected_pid = s.problem.problem_id
+    raw = desk_store.get_clean_frame_bytes(session_id, g.owner_id)
+    if not raw:
+        return jsonify({"error": "no_clean_frame"}), 404
+    cropped = crop_clean_problem_region(raw, crop_region)
+    if not cropped:
+        return jsonify({"error": "invalid_crop_region"}), 400
+    res = desk_store.set_clean_frame(s, cropped, expected_problem_id=expected_pid)
+    if not res:
+        return jsonify({"error": "problem_changed_or_paused"}), 409
+    problem_id, revision = res
+    fresh = desk_store.get_session_for_student(s.session_id, s.owner_user_id)
+    if not fresh or not fresh.problem or fresh.problem.problem_id != problem_id:
+        return jsonify({"error": "problem_changed_or_paused"}), 409
+    problem_label = fresh.problem.label
+    bg_submit(_run_t0_presolve_bg, s.session_id, problem_id, cropped, problem_label)
+    return jsonify(
+        {
+            "ok": True,
+            "problem_id": problem_id,
+            "revision": revision,
+            "blueprint_status": "extracting",
+        }
+    ), 202
+
+
 @bp.post("/api/desk/sessions/<session_id>/draft-frame")
 def upload_draft_frame(session_id: str):
     """上传最新草稿局部帧 (仅驻留内存最多 3 张)."""
@@ -784,15 +826,16 @@ def request_desk_hint():
             )
         except LLMError as e:
             logger.warning("desk Tn vision analyze failed: %s", e)
-            # 视觉读草稿失败时退回通用安全问题, 绝不瞎编
+            # 视觉读草稿失败时优先取已核验的 T0 题目专属问句，否则退回通用安全问题, 绝不瞎编
+            fb_q, used_cp = pick_best_fallback_hint(hint_level, previous_hints, snap["blueprint"])
             result = {
                 "action": "ask_question",
-                "question": pick_fallback_hint(hint_level, previous_hints),
+                "question": fb_q,
                 "region": None,
                 "show_clean_diagram": False,
                 "hint_level": hint_level,
                 "reason_tag": "vision_fallback",
-                "source": "fallback_vision_error",
+                "source": "fallback_vision_checkpoint" if used_cp else "fallback_vision_error",
                 "vision_cache_hit": False,
                 "latency_ms": int((time.perf_counter() - t_req_start) * 1000),
             }
@@ -857,14 +900,17 @@ def request_desk_hint():
         )
     except LLMError as e:
         logger.warning("desk Tn solver generate_hint failed: %s", e)
+        fb_q, used_cp = pick_best_fallback_hint(hint_level, previous_hints, snap["blueprint"])
         result = {
             "action": "ask_question",
-            "question": pick_fallback_hint(hint_level, previous_hints),
+            "question": fb_q,
             "region": None,
             "show_clean_diagram": False,
             "hint_level": hint_level,
             "reason_tag": "solver_fallback",
-            "source": "fallback_solver_error",
+            "source": "fallback_solver_checkpoint" if used_cp else "fallback_solver_error",
+            "vision_cache_hit": vision_cache_hit,
+            "latency_ms": int((time.perf_counter() - t_req_start) * 1000),
         }
         fresh, committed = desk_store.commit_hint_if_fresh(
             session_id, g.owner_id, snap["problem_id"], snap["draft_revision"], result
@@ -878,7 +924,7 @@ def request_desk_hint():
     reason_tag = str(hint_raw.get("reason_tag") or "")[:32]
     region = _resolve_region_bbox(snap["problem_extract"], hint_raw.get("highlight_label")) if hint_level == 2 else None
     show_clean = bool(hint_raw.get("show_clean_diagram", False)) and hint_level == 2 and snap["clean_frame_bytes"] is not None
-    source = "gemini_solver"
+    source = "fallback_llm_solver" if getattr(solver, "last_call_used_fallback", False) else "gemini_solver"
 
     # Step 4: 双层防泄题审查 (Layer A 规则 + Layer B 独立模型审查); 未通过时先做 1 次定向纠偏重写
     safe_a, reason_a = deterministic_spoiler_check(question, previous_hints, snap["blueprint"], action=action)
@@ -924,18 +970,23 @@ def request_desk_hint():
                         and hint_level == 2
                         and snap["clean_frame_bytes"] is not None
                     )
-                    source = "gemini_solver_retried"
+                    source = (
+                        "fallback_llm_solver_retried"
+                        if getattr(solver, "last_call_used_fallback", False)
+                        else "gemini_solver_retried"
+                    )
                     retried_ok = True
             except Exception as e:
                 logger.info("desk anti-spoiler retry skipped/failed: %s", e)
 
         if not retried_ok:
             action = "ask_question"
-            question = pick_fallback_hint(hint_level, previous_hints)
+            fb_q, used_cp = pick_best_fallback_hint(hint_level, previous_hints, snap["blueprint"])
+            question = fb_q
             region = None
             show_clean = False
             reason_tag = "spoiler_guard_fallback"
-            source = "fallback_guard"
+            source = "fallback_guard_checkpoint" if used_cp else "fallback_guard"
 
     result = {
         "action": action,
@@ -1208,6 +1259,53 @@ def generate_weekend_drill():
             "focus_label": focus_label,
             "source_count": len(filtered),
             "drills": drills,
+        }
+    )
+
+
+@bp.get("/api/desk/yesterday-review")
+@student_only
+def desk_yesterday_review():
+    """次日 2 分钟微复盘: 仅挑选前 N 天（不含当天刚跳过的题）尚未完成迁移检验的卡壳/止损题, 绝不返回答案."""
+    limit = max(1, min(5, _safe_int(request.args.get("limit"), 2)))
+    days = max(1, min(7, _safe_int(request.args.get("days"), 3)))
+    today = dt.date.today()
+    today_str = today.isoformat()
+    cutoff = (today - dt.timedelta(days=days)).isoformat()
+    with db() as conn:
+        total_row = conn.execute(
+            """SELECT COUNT(*) AS cnt FROM desk_problem_logs
+               WHERE owner_user_id = ?
+                 AND study_date >= ?
+                 AND study_date < ?
+                 AND transfer_status = 'pending'
+                 AND (parked = 1 OR hints_count > 0)""",
+            (g.owner_id, cutoff, today_str),
+        ).fetchone()
+        rows = conn.execute(
+            """SELECT id, study_date, problem_label, topic_tag, duration_sec,
+                      hints_count, parked, park_note, stuck_reason, transfer_prompt,
+                      transfer_status
+               FROM desk_problem_logs
+               WHERE owner_user_id = ?
+                 AND study_date >= ?
+                 AND study_date < ?
+                 AND transfer_status = 'pending'
+                 AND (parked = 1 OR hints_count > 0)
+               ORDER BY study_date DESC, parked DESC, id DESC
+               LIMIT ?""",
+            (g.owner_id, cutoff, today_str, limit),
+        ).fetchall()
+    items = rows_to_dicts(rows)
+    for it in items:
+        r = str(it.get("stuck_reason") or "")
+        it["stuck_reason_label"] = STUCK_REASON_LABELS.get(r, "")
+        if not (it.get("transfer_prompt") or "").strip():
+            it["transfer_prompt"] = "盖住旧稿，试着独立写出这道题的第一步关系式或辅助线。"
+    return jsonify(
+        {
+            "items": items,
+            "total_pending": int(total_row["cnt"]) if total_row else len(items),
         }
     )
 

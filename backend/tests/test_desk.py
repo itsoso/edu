@@ -1031,8 +1031,9 @@ def test_stuck_reason_classification_mistake_enrichment_and_weekend_drill(client
     assert stats["weekend_focus"]["top_reason"] == "aux_line"
     assert stats["weekend_focus"]["top_label"] == "辅助线/模型卡壳"
 
-    # 周末同类微练（在无外部 API 密钥时走安全兜底模板也能返回结构化微练题）
+    # 周末同类微练（在无主/热备 API 密钥时走安全兜底模板也能返回结构化微练题）
     monkeypatch.setattr(get_desk_solver(), "api_key", None)
+    monkeypatch.setattr(get_desk_solver(), "fallback_api_key", "")
     drill_res = client.post("/api/desk/weekend-drill", json={"days": 14, "count": 2})
     assert drill_res.status_code == 200
     dbody = drill_res.get_json()
@@ -1041,6 +1042,242 @@ def test_stuck_reason_classification_mistake_enrichment_and_weekend_drill(client
     assert len(dbody["drills"]) == 2
     assert dbody["drills"][0]["first_step_goal"]
     assert dbody["drills"][0]["self_check_clue"]
+
+
+def test_clean_frame_roi_crop_retriggers_t0_presolve(client, helpers, monkeypatch):
+    """一页多题 ROI 框选裁剪：纯内存缩小至单题区域并立刻重新触发 T0 识题预解."""
+    from PIL import Image
+    import routes.desk as desk_route
+
+    student, sess = _create_student_and_session(client, helpers, username="crop_kid", mode="B_vision")
+    sid = sess["session_id"]
+    client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 24 题"})
+
+    # 造一张 800x600 内存 JPEG
+    img = Image.new("RGB", (800, 600), color=(245, 245, 245))
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    raw_jpg = buf.getvalue()
+
+    calls = []
+
+    def fake_submit(fn, *args, **kwargs):
+        calls.append((fn.__name__, args))
+
+    monkeypatch.setattr(desk_route, "bg_submit", fake_submit)
+
+    up = client.post(
+        f"/api/desk/sessions/{sid}/clean-frame",
+        data={"file": (BytesIO(raw_jpg), "clean.jpg")},
+        content_type="multipart/form-data",
+    )
+    assert up.status_code == 202
+    rev1 = up.get_json()["revision"]
+
+    # 无效超小框 / 越界框直接 400
+    assert (
+        client.post(
+            f"/api/desk/sessions/{sid}/clean-frame/crop",
+            json={"crop_region": {"x1": 0.1, "y1": 0.1, "x2": 0.12, "y2": 0.12}},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            f"/api/desk/sessions/{sid}/clean-frame/crop",
+            json={"crop_region": {"x1": -0.2, "y1": 0.1, "x2": 0.5, "y2": 0.5}},
+        ).status_code
+        == 400
+    )
+
+    # 合法框选单题 -> 202 并触发重新 T0 预解，且图片尺寸确实变小
+    crop_res = client.post(
+        f"/api/desk/sessions/{sid}/clean-frame/crop",
+        json={"crop_region": {"x1": 0.1, "y1": 0.2, "x2": 0.6, "y2": 0.7}},
+    )
+    assert crop_res.status_code == 202, crop_res.get_json()
+    assert crop_res.get_json()["revision"] > rev1
+    assert len(calls) == 2
+
+    cropped_resp = client.get(f"/api/desk/sessions/{sid}/clean-frame")
+    assert cropped_resp.status_code == 200
+    with Image.open(BytesIO(cropped_resp.data)) as cimg:
+        assert cimg.size[0] < 800 and cimg.size[1] < 600
+
+    # 并发换题 CAS 保护：expected_problem_id 不匹配时拒绝覆盖新题
+    from desk_store import desk_store
+
+    assert desk_store.set_clean_frame(sid, raw_jpg, expected_problem_id="p_stale_999") is None
+
+    # 另一名学生无法越权裁剪
+    helpers.logout(client)
+    helpers.register_student(client, username="crop_other")
+    assert (
+        client.post(
+            f"/api/desk/sessions/{sid}/clean-frame/crop",
+            json={"crop_region": {"x1": 0.1, "y1": 0.1, "x2": 0.5, "y2": 0.5}},
+        ).status_code
+        == 409
+    )
+
+
+def test_solver_hot_fallback_on_429_and_connection_pooling(client, helpers, monkeypatch):
+    """主力解题模型遇 429 自动切热备模型，同时复用持久化 httpx.Client 连接池."""
+    from desk_models import DeskSolverClient
+    from llm import LLMError
+
+    monkeypatch.setenv("DESK_SOLVER_BASE_URL", "https://primary.example/v1")
+    monkeypatch.setenv("DESK_SOLVER_API_KEY", "pk_test")
+    monkeypatch.setenv("DESK_SOLVER_MODEL", "gemini-4-neon")
+    monkeypatch.setenv("DESK_HINT_MODEL", "gemini-4-hydrogen")
+    monkeypatch.setenv("DESK_SOLVER_FALLBACK_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+    monkeypatch.setenv("DESK_SOLVER_FALLBACK_API_KEY", "sk_fb_test")
+    monkeypatch.setenv("DESK_SOLVER_FALLBACK_MODEL", "qwen3.6-plus")
+    monkeypatch.delenv("DESK_SOLVER_FALLBACK_DISABLED", raising=False)
+
+    solver = DeskSolverClient()
+    assert solver.fallback_configured() is True
+    # 持久化连接池复用同一个 httpx.Client 实例
+    c1 = solver._get_http_client()
+    c2 = solver._get_http_client()
+    assert c1 is c2
+
+    seen_calls = []
+
+    def fake_openai(prompt, model, temperature, timeout, max_tokens, base_url=None, api_key=None):
+        seen_calls.append((base_url or solver.base_url, model))
+        if base_url is None:
+            raise LLMError("solver_http_429")
+        return '{"action":"ask_question","question":"题目里的相切条件能推出哪两个角垂直？","reason_tag":"check_condition","highlight_label":null,"show_clean_diagram":false}'
+
+    monkeypatch.setattr(solver, "_call_openai_compat", fake_openai)
+    out = solver._call_json("test prompt", model="gemini-4-hydrogen")
+    assert out["action"] == "ask_question"
+    assert solver.last_call_used_fallback is True
+    assert len(seen_calls) == 2
+    assert seen_calls[0][1] == "gemini-4-hydrogen"
+    assert seen_calls[1] == ("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3.6-plus")
+    solver.close()
+
+    # 主 key 缺失但热备已配置时，configured() 仍为 True 且直接走热备链路
+    monkeypatch.delenv("DESK_SOLVER_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("EDU_LLM_API_KEY", raising=False)
+    fb_only = DeskSolverClient()
+    assert fb_only.configured() is True
+    monkeypatch.setattr(fb_only, "_call_openai_compat", fake_openai)
+    out_fb = fb_only._call_json("test prompt")
+    assert out_fb["action"] == "ask_question"
+    assert fb_only.last_call_used_fallback is True
+    fb_only.close()
+
+    # /api/desk/config 暴露热备就绪状态但不泄露任何密钥
+    helpers.register_student(client, username="cfg_kid")
+    cfg = client.get("/api/desk/config").get_json()
+    assert cfg["solver_fallback_configured"] is True
+    assert cfg["solver_fallback_model"] == "qwen3.6-plus"
+    assert "sk_fb_test" not in str(cfg) and "pk_test" not in str(cfg)
+
+
+def test_best_fallback_hint_uses_verified_t0_checkpoint_and_blocks_leaky_checkpoint():
+    """T0 预解蓝图存在时，异常兜底优先选用通过确定性防泄题校验的题目专属问句."""
+    from desk_models import pick_best_fallback_hint
+
+    bp = {
+        "final_answer_tokens": ["16", "x=2"],
+        "forbidden_constructions": ["连接OC"],
+        "socratic_checkpoints": [
+            {
+                "stage": "bad",
+                "check_question": "试试连接OC然后算出面积16？",
+                "representation_nudge": "把条件标到图上，哪两条边组成了直角？",
+            },
+            {
+                "stage": "good",
+                "check_question": "题干里“与圆相切”这个条件你还没标到图上吗？",
+                "representation_nudge": "把已知角度全标进三角形里看看？",
+            },
+        ],
+    }
+    q1, used1 = pick_best_fallback_hint(1, [], bp)
+    assert used1 is True
+    assert q1 == "题干里“与圆相切”这个条件你还没标到图上吗？"
+
+    q2, used2 = pick_best_fallback_hint(2, [q1], bp)
+    assert used2 is True
+    assert q2 == "把条件标到图上，哪两条边组成了直角？"
+
+    # 若无蓝图或所有 checkpoint 都已用过，平稳退回预审通用问句
+    q3, used3 = pick_best_fallback_hint(1, [], None)
+    assert used3 is False
+    assert len(q3) > 5
+
+
+def test_yesterday_review_prioritizes_prior_day_and_enforces_student_only(client, helpers):
+    """昨晚 2 分钟微复盘接口仅返回前几日（排除当天刚跳过的题）未迁移卡壳题，并严格隔离家长与其他学生."""
+    from db import db
+
+    student = helpers.register_student(client, username="rev_kid")
+    yesterday = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+    two_days_ago = (dt.date.today() - dt.timedelta(days=2)).isoformat()
+    today = dt.date.today().isoformat()
+
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO desk_problem_logs
+               (owner_user_id, study_date, experiment_mode, problem_label, topic_tag,
+                duration_sec, hints_count, misread_count, parked, park_note,
+                stuck_reason, transfer_prompt, transfer_status)
+               VALUES (?, ?, 'B_vision', '第 22 题', '圆的切线', 540, 1, 0, 1, '没看出直角',
+                       'aux_line', '盖住旧稿，写出切线带来的第一条垂直关系', 'pending')""",
+            (student["id"], yesterday),
+        )
+        conn.execute(
+            """INSERT INTO desk_problem_logs
+               (owner_user_id, study_date, experiment_mode, problem_label, topic_tag,
+                duration_sec, hints_count, misread_count, parked, park_note,
+                stuck_reason, transfer_prompt, transfer_status)
+               VALUES (?, ?, 'B_vision', '第 20 题', '二次函数', 610, 2, 0, 1, '最值讨论漏端点',
+                       'case_split', '', 'pending')""",
+            (student["id"], two_days_ago),
+        )
+        conn.execute(
+            """INSERT INTO desk_problem_logs
+               (owner_user_id, study_date, experiment_mode, problem_label, topic_tag,
+                duration_sec, hints_count, misread_count, parked, park_note,
+                stuck_reason, transfer_prompt, transfer_status)
+               VALUES (?, ?, 'B_vision', '今晚刚跳过的第 25 题', '旋转', 400, 1, 0, 1, '刚跳过',
+                       'aux_line', '', 'pending')""",
+            (student["id"], today),
+        )
+        conn.execute(
+            """INSERT INTO desk_problem_logs
+               (owner_user_id, study_date, experiment_mode, problem_label, topic_tag,
+                duration_sec, hints_count, misread_count, parked, park_note,
+                stuck_reason, transfer_prompt, transfer_status)
+               VALUES (?, ?, 'B_vision', '第 10 题', '相似', 300, 1, 0, 0, '',
+                       'read_miss', '已掌握', 'step1_ok')""",
+            (student["id"], yesterday),
+        )
+
+    res = client.get("/api/desk/yesterday-review?limit=2")
+    assert res.status_code == 200
+    body = res.get_json()
+    # 当天刚跳过的第 25 题与已掌握的第 10 题均不混入「昨晚微复盘」
+    assert body["total_pending"] == 2
+    assert len(body["items"]) == 2
+    assert body["items"][0]["problem_label"] == "第 22 题"
+    assert body["items"][0]["stuck_reason_label"] == "辅助线/模型卡壳"
+    assert "切线" in body["items"][0]["transfer_prompt"]
+    assert body["items"][1]["problem_label"] == "第 20 题"
+    assert body["items"][1]["transfer_prompt"]
+
+    # 家长访问被 403 拦截
+    helpers.logout(client)
+    helpers.register_parent(client, student["join_code"], username="rev_dad")
+    assert client.get("/api/desk/yesterday-review").status_code == 403
+
 
 
 

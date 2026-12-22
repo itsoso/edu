@@ -1004,13 +1004,21 @@ class DeskSessionStore:
 
     # -------- 帧与预解状态更新 --------
 
-    def set_clean_frame(self, session: DeskSession | str, image_bytes: bytes) -> tuple[str, int] | None:
+    def set_clean_frame(
+        self,
+        session: DeskSession | str,
+        image_bytes: bytes,
+        expected_problem_id: str | None = None,
+    ) -> tuple[str, int] | None:
         now_ts = _now()
         sid = self._sid(session)
         with self._tx(write=True) as conn:
             s = self._load(conn, sid)
             if not s or s.ended or s.paused:
                 return None
+            if expected_problem_id is not None:
+                if not s.problem or s.problem.problem_id != expected_problem_id:
+                    return None
             if s.problem is None:
                 s.problem_seq += 1
                 s.problem = ProblemState(

@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import threading
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,11 @@ DEFAULT_HINT_MODEL = "gemini-4-hydrogen"
 # ---------------------------------------------------------------------------
 
 MAX_IMAGE_PIXELS = 40_000_000  # 防高压缩比 PIL 解压炸弹 (40MP 上限)
+_HTTP_LIMITS = httpx.Limits(
+    max_connections=16,
+    max_keepalive_connections=8,
+    keepalive_expiry=60.0,
+)
 
 
 def image_bytes_to_data_url(
@@ -146,6 +152,67 @@ def crop_normalized_region(raw: bytes, region: dict[str, Any], pad: float = 0.08
         return None
 
 
+def crop_clean_problem_region(
+    raw: bytes,
+    region: dict[str, Any],
+    pad: float = 0.03,
+    max_edge: int = 1600,
+) -> bytes | None:
+    """按归一化坐标 {x1,y1,x2,y2} 在纯内存中裁剪单道原题，避免一页多题串题."""
+    if not raw or not isinstance(region, dict):
+        return None
+    bbox = region.get("bbox")
+    if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+        coords = bbox
+    elif all(k in region for k in ("x1", "y1", "x2", "y2")):
+        coords = [region["x1"], region["y1"], region["x2"], region["y2"]]
+    else:
+        return None
+    try:
+        x1, y1, x2, y2 = [float(c) for c in coords]
+        if not all(0.0 <= c <= 1.0 for c in (x1, y1, x2, y2)):
+            return None
+        lx1, lx2 = min(x1, x2), max(x1, x2)
+        ly1, ly2 = min(y1, y2), max(y1, y2)
+        if (lx2 - lx1) < 0.08 or (ly2 - ly1) < 0.08:
+            return None
+        px1, px2 = max(0.0, lx1 - pad), min(1.0, lx2 + pad)
+        py1, py2 = max(0.0, ly1 - pad), min(1.0, ly2 + pad)
+
+        from PIL import Image, ImageEnhance, ImageOps
+
+        prev_max = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+        try:
+            with Image.open(BytesIO(raw)) as src:
+                if src.size[0] * src.size[1] > MAX_IMAGE_PIXELS:
+                    return None
+                img = ImageOps.exif_transpose(src)
+        finally:
+            Image.MAX_IMAGE_PIXELS = prev_max
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        w, h = img.size
+        left, top = int(px1 * w), int(py1 * h)
+        right, bottom = max(left + 1, int(px2 * w)), max(top + 1, int(py2 * h))
+        cropped = img.crop((left, top, right, bottom))
+        cw, ch = cropped.size
+        long_edge = max(cw, ch)
+        if long_edge > max_edge:
+            scale = max_edge / long_edge
+            cropped = cropped.resize(
+                (max(1, int(cw * scale)), max(1, int(ch * scale))), Image.LANCZOS
+            )
+        cropped = ImageOps.autocontrast(cropped, cutoff=1)
+        cropped = ImageEnhance.Sharpness(cropped).enhance(1.2)
+        buf = BytesIO()
+        cropped.save(buf, format="JPEG", quality=88, optimize=True)
+        return buf.getvalue()
+    except Exception as e:
+        logger.debug("crop_clean_problem_region skipped: %s", type(e).__name__)
+        return None
+
+
 # ---------------------------------------------------------------------------
 # 预审通用兜底问句库 (审查不通过 / 模型未配置 / 超时 / 低置信度时使用)
 # ---------------------------------------------------------------------------
@@ -172,6 +239,34 @@ def pick_fallback_hint(hint_level: int, previous_hints: list[str] | None = None)
         if candidate not in used:
             return candidate
     return FALLBACK_HINTS[level][0]
+
+
+def pick_best_fallback_hint(
+    hint_level: int,
+    previous_hints: list[str] | None = None,
+    blueprint: dict[str, Any] | None = None,
+) -> tuple[str, bool]:
+    """优先从 T0 预解蓝图的 socratic_checkpoints 中选一条通过确定性防泄题核验的题目专属问句."""
+    prev = list(previous_hints or [])
+    if blueprint and isinstance(blueprint, dict):
+        checkpoints = blueprint.get("socratic_checkpoints")
+        if isinstance(checkpoints, list):
+            key_order = (
+                ("check_question", "representation_nudge")
+                if hint_level <= 1
+                else ("representation_nudge", "check_question")
+            )
+            for key in key_order:
+                for cp in checkpoints:
+                    if not isinstance(cp, dict):
+                        continue
+                    cand = str(cp.get(key) or "").strip()
+                    if not cand:
+                        continue
+                    ok, _ = deterministic_spoiler_check(cand, prev, blueprint, action="ask_question")
+                    if ok:
+                        return cand, True
+    return pick_fallback_hint(hint_level, prev), False
 
 
 # ---------------------------------------------------------------------------
@@ -402,9 +497,26 @@ class DeskVisionClient:
             or os.environ.get("EDU_LLM_API_KEY")
         )
         self.model = os.environ.get("DESK_VISION_MODEL", DEFAULT_VISION_MODEL)
+        self._client_lock = threading.Lock()
+        self._http_client: httpx.Client | None = None
+
+    def _get_http_client(self) -> httpx.Client:
+        with self._client_lock:
+            if self._http_client is None or self._http_client.is_closed:
+                self._http_client = httpx.Client(limits=_HTTP_LIMITS)
+            return self._http_client
+
+    def close(self) -> None:
+        with self._client_lock:
+            if self._http_client is not None and not self._http_client.is_closed:
+                try:
+                    self._http_client.close()
+                except Exception:
+                    pass
+            self._http_client = None
 
     def configured(self) -> bool:
-        return bool(self.api_key)
+        return bool(self.api_key) or self.fallback_configured()
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -445,10 +557,11 @@ class DeskVisionClient:
                 payload["response_format"] = {"type": "json_object"}
             url = f"{self.base_url}/chat/completions"
             try:
-                with httpx.Client(timeout=timeout) as client:
-                    resp = client.post(url, json=payload, headers=self._headers())
-                    resp.raise_for_status()
-                    data = resp.json()
+                resp = self._get_http_client().post(
+                    url, json=payload, headers=self._headers(), timeout=timeout
+                )
+                resp.raise_for_status()
+                data = resp.json()
             except httpx.HTTPStatusError as e:
                 raise LLMError(f"vision_http_{e.response.status_code}")
             except httpx.RequestError:
@@ -554,8 +667,87 @@ class DeskSolverClient:
         self.hint_timeout = float(os.environ.get("DESK_HINT_TIMEOUT_SEC", "12.0"))
         self.use_llm_spoiler_guard = os.environ.get("DESK_LLM_SPOILER_GUARD", "1") != "0"
 
+        # 自动热备降级链路: 当主力 Gemini 遇 429/5xx/网络超时时自动无缝切到 OpenAI 兼容热备 (默认阿里云百炼)
+        self.fallback_disabled = os.environ.get("DESK_SOLVER_FALLBACK_DISABLED", "0") == "1"
+        explicit_fb_url = (os.environ.get("DESK_SOLVER_FALLBACK_BASE_URL") or "").strip().rstrip("/")
+        explicit_fb_key = (os.environ.get("DESK_SOLVER_FALLBACK_API_KEY") or "").strip()
+        dashscope_key = (
+            os.environ.get("DESK_VISION_API_KEY")
+            or os.environ.get("DASHSCOPE_API_KEY")
+            or os.environ.get("QWEN_API_KEY")
+            or ""
+        ).strip()
+        dashscope_url = (
+            os.environ.get("DESK_VISION_BASE_URL")
+            or os.environ.get("DASHSCOPE_BASE_URL")
+            or DEFAULT_VISION_BASE_URL
+        ).strip().rstrip("/")
+        if explicit_fb_url or explicit_fb_key:
+            self.fallback_base_url = explicit_fb_url or dashscope_url
+            self.fallback_api_key = explicit_fb_key or dashscope_key
+        elif dashscope_key and "dashscope.aliyuncs.com" not in self.base_url:
+            self.fallback_base_url = dashscope_url
+            self.fallback_api_key = dashscope_key
+        else:
+            self.fallback_base_url = ""
+            self.fallback_api_key = ""
+        self.fallback_model = (
+            os.environ.get("DESK_SOLVER_FALLBACK_MODEL")
+            or os.environ.get("DESK_VISION_MODEL")
+            or DEFAULT_VISION_MODEL
+        ).strip()
+
+        self._client_lock = threading.Lock()
+        self._http_client: httpx.Client | None = None
+        self._tls = threading.local()
+
+    def _get_http_client(self) -> httpx.Client:
+        with self._client_lock:
+            if self._http_client is None or self._http_client.is_closed:
+                self._http_client = httpx.Client(limits=_HTTP_LIMITS)
+            return self._http_client
+
+    def close(self) -> None:
+        with self._client_lock:
+            if self._http_client is not None and not self._http_client.is_closed:
+                try:
+                    self._http_client.close()
+                except Exception:
+                    pass
+            self._http_client = None
+
     def configured(self) -> bool:
-        return bool(self.api_key)
+        return bool(self.api_key) or self.fallback_configured()
+
+    def fallback_configured(self) -> bool:
+        if self.fallback_disabled:
+            return False
+        if not (self.fallback_api_key and self.fallback_base_url and self.fallback_model):
+            return False
+        if self.fallback_base_url == self.base_url and self.fallback_model == self.model:
+            return False
+        return True
+
+    @property
+    def last_call_used_fallback(self) -> bool:
+        return bool(getattr(self._tls, "used_fallback", False))
+
+    @staticmethod
+    def _is_fallbackable_error(err: LLMError) -> bool:
+        msg = str(err or "")
+        if msg in (
+            "solver_network_error",
+            "solver_empty_content",
+            "solver_unexpected_payload",
+            "solver_empty_interaction_output",
+            "solver_non_object_json",
+            "solver_http_402",
+            "solver_http_429",
+        ):
+            return True
+        if msg.startswith("solver_http_5"):
+            return True
+        return False
 
     def _call_json(
         self,
@@ -568,24 +760,72 @@ class DeskSolverClient:
         if not self.configured():
             raise LLMError("desk_solver_not_configured")
 
+        self._tls.used_fallback = False
         chosen_model = model or self.model
-        if self.protocol == "gemini_interactions":
-            raw_text = self._call_gemini_interactions(prompt, chosen_model, temperature, timeout, max_tokens)
-        else:
-            raw_text = self._call_openai_compat(prompt, chosen_model, temperature, timeout, max_tokens)
-
-        parsed = _parse_json_loose(raw_text)
-        if not isinstance(parsed, dict):
-            raise LLMError("solver_non_object_json")
-        return parsed
+        if not self.api_key and self.fallback_configured():
+            raw_fb = self._call_openai_compat(
+                prompt,
+                self.fallback_model,
+                temperature,
+                timeout,
+                max_tokens,
+                base_url=self.fallback_base_url,
+                api_key=self.fallback_api_key,
+            )
+            parsed_fb = _parse_json_loose(raw_fb)
+            if not isinstance(parsed_fb, dict):
+                raise LLMError("solver_non_object_json")
+            self._tls.used_fallback = True
+            return parsed_fb
+        try:
+            if self.protocol == "gemini_interactions":
+                raw_text = self._call_gemini_interactions(prompt, chosen_model, temperature, timeout, max_tokens)
+            else:
+                raw_text = self._call_openai_compat(prompt, chosen_model, temperature, timeout, max_tokens)
+            parsed = _parse_json_loose(raw_text)
+            if not isinstance(parsed, dict):
+                raise LLMError("solver_non_object_json")
+            return parsed
+        except LLMError as primary_err:
+            if not (self._is_fallbackable_error(primary_err) and self.fallback_configured()):
+                raise
+            logger.warning(
+                "desk solver primary (%s) failed with %s; failing over to %s",
+                chosen_model,
+                primary_err,
+                self.fallback_model,
+            )
+            raw_fb = self._call_openai_compat(
+                prompt,
+                self.fallback_model,
+                temperature,
+                timeout,
+                max_tokens,
+                base_url=self.fallback_base_url,
+                api_key=self.fallback_api_key,
+            )
+            parsed_fb = _parse_json_loose(raw_fb)
+            if not isinstance(parsed_fb, dict):
+                raise LLMError("solver_non_object_json")
+            self._tls.used_fallback = True
+            return parsed_fb
 
     def _call_openai_compat(
-        self, prompt: str, model: str, temperature: float, timeout: float, max_tokens: int
+        self,
+        prompt: str,
+        model: str,
+        temperature: float,
+        timeout: float,
+        max_tokens: int,
+        base_url: str | None = None,
+        api_key: str | None = None,
     ) -> str:
-        url = f"{self.base_url}/chat/completions"
+        eff_base = (base_url or self.base_url).rstrip("/")
+        eff_key = api_key if api_key is not None else self.api_key
+        url = f"{eff_base}/chat/completions"
         headers = {
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.api_key}",
+            "Authorization": f"Bearer {eff_key}",
         }
 
         def _post(include_json_mode: bool, include_temp: bool = True) -> dict[str, Any]:
@@ -599,10 +839,9 @@ class DeskSolverClient:
                 payload["temperature"] = temperature
             if include_json_mode:
                 payload["response_format"] = {"type": "json_object"}
-            with httpx.Client(timeout=timeout) as client:
-                resp = client.post(url, json=payload, headers=headers)
-                resp.raise_for_status()
-                return resp.json()
+            resp = self._get_http_client().post(url, json=payload, headers=headers, timeout=timeout)
+            resp.raise_for_status()
+            return resp.json()
 
         try:
             data = _post(True, True)
@@ -650,10 +889,9 @@ class DeskSolverClient:
             },
         }
         try:
-            with httpx.Client(timeout=timeout) as client:
-                resp = client.post(url, json=payload, headers=headers)
-                resp.raise_for_status()
-                data = resp.json()
+            resp = self._get_http_client().post(url, json=payload, headers=headers, timeout=timeout)
+            resp.raise_for_status()
+            data = resp.json()
         except httpx.HTTPStatusError as e:
             raise LLMError(f"solver_http_{e.response.status_code}")
         except httpx.RequestError:
@@ -865,5 +1103,9 @@ def get_desk_solver() -> DeskSolverClient:
 def reset_desk_clients() -> None:
     """供测试或热重载环境配置使用."""
     global _vision_client, _solver_client
+    if _vision_client is not None:
+        _vision_client.close()
+    if _solver_client is not None:
+        _solver_client.close()
     _vision_client = None
     _solver_client = None

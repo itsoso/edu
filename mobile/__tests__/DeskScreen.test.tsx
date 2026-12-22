@@ -36,6 +36,7 @@ async function flushPromises() {
 describe('EduMobile 原生下一笔双屏', () => {
   beforeEach(() => {
     jest.restoreAllMocks()
+    jest.spyOn(api, 'getDeskYesterdayReview').mockResolvedValue({ items: [], total_pending: 0 })
     mockUseAuth.mockReturnValue({
       user: { id: 1, username: 'liyan', display_name: '立言', role: 'student', stage: '初三' },
     })
@@ -343,6 +344,135 @@ describe('EduMobile 原生下一笔双屏', () => {
     await flushPromises()
     expect(drillSpy).toHaveBeenCalled()
     expect(findByText(tree.root, '第一步破题 · 几何综合').length).toBeGreaterThan(0)
+
+    await act(async () => {
+      tree.unmount()
+    })
+  })
+
+  it('展示昨晚 2 分钟微复盘、持久化个人节奏并支持裁出单题重识', async () => {
+    jest.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen3.6-plus',
+      solver_configured: true,
+      solver_model: 'gemini-4-neon',
+      hint_model: 'gemini-4-hydrogen',
+      solver_protocol: 'openai',
+      solver_fallback_configured: true,
+      solver_fallback_model: 'qwen3.6-plus',
+    })
+    jest.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: null })
+    jest.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    jest.spyOn(api, 'listDeskTrustedCameras').mockResolvedValue([])
+    jest.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+    })
+    jest.spyOn(api, 'getDeskYesterdayReview').mockResolvedValue({
+      total_pending: 1,
+      items: [
+        {
+          id: 42,
+          study_date: '2026-12-21',
+          problem_label: '第 22 题',
+          topic_tag: '圆的切线',
+          duration_sec: 540,
+          hints_count: 1,
+          parked: 1,
+          park_note: '没连半径',
+          stuck_reason: 'aux_line',
+          stuck_reason_label: '辅助线/模型卡壳',
+          transfer_prompt: '盖住旧稿，写出切线带来的第一条垂直关系',
+          transfer_status: 'pending',
+        },
+      ],
+    })
+    const transferSpy = jest
+      .spyOn(api, 'updateDeskTransfer')
+      .mockResolvedValue({ ok: true, id: 42, transfer_status: 'step1_ok' })
+    const createSessSpy = jest.spyOn(api, 'createDeskSession').mockResolvedValue({
+      session_id: 'desk_pace_1',
+      experiment_mode: 'B_vision',
+      sleep_guard_enabled: true,
+      sleep_guard_hour: 21,
+      sleep_guard_active: false,
+      pair_code: 'ABC123',
+      pair_code_expires_in: 600,
+      camera_connected: true,
+      camera_client: 'ios-app',
+      paused: false,
+      occluded: false,
+      ended: false,
+      problem: null,
+    })
+    const startProbSpy = jest.spyOn(api, 'startDeskProblem').mockResolvedValue({
+      session_id: 'desk_pace_1',
+      experiment_mode: 'B_vision',
+      sleep_guard_enabled: true,
+      sleep_guard_hour: 21,
+      sleep_guard_active: false,
+      pair_code: null,
+      pair_code_expires_in: 0,
+      camera_connected: true,
+      camera_client: 'ios-app',
+      paused: false,
+      occluded: false,
+      ended: false,
+      problem: {
+        problem_id: 'p_crop_1',
+        label: '第 1 题',
+        preset: 'standard',
+        early_min: 5,
+        late_min: 12,
+        effective_late_min: 12,
+        elapsed_sec: 0,
+        has_clean_frame: true,
+        draft_frame_count: 0,
+        draft_revision: 1,
+        blueprint_status: 'ready',
+        problem_extract: null,
+        hints_given: [],
+        hints_used: 0,
+        max_hints: 2,
+        misread_count: 0,
+        pending_invite: null,
+        late_reminded: false,
+      },
+    })
+
+    let tree!: renderer.ReactTestRenderer
+    await act(async () => {
+      tree = renderer.create(<DeskScreen navigation={{ goBack: jest.fn() }} />)
+    })
+    await flushPromises()
+
+    // 展示昨晚 2 分钟微复盘并支持一键打卡
+    expect(findByText(tree.root, '昨晚 2 分钟微复盘').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '热备:qwen3.6-plus').length).toBeGreaterThan(0)
+    await act(async () => {
+      findPressableWithText(tree.root, '写出第一步了').props.onPress()
+    })
+    await flushPromises()
+    expect(transferSpy).toHaveBeenCalledWith(42, 'step1_ok')
+
+    // 切换个人节奏到「温和 5/12分」和「21点」后开题，正确传递参数
+    await act(async () => {
+      findPressableWithText(tree.root, '温和 5/12分').props.onPress()
+      findPressableWithText(tree.root, '21点').props.onPress()
+    })
+    await act(async () => {
+      findPressableWithText(tree.root, '开始这一题').props.onPress()
+    })
+    await flushPromises()
+    expect(createSessSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ sleep_guard_hour: 21 })
+    )
+    expect(startProbSpy).toHaveBeenCalledWith(
+      'desk_pace_1',
+      expect.objectContaining({ early_min: 5, late_min: 12 })
+    )
 
     await act(async () => {
       tree.unmount()

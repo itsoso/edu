@@ -28,12 +28,25 @@ import {
   DeskStuckReason,
   DeskTrustedCameraItem,
   DeskWeekendDrillResponse,
+  DeskYesterdayReviewItem,
   loadToken,
 } from '../lib/api'
+import {
+  buildDeskStartProblemPayload,
+  DEFAULT_DESK_PACING_PREFS,
+  DESK_RHYTHM_PRESETS,
+  DESK_SLEEP_HOURS,
+  DeskRhythmKey,
+  DeskSleepGuardHour,
+  expandBoxToProblemCrop,
+  loadDeskPacingPrefs,
+  saveDeskPacingPrefs,
+} from '../lib/deskPacing'
 import { API_BASE_URL } from '../lib/config'
 import { useAuth } from '../lib/auth'
 import { useResponsive } from '../lib/responsive'
 import { deskCameraNative } from '../lib/deskCameraNative'
+import DeskYesterdayReviewCard from '../components/DeskYesterdayReviewCard'
 import MathText from '../components/MathText'
 import QrCodeSvg from '../components/QrCodeSvg'
 
@@ -70,6 +83,9 @@ export default function DeskScreen({ navigation }: any) {
   const [logs, setLogs] = useState<DeskLogItem[]>([])
   const [stats, setStats] = useState<DeskExperimentStats | null>(null)
   const [trustedCameras, setTrustedCameras] = useState<DeskTrustedCameraItem[]>([])
+  const [yesterdayReview, setYesterdayReview] = useState<DeskYesterdayReviewItem[]>([])
+  const [yesterdayPendingTotal, setYesterdayPendingTotal] = useState(0)
+  const [reviewBusyId, setReviewBusyId] = useState<number | null>(null)
   const [weekendDrill, setWeekendDrill] = useState<DeskWeekendDrillResponse | null>(null)
   const [drillLoading, setDrillLoading] = useState(false)
   const [revealedDrillIdx, setRevealedDrillIdx] = useState<Record<number, boolean>>({})
@@ -77,11 +93,15 @@ export default function DeskScreen({ navigation }: any) {
   const [error, setError] = useState<string | null>(null)
   const [statusNotice, setStatusNotice] = useState<string | null>(null)
 
-  // 开题表单状态（双机原生默认 B 纸面进度，可随时切回 A 固定时间对照）
+  // 开题表单状态（双机原生默认 B 纸面进度，节奏与睡眠守护时间自动持久化）
   const [experimentMode, setExperimentMode] = useState<'A_timer' | 'B_vision'>('B_vision')
-  const [sleepGuard, setSleepGuard] = useState(true)
+  const [sleepGuard, setSleepGuard] = useState(DEFAULT_DESK_PACING_PREFS.sleepGuardEnabled)
+  const [sleepGuardHour, setSleepGuardHour] = useState<DeskSleepGuardHour>(
+    DEFAULT_DESK_PACING_PREFS.sleepGuardHour
+  )
   const [problemLabel, setProblemLabel] = useState('')
-  const [preset, setPreset] = useState<'standard' | 'challenge'>('standard')
+  const [rhythmKey, setRhythmKey] = useState<DeskRhythmKey>(DEFAULT_DESK_PACING_PREFS.rhythmKey)
+  const [cropBusy, setCropBusy] = useState(false)
 
   // 运行态视图状态
   const [showClock, setShowClock] = useState(false)
@@ -129,9 +149,17 @@ export default function DeskScreen({ navigation }: any) {
 
   const loadHistory = useCallback(async () => {
     try {
-      const [items, st] = await Promise.all([api.listDeskLogs(14), api.getDeskStats(14)])
+      const [items, st, rev] = await Promise.all([
+        api.listDeskLogs(14),
+        api.getDeskStats(14),
+        api.getDeskYesterdayReview(2, 3).catch(() => null),
+      ])
       setLogs(items)
       setStats(st)
+      if (rev !== null) {
+        setYesterdayReview(rev.items || [])
+        setYesterdayPendingTotal(rev.total_pending || 0)
+      }
     } catch {
       /* ignore */
     }
@@ -167,6 +195,23 @@ export default function DeskScreen({ navigation }: any) {
         if (active) setError(e?.message || '初始化失败')
       }
     })()
+    // 个人节奏偏好与「昨晚 2 分钟微复盘」独立非阻塞加载，绝不拖慢活跃会话首屏展示
+    void loadDeskPacingPrefs()
+      .then((savedPrefs) => {
+        if (!active) return
+        setRhythmKey(savedPrefs.rhythmKey)
+        setSleepGuard(savedPrefs.sleepGuardEnabled)
+        setSleepGuardHour(savedPrefs.sleepGuardHour)
+      })
+      .catch(() => {})
+    void api
+      .getDeskYesterdayReview(2, 3)
+      .then((rev) => {
+        if (!active) return
+        setYesterdayReview(rev?.items || [])
+        setYesterdayPendingTotal(rev?.total_pending || 0)
+      })
+      .catch(() => {})
     return () => {
       active = false
       if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current)
@@ -291,13 +336,31 @@ export default function DeskScreen({ navigation }: any) {
     return `${API_BASE_URL}/desk/camera?code=${session.pair_code}`
   }, [session?.pair_code])
 
+  const updatePacingPrefs = (patch: {
+    rhythmKey?: DeskRhythmKey
+    sleepGuardEnabled?: boolean
+    sleepGuardHour?: DeskSleepGuardHour
+  }) => {
+    const nextRhythm = patch.rhythmKey ?? rhythmKey
+    const nextEnabled = patch.sleepGuardEnabled ?? sleepGuard
+    const nextHour = patch.sleepGuardHour ?? sleepGuardHour
+    if (patch.rhythmKey !== undefined) setRhythmKey(nextRhythm)
+    if (patch.sleepGuardEnabled !== undefined) setSleepGuard(nextEnabled)
+    if (patch.sleepGuardHour !== undefined) setSleepGuardHour(nextHour)
+    void saveDeskPacingPrefs({
+      rhythmKey: nextRhythm,
+      sleepGuardEnabled: nextEnabled,
+      sleepGuardHour: nextHour,
+    })
+  }
+
   const handleOpenSession = async () => {
     setError(null)
     try {
       const st = await api.createDeskSession({
         experiment_mode: experimentMode,
         sleep_guard_enabled: sleepGuard,
-        sleep_guard_hour: 22,
+        sleep_guard_hour: sleepGuardHour,
       })
       setSession(st)
       setActiveHint(null)
@@ -333,13 +396,13 @@ export default function DeskScreen({ navigation }: any) {
         current = await api.createDeskSession({
           experiment_mode: experimentMode,
           sleep_guard_enabled: sleepGuard,
-          sleep_guard_hour: 22,
+          sleep_guard_hour: sleepGuardHour,
         })
       }
-      const st = await api.startDeskProblem(current.session_id, {
-        label: problemLabel.trim() || undefined,
-        preset,
-      })
+      const st = await api.startDeskProblem(
+        current.session_id,
+        buildDeskStartProblemPayload(rhythmKey, problemLabel)
+      )
       reqSeqRef.current += 1
       lastDraftRevRef.current = st.problem?.draft_revision || 0
       setSession(st)
@@ -705,11 +768,41 @@ export default function DeskScreen({ navigation }: any) {
     logId: number,
     status: 'step1_ok' | 'full_ok' | 'skipped'
   ) => {
+    setReviewBusyId(logId)
+    setError(null)
     try {
       await api.updateDeskTransfer(logId, status)
+      setYesterdayReview((prev) => prev.filter((it) => it.id !== logId))
+      setYesterdayPendingTotal((prev) => Math.max(0, prev - 1))
+      showToastNotice(
+        status === 'skipped' ? '已留到周末同类微练' : '✓ 已记录独立突破，太棒了！',
+        2600
+      )
       await loadHistory()
-    } catch {
-      /* ignore */
+    } catch (e: any) {
+      setError(e?.message || '复盘打卡失败，请稍后重试')
+    } finally {
+      setReviewBusyId(null)
+    }
+  }
+
+  const handleCropCleanProblem = async () => {
+    if (!session?.session_id || !railFocusBox || cropBusy) return
+    setCropBusy(true)
+    setError(null)
+    try {
+      const cropBox = expandBoxToProblemCrop(railFocusBox)
+      await api.cropDeskCleanFrame(session.session_id, cropBox)
+      setRailFocusBox(null)
+      setActiveHint(null)
+      const st = await api.getDeskSession(session.session_id)
+      setSession(st)
+      lastDraftRevRef.current = st.problem?.draft_revision || lastDraftRevRef.current
+      showToastNotice('✂️ 已裁出单题区域，正在重新识题与后台预解…', 3500)
+    } catch (e: any) {
+      setError(e?.message || '裁剪原题失败，请扩大或重新轻点题干区域')
+    } finally {
+      setCropBusy(false)
     }
   }
 
@@ -815,9 +908,16 @@ export default function DeskScreen({ navigation }: any) {
           </View>
         )}
 
-        {/* 场景 A: 尚未开题 -> 开题表单 + iPhone 配对与远程机位校准 */}
+        {/* 场景 A: 尚未开题 -> 昨晚 2 分钟微复盘 + 开题表单 + iPhone 配对与远程机位校准 */}
         {!problem && (
-          <View style={[styles.sceneGrid, isTablet && styles.sceneGridRow]}>
+          <View style={{ gap: 16 }}>
+            <DeskYesterdayReviewCard
+              items={yesterdayReview}
+              totalPending={yesterdayPendingTotal}
+              busyId={reviewBusyId}
+              onMarkTransfer={(id, status) => void handleTransferUpdate(id, status)}
+            />
+            <View style={[styles.sceneGrid, isTablet && styles.sceneGridRow]}>
             <View style={[styles.panel, isTablet && { flex: 3 }]}>
               <Text style={styles.eyebrow}>难题陪练模式</Text>
               <Text style={styles.heroTitle}>挑一道想认真啃的数学题</Text>
@@ -839,41 +939,32 @@ export default function DeskScreen({ navigation }: any) {
                   />
                 </View>
 
-                <View style={{ flex: 1, gap: 6 }}>
-                  <Text style={styles.label}>时间节奏</Text>
-                  <View style={styles.segmentRow}>
-                    <Pressable
-                      onPress={() => setPreset('standard')}
-                      style={[
-                        styles.segmentBtn,
-                        preset === 'standard' && styles.segmentBtnActive,
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.segmentText,
-                          preset === 'standard' && styles.segmentTextActive,
-                        ]}
-                      >
-                        常规 4/10分
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      onPress={() => setPreset('challenge')}
-                      style={[
-                        styles.segmentBtn,
-                        preset === 'challenge' && styles.segmentBtnActive,
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.segmentText,
-                          preset === 'challenge' && styles.segmentTextActive,
-                        ]}
-                      >
-                        压轴 6/14分
-                      </Text>
-                    </Pressable>
+                <View style={{ flex: 1.4, gap: 6 }}>
+                  <Text style={styles.label}>个人时间节奏（自动记忆）</Text>
+                  <View style={[styles.segmentRow, { flexWrap: 'wrap' }]}>
+                    {DESK_RHYTHM_PRESETS.map((p) => {
+                      const active = rhythmKey === p.key
+                      return (
+                        <Pressable
+                          key={p.key}
+                          onPress={() => updatePacingPrefs({ rhythmKey: p.key })}
+                          style={[
+                            styles.segmentBtn,
+                            { minWidth: '46%' },
+                            active && styles.segmentBtnActive,
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.segmentText,
+                              active && styles.segmentTextActive,
+                            ]}
+                          >
+                            {p.label}
+                          </Text>
+                        </Pressable>
+                      )
+                    })}
                   </View>
                 </View>
               </View>
@@ -900,11 +991,25 @@ export default function DeskScreen({ navigation }: any) {
                     <Text style={styles.miniTabText}>B 纸面进度</Text>
                   </Pressable>
                 </View>
-                <View style={styles.switchRow}>
-                  <Text style={styles.mutedSmall}>22:00 后收紧止损</Text>
+                <View style={[styles.switchRow, { flexWrap: 'wrap' }]}>
+                  <Text style={styles.mutedSmall}>{sleepGuardHour}:00 后收紧</Text>
+                  <View style={styles.modeBtns}>
+                    {DESK_SLEEP_HOURS.map((hr) => (
+                      <Pressable
+                        key={hr}
+                        onPress={() => updatePacingPrefs({ sleepGuardHour: hr })}
+                        style={[
+                          styles.miniTab,
+                          sleepGuardHour === hr && styles.miniTabActive,
+                        ]}
+                      >
+                        <Text style={styles.miniTabText}>{hr}点</Text>
+                      </Pressable>
+                    ))}
+                  </View>
                   <Switch
                     value={sleepGuard}
-                    onValueChange={setSleepGuard}
+                    onValueChange={(v) => updatePacingPrefs({ sleepGuardEnabled: v })}
                     trackColor={{ false: '#23453d', true: '#3f8c73' }}
                     thumbColor="#daf1ce"
                   />
@@ -1045,9 +1150,10 @@ export default function DeskScreen({ navigation }: any) {
               )}
 
               <Text style={styles.privacyFoot}>
-                只拍桌面纸笔，不拍人脸，不录视频文件，不向家长端推送实时画面。{config?.vision_configured ? `视觉:${config.vision_model}` : ''}
+                只拍桌面纸笔，不拍人脸，不录视频文件，不向家长端推送实时画面。{config?.vision_configured ? `视觉:${config.vision_model}` : ''}{config?.solver_fallback_configured ? ` · 热备:${config.solver_fallback_model}` : ''}
               </Text>
             </View>
+          </View>
           </View>
         )}
 
@@ -1746,6 +1852,17 @@ export default function DeskScreen({ navigation }: any) {
                   <View style={styles.zoomRow}>
                     {railFocusBox ? (
                       <>
+                        {railTab === 'clean' && problem.has_clean_frame && (
+                          <Pressable
+                            disabled={cropBusy}
+                            onPress={() => void handleCropCleanProblem()}
+                            style={[styles.secondaryBtn, cropBusy && { opacity: 0.5 }]}
+                          >
+                            <Text style={styles.secondaryBtnText}>
+                              {cropBusy ? '裁剪重识中…' : '✂️ 裁出单题重识'}
+                            </Text>
+                          </Pressable>
+                        )}
                         {hintsUsed < maxHints && (
                           <Pressable
                             disabled={hintLoading}
@@ -1761,7 +1878,9 @@ export default function DeskScreen({ navigation }: any) {
                       </>
                     ) : (
                       <Text style={styles.mutedSmall}>
-                        💡 用手指或 Apple Pencil 轻点图上卡壳处，即可点哪里问哪里
+                        {railTab === 'clean'
+                          ? '💡 一页多题？轻点目标题目可「裁出单题重识」，或直接针对标点提问'
+                          : '💡 用手指或 Apple Pencil 轻点图上卡壳处，即可点哪里问哪里'}
                       </Text>
                     )}
                   </View>

@@ -1201,6 +1201,19 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   listDeskLogs: (days = 14) => request<DeskLogItem[]>(`/api/desk/logs?days=${days}`),
+  getDeskYesterdayReview: (limit = 2, days = 3) =>
+    request<DeskYesterdayReviewResponse>(`/api/desk/yesterday-review?limit=${limit}&days=${days}`),
+  cropDeskCleanFrame: (
+    sessionId: string,
+    cropRegion: { x1: number; y1: number; x2: number; y2: number }
+  ) =>
+    request<{ ok: boolean; problem_id: string; revision: number; blueprint_status: string }>(
+      `/api/desk/sessions/${sessionId}/clean-frame/crop`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ crop_region: cropRegion }),
+      }
+    ),
   getDeskStats: (days = 14) => request<DeskExperimentStats>(`/api/desk/stats?days=${days}`),
   generateDeskWeekendDrill: (payload?: {
     days?: number
@@ -1567,6 +1580,28 @@ export type DeskConfig = {
   solver_model: string
   hint_model: string
   solver_protocol: string
+  solver_fallback_configured?: boolean
+  solver_fallback_model?: string
+}
+
+export type DeskYesterdayReviewItem = {
+  id: number
+  study_date: string
+  problem_label: string
+  topic_tag: string | null
+  duration_sec: number
+  hints_count: number
+  parked: number
+  park_note: string | null
+  stuck_reason?: string | null
+  stuck_reason_label?: string
+  transfer_prompt: string
+  transfer_status: 'pending' | 'step1_ok' | 'full_ok' | 'skipped'
+}
+
+export type DeskYesterdayReviewResponse = {
+  items: DeskYesterdayReviewItem[]
+  total_pending: number
 }
 
 export type DeskRegion = {

@@ -1,0 +1,262 @@
+import { describe, it, expect, jest, beforeEach } from '@jest/globals'
+import React from 'react'
+import renderer, { act } from 'react-test-renderer'
+import AsyncStorage from '@react-native-async-storage/async-storage'
+import {
+  DESK_RHYTHM_PRESETS,
+  DEFAULT_DESK_PACING_PREFS,
+  buildDeskStartProblemPayload,
+  expandBoxToProblemCrop,
+  loadDeskPacingPrefs,
+  saveDeskPacingPrefs,
+  getRhythmPreset,
+  type DeskRhythmKey,
+} from '../src/lib/deskPacing'
+import DeskYesterdayReviewCard from '../src/components/DeskYesterdayReviewCard'
+import type { DeskYesterdayReviewItem } from '../src/lib/api'
+
+function findByText(root: renderer.ReactTestInstance, text: string) {
+  return root.findAll((node) => {
+    if (String(node.type) !== 'Text') return false
+    const children = node.props?.children
+    if (typeof children === 'string') return children.includes(text)
+    if (Array.isArray(children)) return children.join('').includes(text)
+    return false
+  })
+}
+
+function findPressableWithText(root: renderer.ReactTestInstance, text: string) {
+  return root.find((node) => {
+    if (typeof node.props?.onPress !== 'function') return false
+    return findByText(node, text).length > 0
+  })
+}
+
+function makeItem(overrides: Partial<DeskYesterdayReviewItem> = {}): DeskYesterdayReviewItem {
+  return {
+    id: 101,
+    study_date: '2025-06-01',
+    problem_label: '第 18 题',
+    topic_tag: '二次函数',
+    duration_sec: 240,
+    hints_count: 2,
+    parked: 0,
+    park_note: null,
+    stuck_reason: null,
+    transfer_prompt: '先写出第一步：设顶点式 y=a(x-h)^2+k',
+    transfer_status: 'pending',
+    ...overrides,
+  }
+}
+
+describe('deskPacing 节奏预设与开始题目 payload', () => {
+  it('DESK_RHYTHM_PRESETS 暴露四个预设且字段完整', () => {
+    expect(DESK_RHYTHM_PRESETS.map((p) => p.key)).toEqual([
+      'standard',
+      'gentle',
+      'challenge',
+      'compact',
+    ])
+    for (const preset of DESK_RHYTHM_PRESETS) {
+      expect(preset.label.length).toBeGreaterThan(0)
+      expect(['standard', 'challenge']).toContain(preset.backendPreset)
+      expect(preset.earlyMin).toBeGreaterThan(0)
+      expect(preset.lateMin).toBeGreaterThanOrEqual(preset.earlyMin)
+    }
+    expect(getRhythmPreset('challenge').backendPreset).toBe('challenge')
+    expect(getRhythmPreset('gentle').backendPreset).toBe('standard')
+  })
+
+  it('buildDeskStartProblemPayload 对每个预设返回对应的后端字段', () => {
+    for (const preset of DESK_RHYTHM_PRESETS) {
+      const payload = buildDeskStartProblemPayload(preset.key, '第 3 题')
+      expect(payload).toEqual({
+        label: '第 3 题',
+        preset: preset.backendPreset,
+        early_min: preset.earlyMin,
+        late_min: preset.lateMin,
+      })
+    }
+  })
+
+  it('buildDeskStartProblemPayload 对空/纯空白 label 返回 undefined', () => {
+    expect(buildDeskStartProblemPayload('standard', '').label).toBeUndefined()
+    expect(buildDeskStartProblemPayload('standard', '   \t\n ').label).toBeUndefined()
+    expect(buildDeskStartProblemPayload('compact', '  压轴题  ').label).toBe('压轴题')
+  })
+})
+
+describe('expandBoxToProblemCrop 边界钳制', () => {
+  it('左上角 (0,0) 附近的窄框被扩展并钳制到 [0,1]', () => {
+    const out = expandBoxToProblemCrop({ x1: 0, y1: 0, x2: 0.05, y2: 0.05 })
+    expect(out.x1).toBe(0)
+    expect(out.y1).toBe(0)
+    expect(out.x2).toBeCloseTo(0.48, 4)
+    expect(out.y2).toBeCloseTo(0.34, 4)
+  })
+
+  it('右下角 (1,1) 附近的窄框被扩展并钳制到 [0,1]', () => {
+    const out = expandBoxToProblemCrop({ x1: 0.95, y1: 0.95, x2: 1, y2: 1 })
+    expect(out.x2).toBe(1)
+    expect(out.y2).toBe(1)
+    expect(out.x1).toBeCloseTo(1 - 0.48, 4)
+    expect(out.y1).toBeCloseTo(1 - 0.34, 4)
+  })
+
+  it('保留更大的框并做 [0,1] 钳制', () => {
+    const big = { x1: 0.1, y1: 0.1, x2: 0.9, y2: 0.8 }
+    expect(expandBoxToProblemCrop(big)).toEqual(big)
+    const outOfRange = { x1: -0.2, y1: 0.5, x2: 1.4, y2: 0.6 }
+    const clamped = expandBoxToProblemCrop(outOfRange)
+    expect(clamped.x1).toBe(0)
+    expect(clamped.x2).toBe(1)
+    expect(clamped.y1).toBeGreaterThanOrEqual(0)
+    expect(clamped.y2).toBeLessThanOrEqual(1)
+  })
+})
+
+describe('loadDeskPacingPrefs / saveDeskPacingPrefs', () => {
+  beforeEach(async () => {
+    await AsyncStorage.clear()
+  })
+
+  it('存储为空时返回默认偏好', async () => {
+    expect(await loadDeskPacingPrefs()).toEqual(DEFAULT_DESK_PACING_PREFS)
+  })
+
+  it('save 后再 load 能完整往返', async () => {
+    const prefs = { rhythmKey: 'challenge' as DeskRhythmKey, sleepGuardEnabled: false, sleepGuardHour: 21 as const }
+    await saveDeskPacingPrefs(prefs)
+    expect(await loadDeskPacingPrefs()).toEqual(prefs)
+  })
+
+  it('损坏 JSON 时回退到默认偏好', async () => {
+    await AsyncStorage.setItem('edu.desk.pacingPrefs.v1', '{not valid json!!')
+    expect(await loadDeskPacingPrefs()).toEqual(DEFAULT_DESK_PACING_PREFS)
+  })
+
+  it('字段非法时逐字段回退到默认值', async () => {
+    await AsyncStorage.setItem(
+      'edu.desk.pacingPrefs.v1',
+      JSON.stringify({ rhythmKey: 'nope', sleepGuardEnabled: 'yes', sleepGuardHour: 99 })
+    )
+    expect(await loadDeskPacingPrefs()).toEqual(DEFAULT_DESK_PACING_PREFS)
+  })
+})
+
+describe('DeskYesterdayReviewCard', () => {
+  it('items 为空数组时返回 null', () => {
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskYesterdayReviewCard items={[]} totalPending={0} onMarkTransfer={jest.fn()} />
+      )
+    })
+    expect(findByText(tree.root, '昨晚 2 分钟微复盘').length).toBe(0)
+    act(() => {
+      tree.unmount()
+    })
+  })
+
+  it('渲染标题、标签、transfer_prompt 与 park_note', () => {
+    const items = [
+      makeItem(),
+      makeItem({
+        id: 102,
+        problem_label: '第 24 题',
+        topic_tag: null,
+        stuck_reason_label: '卡壳',
+        park_note: '辅助线没想到',
+      }),
+    ]
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskYesterdayReviewCard items={items} totalPending={2} onMarkTransfer={jest.fn()} />
+      )
+    })
+    expect(findByText(tree.root, '昨晚 2 分钟微复盘').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '二次函数').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '卡壳').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '先写出第一步').length).toBe(2)
+    expect(findByText(tree.root, '昨晚记号：辅助线没想到').length).toBeGreaterThan(0)
+    act(() => {
+      tree.unmount()
+    })
+  })
+
+  it('点击「暂不复盘」折叠列表，再点「展开」恢复', () => {
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskYesterdayReviewCard items={[makeItem()]} totalPending={1} onMarkTransfer={jest.fn()} />
+      )
+    })
+    expect(findByText(tree.root, '先写出第一步').length).toBe(1)
+    act(() => {
+      findPressableWithText(tree.root, '暂不复盘').props.onPress()
+    })
+    expect(findByText(tree.root, '先写出第一步').length).toBe(0)
+    expect(findByText(tree.root, '展开').length).toBeGreaterThan(0)
+    act(() => {
+      findPressableWithText(tree.root, '展开').props.onPress()
+    })
+    expect(findByText(tree.root, '先写出第一步').length).toBe(1)
+    act(() => {
+      tree.unmount()
+    })
+  })
+
+  it('三个按钮分别回调 step1_ok / full_ok / skipped', () => {
+    const onMarkTransfer = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskYesterdayReviewCard items={[makeItem()]} totalPending={1} onMarkTransfer={onMarkTransfer} />
+      )
+    })
+    act(() => {
+      findPressableWithText(tree.root, '写出第一步了').props.onPress()
+    })
+    expect(onMarkTransfer).toHaveBeenLastCalledWith(101, 'step1_ok')
+    act(() => {
+      findPressableWithText(tree.root, '独立全做对').props.onPress()
+    })
+    expect(onMarkTransfer).toHaveBeenLastCalledWith(101, 'full_ok')
+    act(() => {
+      findPressableWithText(tree.root, '留到周末').props.onPress()
+    })
+    expect(onMarkTransfer).toHaveBeenLastCalledWith(101, 'skipped')
+    act(() => {
+      tree.unmount()
+    })
+  })
+
+  it('busyId 匹配 item.id 时禁用该条目的操作按钮', () => {
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskYesterdayReviewCard
+          items={[makeItem(), makeItem({ id: 202, problem_label: '第 20 题' })]}
+          totalPending={2}
+          busyId={101}
+          onMarkTransfer={jest.fn()}
+        />
+      )
+    })
+    // busy 条目 (id=101, 第 1 条) 的 3 个操作按钮均被禁用，非 busy 条目 (id=202, 第 2 条) 不禁用
+    for (const label of ['写出第一步了', '独立全做对', '留到周末']) {
+      const matches = tree.root.findAll((node) => {
+        if (typeof node.props?.onPress !== 'function') return false
+        return findByText(node, label).length > 0
+      })
+      const uniqueBtns = matches.filter((node) => typeof node.props?.disabled === 'boolean')
+      expect(uniqueBtns.length).toBeGreaterThanOrEqual(2)
+      expect(uniqueBtns[0].props.disabled).toBe(true)
+      expect(uniqueBtns[uniqueBtns.length - 1].props.disabled).toBe(false)
+    }
+    act(() => {
+      tree.unmount()
+    })
+  })
+})
