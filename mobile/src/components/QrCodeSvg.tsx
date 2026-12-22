@@ -1,6 +1,6 @@
 import React, { useMemo } from 'react'
 import { StyleSheet, View } from 'react-native'
-import Svg, { Rect } from 'react-native-svg'
+import Svg, { Path, Rect } from 'react-native-svg'
 import QRCode from 'qrcode'
 
 type Props = {
@@ -9,51 +9,55 @@ type Props = {
 }
 
 /**
- * 纯 JS 矩阵 + react-native-svg 矢量二维码（零 DOM/Canvas 依赖）
+ * 纯 JS 矩阵 + 单 Path react-native-svg 矢量二维码（零 DOM/Canvas 依赖）.
+ *
+ * 将所有深色模块按行游程合并为 1 条 <Path>，把原生 SVG 节点从 ~550 个 <Rect> 降为 1 个，
+ * 彻底消除 iPad Pro 渲染与轮询重绘卡顿。
  */
-export default function QrCodeSvg({ value, size = 160 }: Props) {
-  const matrix = useMemo(() => {
-    if (!value) return null
-    try {
-      const qr = QRCode.create(value, { errorCorrectionLevel: 'M' })
-      const count = qr.modules.size
-      const cells: Array<{ x: number; y: number }> = []
-      for (let y = 0; y < count; y++) {
-        for (let x = 0; x < count; x++) {
-          if (qr.modules.get(x, y)) {
-            cells.push({ x, y })
-          }
+export function buildQrPathData(value: string, quiet = 2): { viewSize: number; pathData: string } | null {
+  if (!value) return null
+  try {
+    const qr = QRCode.create(value, { errorCorrectionLevel: 'M' })
+    const count = qr.modules.size
+    const segments: string[] = []
+    for (let y = 0; y < count; y++) {
+      let x = 0
+      while (x < count) {
+        if (!qr.modules.get(x, y)) {
+          x += 1
+          continue
         }
+        const startX = x
+        while (x < count && qr.modules.get(x, y)) {
+          x += 1
+        }
+        const run = x - startX
+        segments.push(`M${startX + quiet} ${y + quiet}h${run}v1h-${run}z`)
       }
-      return { count, cells }
-    } catch {
-      return null
     }
-  }, [value])
+    if (segments.length === 0) return null
+    return { viewSize: count + quiet * 2, pathData: segments.join('') }
+  } catch {
+    return null
+  }
+}
 
-  if (!matrix) return null
+const QrCodeSvg = React.memo(function QrCodeSvg({ value, size = 160 }: Props) {
+  const qr = useMemo(() => buildQrPathData(value, 2), [value])
 
-  const quiet = 2
-  const viewSize = matrix.count + quiet * 2
+  if (!qr) return null
 
   return (
     <View style={[styles.wrap, { width: size + 16, height: size + 16 }]}>
-      <Svg width={size} height={size} viewBox={`0 0 ${viewSize} ${viewSize}`}>
-        <Rect x={0} y={0} width={viewSize} height={viewSize} fill="#ffffff" />
-        {matrix.cells.map((c) => (
-          <Rect
-            key={`${c.x}_${c.y}`}
-            x={c.x + quiet}
-            y={c.y + quiet}
-            width={1}
-            height={1}
-            fill="#0c1f1b"
-          />
-        ))}
+      <Svg width={size} height={size} viewBox={`0 0 ${qr.viewSize} ${qr.viewSize}`}>
+        <Rect x={0} y={0} width={qr.viewSize} height={qr.viewSize} fill="#ffffff" />
+        {qr.pathData ? <Path d={qr.pathData} fill="#0c1f1b" /> : null}
       </Svg>
     </View>
   )
-}
+})
+
+export default QrCodeSvg
 
 const styles = StyleSheet.create({
   wrap: {

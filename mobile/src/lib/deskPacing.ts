@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage'
+import type { DeskSessionState } from './api'
 
 export type DeskRhythmKey = 'standard' | 'gentle' | 'challenge' | 'compact'
 export type DeskSleepGuardHour = 21 | 22 | 23
@@ -134,4 +135,80 @@ export async function saveDeskPacingPrefs(prefs: DeskPacingPrefs): Promise<void>
   } catch {
     /* ignore storage quota errors */
   }
+}
+
+/**
+ * 比较两次 2.5s 轮询返回的 DeskSessionState 是否在界面可见字段上完全一致.
+ *
+ * 忽略后台每次轮询都会递增/递减、但不影响当前屏幕显示的字段：
+ * - pair_code_expires_in（界面不展示倒计时）
+ * - camera_last_seen_age_sec（仅按是否 > 45s 决定 cameraStale）
+ * - problem.elapsed_sec（当 showClock=false 时界面不显示计时器）
+ */
+export function isDeskSessionVisuallyEqual(
+  prev: DeskSessionState | null,
+  next: DeskSessionState | null,
+  includeElapsed = false
+): boolean {
+  if (prev === next) return true
+  if (!prev || !next) return false
+
+  const prevStale = Boolean(prev.camera_connected && (prev.camera_last_seen_age_sec ?? 0) > 45)
+  const nextStale = Boolean(next.camera_connected && (next.camera_last_seen_age_sec ?? 0) > 45)
+
+  if (
+    prev.session_id !== next.session_id ||
+    prev.experiment_mode !== next.experiment_mode ||
+    prev.sleep_guard_enabled !== next.sleep_guard_enabled ||
+    prev.sleep_guard_hour !== next.sleep_guard_hour ||
+    prev.sleep_guard_active !== next.sleep_guard_active ||
+    prev.pair_code !== next.pair_code ||
+    prev.camera_connected !== next.camera_connected ||
+    prev.camera_client !== next.camera_client ||
+    prevStale !== nextStale ||
+    Boolean(prev.has_preview_frame) !== Boolean(next.has_preview_frame) ||
+    (prev.preview_revision ?? 0) !== (next.preview_revision ?? 0) ||
+    prev.paused !== next.paused ||
+    prev.occluded !== next.occluded ||
+    prev.ended !== next.ended ||
+    prev.camera_settings?.zoom !== next.camera_settings?.zoom ||
+    prev.camera_settings?.rotation !== next.camera_settings?.rotation ||
+    Boolean(prev.camera_settings?.dim_screen) !== Boolean(next.camera_settings?.dim_screen) ||
+    (prev.pending_camera_cmd?.id ?? null) !== (next.pending_camera_cmd?.id ?? null)
+  ) {
+    return false
+  }
+
+  const pp = prev.problem
+  const np = next.problem
+  if (pp === np) return true
+  if (!pp || !np) return false
+
+  if (
+    pp.problem_id !== np.problem_id ||
+    pp.label !== np.label ||
+    pp.preset !== np.preset ||
+    pp.early_min !== np.early_min ||
+    pp.late_min !== np.late_min ||
+    pp.effective_late_min !== np.effective_late_min ||
+    (includeElapsed && pp.elapsed_sec !== np.elapsed_sec) ||
+    pp.has_clean_frame !== np.has_clean_frame ||
+    pp.draft_frame_count !== np.draft_frame_count ||
+    pp.draft_revision !== np.draft_revision ||
+    Boolean(pp.draft_analysis_warm) !== Boolean(np.draft_analysis_warm) ||
+    pp.blueprint_status !== np.blueprint_status ||
+    pp.hints_used !== np.hints_used ||
+    pp.max_hints !== np.max_hints ||
+    pp.misread_count !== np.misread_count ||
+    pp.late_reminded !== np.late_reminded ||
+    (pp.pending_invite?.kind ?? null) !== (np.pending_invite?.kind ?? null) ||
+    (pp.pending_invite?.message ?? null) !== (np.pending_invite?.message ?? null) ||
+    (pp.pending_invite?.created_at ?? null) !== (np.pending_invite?.created_at ?? null) ||
+    JSON.stringify(pp.problem_extract ?? null) !== JSON.stringify(np.problem_extract ?? null) ||
+    JSON.stringify(pp.hints_given ?? []) !== JSON.stringify(np.hints_given ?? [])
+  ) {
+    return false
+  }
+
+  return true
 }

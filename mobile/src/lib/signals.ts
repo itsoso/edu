@@ -83,14 +83,17 @@ function scheduleFlush() {
 async function postEvents(events: QueuedEvent[]): Promise<boolean> {
   try {
     const token = await loadToken()
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-    if (token) headers['Authorization'] = `Bearer ${token}`
+    if (!token) return true // 未登录时不发送，避免无意义的 403/401 请求
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    }
     const res = await fetch(API_BASE_URL + '/api/signals', {
       method: 'POST',
       headers,
       body: JSON.stringify({ events }),
     })
-    if (res.status === 401) return true // 静默丢弃
+    if (res.status === 401 || res.status === 403) return true // 静默丢弃
     return res.ok
   } catch {
     return false

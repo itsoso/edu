@@ -10,7 +10,20 @@ type Props = {
   markdown?: boolean
 }
 
-export default function MathText({ text, style, markdown = false }: Props) {
+function shallowEqualStyle(a?: TextStyle, b?: TextStyle): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  const ka = Object.keys(a) as Array<keyof TextStyle>
+  const kb = Object.keys(b) as Array<keyof TextStyle>
+  if (ka.length !== kb.length) return false
+  for (const k of ka) {
+    if (a[k] !== b[k]) return false
+  }
+  return true
+}
+
+const MathText = React.memo(
+  function MathText({ text, style, markdown = false }: Props) {
   const hasMath = useMemo(() => splitMathSegments(text).some(s => s.isMath), [text])
   const fontSize = style?.fontSize || 14
   const color = (style?.color as string) || colors.slate800
@@ -43,7 +56,13 @@ export default function MathText({ text, style, markdown = false }: Props) {
       />
     </View>
   )
-}
+}, (prev, next) =>
+  prev.text === next.text &&
+  prev.markdown === next.markdown &&
+  shallowEqualStyle(prev.style, next.style),
+)
+
+export default MathText
 
 const styles = StyleSheet.create({
   wrap: { width: '100%', backgroundColor: 'transparent' },

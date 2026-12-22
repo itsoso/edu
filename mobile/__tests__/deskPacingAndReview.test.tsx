@@ -7,13 +7,15 @@ import {
   DEFAULT_DESK_PACING_PREFS,
   buildDeskStartProblemPayload,
   expandBoxToProblemCrop,
+  isDeskSessionVisuallyEqual,
   loadDeskPacingPrefs,
   saveDeskPacingPrefs,
   getRhythmPreset,
   type DeskRhythmKey,
 } from '../src/lib/deskPacing'
 import DeskYesterdayReviewCard from '../src/components/DeskYesterdayReviewCard'
-import type { DeskYesterdayReviewItem } from '../src/lib/api'
+import QrCodeSvg, { buildQrPathData } from '../src/components/QrCodeSvg'
+import type { DeskSessionState, DeskYesterdayReviewItem } from '../src/lib/api'
 
 function findByText(root: renderer.ReactTestInstance, text: string) {
   return root.findAll((node) => {
@@ -258,5 +260,96 @@ describe('DeskYesterdayReviewCard', () => {
     act(() => {
       tree.unmount()
     })
+  })
+})
+
+function makeDeskSession(overrides: Partial<DeskSessionState> = {}): DeskSessionState {
+  return {
+    session_id: 'desk_perf_1',
+    experiment_mode: 'B_vision',
+    sleep_guard_enabled: true,
+    sleep_guard_hour: 22,
+    sleep_guard_active: false,
+    pair_code: 'ABC123',
+    pair_code_expires_in: 580,
+    camera_connected: true,
+    camera_client: 'ios-app',
+    camera_last_seen_age_sec: 4,
+    camera_settings: { zoom: 1, rotation: 0, dim_screen: false },
+    has_preview_frame: false,
+    preview_revision: 0,
+    pending_camera_cmd: null,
+    paused: false,
+    occluded: false,
+    ended: false,
+    problem: null,
+    ...overrides,
+  }
+}
+
+describe('iPad Pro 性能防卡顿：单 Path 二维码与轮询去重', () => {
+  it('buildQrPathData 将整张二维码合并为单条紧凑 SVG Path', () => {
+    expect(buildQrPathData('')).toBeNull()
+    const qr = buildQrPathData('https://edu.executor.life/desk/camera?code=ABC123')
+    expect(qr).not.toBeNull()
+    expect(qr!.viewSize).toBeGreaterThan(25)
+    expect(qr!.pathData).toMatch(/^M\d+ \d+h\d+v1h-\d+z/)
+  })
+
+  it('QrCodeSvg 只渲染 1 个背景 Rect + 1 条 Path（不再渲染 500+ 个 Rect）', () => {
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <QrCodeSvg value="https://edu.executor.life/desk/camera?code=ABC123" size={146} />
+      )
+    })
+    const rects = tree.root.findAll((node) => String(node.type) === 'Rect')
+    const paths = tree.root.findAll((node) => String(node.type) === 'Path')
+    expect(rects.length).toBe(1)
+    expect(paths.length).toBe(1)
+    act(() => {
+      tree.unmount()
+    })
+  })
+
+  it('isDeskSessionVisuallyEqual 忽略 pair_code_expires_in 与未超时心跳漂移，但检测真实状态变化', () => {
+    const base = makeDeskSession()
+    const tick = makeDeskSession({ pair_code_expires_in: 577, camera_last_seen_age_sec: 7 })
+    expect(isDeskSessionVisuallyEqual(base, tick, false)).toBe(true)
+
+    const stale = makeDeskSession({ camera_last_seen_age_sec: 46 })
+    expect(isDeskSessionVisuallyEqual(base, stale, false)).toBe(false)
+
+    const connectedChanged = makeDeskSession({ camera_connected: false })
+    expect(isDeskSessionVisuallyEqual(base, connectedChanged, false)).toBe(false)
+
+    const probA = makeDeskSession({
+      problem: {
+        problem_id: 'p1',
+        label: '第 22 题',
+        preset: 'standard',
+        early_min: 4,
+        late_min: 10,
+        effective_late_min: 10,
+        elapsed_sec: 30,
+        has_clean_frame: true,
+        draft_frame_count: 1,
+        draft_revision: 1,
+        blueprint_status: 'ready',
+        problem_extract: null,
+        hints_given: [],
+        hints_used: 0,
+        max_hints: 2,
+        misread_count: 0,
+        pending_invite: null,
+        late_reminded: false,
+      },
+    })
+    const probB = makeDeskSession({
+      problem: { ...probA.problem!, elapsed_sec: 33 },
+    })
+    // 隐藏用时（includeElapsed=false）时不触发整页重渲染；展开用时时触发更新
+    expect(isDeskSessionVisuallyEqual(probA, probB, false)).toBe(true)
+    expect(isDeskSessionVisuallyEqual(probA, probB, true)).toBe(false)
   })
 })

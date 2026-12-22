@@ -32,10 +32,22 @@ export default function LoginScreen({ navigation }: any) {
       await login(username.trim().toLowerCase(), password)
     } catch (e: any) {
       const msg = String(e.message || e)
-      Alert.alert(
-        '登录失败',
-        msg.includes('invalid_credentials') ? '用户名或密码错误' : msg
-      )
+      let friendly = msg
+      if (msg.includes('invalid_credentials')) {
+        friendly = '用户名或密码错误'
+      } else if (msg.includes('Network request failed')) {
+        friendly = '网络请求失败：请检查系统设置中是否允许 EduMobile 使用无线局域网，或稍后重试'
+      } else if (msg.includes('health_login_unavailable')) {
+        friendly = '统一登录服务暂时不可用，请稍后重试'
+      } else if (
+        msg.includes('health_account_not_linked') ||
+        msg.includes('health_account_not_allowed')
+      ) {
+        friendly = '该小气候账号尚未关联到当前学习系统'
+      } else if (msg.includes('health_login_rate_limited')) {
+        friendly = '尝试次数过多，请 1 分钟后再试'
+      }
+      Alert.alert('登录失败', friendly)
     } finally {
       setBusy(false)
     }

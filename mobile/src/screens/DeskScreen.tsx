@@ -39,6 +39,7 @@ import {
   DeskRhythmKey,
   DeskSleepGuardHour,
   expandBoxToProblemCrop,
+  isDeskSessionVisuallyEqual,
   loadDeskPacingPrefs,
   saveDeskPacingPrefs,
 } from '../lib/deskPacing'
@@ -138,8 +139,18 @@ export default function DeskScreen({ navigation }: any) {
   const hintShownAtRef = useRef(0)
   const lastDraftRevRef = useRef<number>(0)
   const lastDraftSyncedAtRef = useRef<number>(0)
+  const showClockRef = useRef(false)
+  const latestElapsedSecRef = useRef(0)
+  const latestCameraAgeRef = useRef(0)
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const inviteAutoHideRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    showClockRef.current = showClock
+    if (showClock) {
+      setLocalElapsed(latestElapsedSecRef.current)
+    }
+  }, [showClock])
 
   const showToastNotice = useCallback((msg: string, ms = 3200) => {
     setStatusNotice(msg)
@@ -184,6 +195,8 @@ export default function DeskScreen({ navigation }: any) {
         setConfig(cfg)
         if (activeRes?.session && !activeRes.session.ended) {
           setSession(activeRes.session)
+          latestElapsedSecRef.current = activeRes.session.problem?.elapsed_sec ?? 0
+          latestCameraAgeRef.current = activeRes.session.camera_last_seen_age_sec ?? 0
           lastDraftRevRef.current = activeRes.session.problem?.draft_revision || 0
           lastDraftSyncedAtRef.current =
             (activeRes.session.problem?.draft_frame_count || 0) > 0 ? Date.now() : 0
@@ -227,14 +240,19 @@ export default function DeskScreen({ navigation }: any) {
     }
   }, [session?.session_id, session?.ended, session?.paused])
 
-  // 2.5 秒轻量状态轮询（比 RN WebSocket/SSE 更抗 Wi-Fi 切换，且同步远程取景/相机连接/后台预解）
+  // 2.5 秒轻量状态轮询（带 inFlight 防并发重叠 + 可见字段比对，无变化时不触发整页重渲染）
   useEffect(() => {
     if (!session?.session_id || session.ended) return
     const sid = session.session_id
+    let inFlight = false
     const timer = setInterval(() => {
+      if (inFlight) return
+      inFlight = true
       void api
         .getDeskSession(sid)
         .then((next) => {
+          latestElapsedSecRef.current = next.problem?.elapsed_sec ?? 0
+          latestCameraAgeRef.current = next.camera_last_seen_age_sec ?? 0
           setSession((prev) => {
             if (prev && !prev.camera_connected && next.camera_connected) {
               showToastNotice('✓ iPhone 观察眼已连接', 3000)
@@ -247,6 +265,9 @@ export default function DeskScreen({ navigation }: any) {
               next.problem.has_clean_frame
             ) {
               showToastNotice('✓ 头顶 iPhone 已定格干净原题，正在后台识题预解', 3000)
+            }
+            if (isDeskSessionVisuallyEqual(prev, next, showClockRef.current)) {
+              return prev
             }
             return next
           })
@@ -262,24 +283,33 @@ export default function DeskScreen({ navigation }: any) {
           }
         })
         .catch(() => {})
+        .finally(() => {
+          inFlight = false
+        })
     }, 2500)
     return () => clearInterval(timer)
   }, [session?.session_id, session?.ended, showToastNotice])
 
-  // 本地平滑计时 + 15 秒 idle_tick（驱动 A_timer 与 22:00 睡眠守护）
+  // 本地平滑计时 + 15 秒 idle_tick（仅在用户展开「查看用时」时每秒刷新 UI，避免做题期间每秒重渲染整页）
   useEffect(() => {
+    const nextElapsed = session?.problem?.elapsed_sec ?? 0
+    latestElapsedSecRef.current = nextElapsed
     if (!session?.problem) {
       setLocalElapsed(0)
       return
     }
-    setLocalElapsed(session.problem.elapsed_sec)
-  }, [session?.problem?.problem_id, session?.problem?.elapsed_sec])
+    if (showClock) {
+      setLocalElapsed(nextElapsed)
+    }
+  }, [session?.problem?.problem_id, session?.problem?.elapsed_sec, showClock])
 
   useEffect(() => {
-    if (!session?.problem || session.paused || session.occluded || session.ended) return
+    if (!showClock || !session?.problem || session.paused || session.occluded || session.ended) {
+      return
+    }
     const id = setInterval(() => setLocalElapsed((p) => p + 1), 1000)
     return () => clearInterval(id)
-  }, [session?.problem?.problem_id, session?.paused, session?.occluded, session?.ended])
+  }, [showClock, session?.problem?.problem_id, session?.paused, session?.occluded, session?.ended])
 
   useEffect(() => {
     if (!session?.session_id || !session.problem || session.paused || session.occluded || session.ended) {
@@ -336,6 +366,46 @@ export default function DeskScreen({ navigation }: any) {
     return `${API_BASE_URL}/desk/camera?code=${session.pair_code}`
   }, [session?.pair_code])
 
+  const previewImgSource = useMemo(() => {
+    if (!session?.session_id || !session?.has_preview_frame) return undefined
+    return deskImageSource(
+      session.session_id,
+      'preview-frame',
+      session.preview_revision || 0,
+      authToken
+    )
+  }, [session?.session_id, session?.has_preview_frame, session?.preview_revision, authToken])
+
+  const cleanImgSource = useMemo(() => {
+    if (!session?.session_id || !session?.problem?.has_clean_frame) return undefined
+    return deskImageSource(
+      session.session_id,
+      'clean-frame',
+      session.problem.draft_revision,
+      authToken
+    )
+  }, [
+    session?.session_id,
+    session?.problem?.has_clean_frame,
+    session?.problem?.draft_revision,
+    authToken,
+  ])
+
+  const draftImgSource = useMemo(() => {
+    if (!session?.session_id || !(session?.problem?.draft_frame_count || 0)) return undefined
+    return deskImageSource(
+      session.session_id,
+      'draft-frame',
+      session.problem?.draft_revision || 0,
+      authToken
+    )
+  }, [
+    session?.session_id,
+    session?.problem?.draft_frame_count,
+    session?.problem?.draft_revision,
+    authToken,
+  ])
+
   const updatePacingPrefs = (patch: {
     rhythmKey?: DeskRhythmKey
     sleepGuardEnabled?: boolean
@@ -363,6 +433,8 @@ export default function DeskScreen({ navigation }: any) {
         sleep_guard_hour: sleepGuardHour,
       })
       setSession(st)
+      latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
+      latestCameraAgeRef.current = st.camera_last_seen_age_sec ?? 0
       setActiveHint(null)
       setShowCleanOverlay(false)
       setShowExtractPreview(false)
@@ -378,6 +450,8 @@ export default function DeskScreen({ navigation }: any) {
     try {
       await api.endDeskSession(session.session_id)
       setSession(null)
+      latestElapsedSecRef.current = 0
+      latestCameraAgeRef.current = 0
       setActiveHint(null)
       setShowCleanOverlay(false)
       setShowExtractPreview(false)
@@ -405,6 +479,8 @@ export default function DeskScreen({ navigation }: any) {
       )
       reqSeqRef.current += 1
       lastDraftRevRef.current = st.problem?.draft_revision || 0
+      latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
+      latestCameraAgeRef.current = st.camera_last_seen_age_sec ?? 0
       setSession(st)
       setProblemLabel('')
       setActiveHint(null)
@@ -513,7 +589,7 @@ export default function DeskScreen({ navigation }: any) {
       const camFresh =
         session.camera_connected &&
         !session.paused &&
-        (session.camera_last_seen_age_sec ?? 0) <= 45
+        latestCameraAgeRef.current <= 45
       const draftStale =
         session.problem.draft_frame_count === 0 ||
         Date.now() - lastDraftSyncedAtRef.current > 10000
@@ -601,6 +677,8 @@ export default function DeskScreen({ navigation }: any) {
     try {
       const st = await api.reportDeskMisread(session.session_id)
       setSession(st)
+      latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
+      latestCameraAgeRef.current = st.camera_last_seen_age_sec ?? 0
       setActiveHint(null)
       setShowCleanOverlay(false)
       setFocusBox(null)
@@ -667,6 +745,8 @@ export default function DeskScreen({ navigation }: any) {
       })
       const st = await api.getDeskSession(session.session_id)
       setSession(st)
+      latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
+      latestCameraAgeRef.current = st.camera_last_seen_age_sec ?? 0
       setActiveHint(null)
       setShowCleanOverlay(false)
       setShowExtractPreview(false)
@@ -764,27 +844,34 @@ export default function DeskScreen({ navigation }: any) {
     })
   }
 
-  const handleTransferUpdate = async (
-    logId: number,
-    status: 'step1_ok' | 'full_ok' | 'skipped'
-  ) => {
-    setReviewBusyId(logId)
-    setError(null)
-    try {
-      await api.updateDeskTransfer(logId, status)
-      setYesterdayReview((prev) => prev.filter((it) => it.id !== logId))
-      setYesterdayPendingTotal((prev) => Math.max(0, prev - 1))
-      showToastNotice(
-        status === 'skipped' ? '已留到周末同类微练' : '✓ 已记录独立突破，太棒了！',
-        2600
-      )
-      await loadHistory()
-    } catch (e: any) {
-      setError(e?.message || '复盘打卡失败，请稍后重试')
-    } finally {
-      setReviewBusyId(null)
-    }
-  }
+  const handleTransferUpdate = useCallback(
+    async (logId: number, status: 'step1_ok' | 'full_ok' | 'skipped') => {
+      setReviewBusyId(logId)
+      setError(null)
+      try {
+        await api.updateDeskTransfer(logId, status)
+        setYesterdayReview((prev) => prev.filter((it) => it.id !== logId))
+        setYesterdayPendingTotal((prev) => Math.max(0, prev - 1))
+        showToastNotice(
+          status === 'skipped' ? '已留到周末同类微练' : '✓ 已记录独立突破，太棒了！',
+          2600
+        )
+        await loadHistory()
+      } catch (e: any) {
+        setError(e?.message || '复盘打卡失败，请稍后重试')
+      } finally {
+        setReviewBusyId(null)
+      }
+    },
+    [loadHistory, showToastNotice]
+  )
+
+  const handleReviewCardMark = useCallback(
+    (id: number, status: 'step1_ok' | 'full_ok' | 'skipped') => {
+      void handleTransferUpdate(id, status)
+    },
+    [handleTransferUpdate]
+  )
 
   const handleCropCleanProblem = async () => {
     if (!session?.session_id || !railFocusBox || cropBusy) return
@@ -915,7 +1002,7 @@ export default function DeskScreen({ navigation }: any) {
               items={yesterdayReview}
               totalPending={yesterdayPendingTotal}
               busyId={reviewBusyId}
-              onMarkTransfer={(id, status) => void handleTransferUpdate(id, status)}
+              onMarkTransfer={handleReviewCardMark}
             />
             <View style={[styles.sceneGrid, isTablet && styles.sceneGridRow]}>
             <View style={[styles.panel, isTablet && { flex: 3 }]}>
@@ -1050,15 +1137,10 @@ export default function DeskScreen({ navigation }: any) {
                     手机挂在灯杆屏幕朝天花板，直接在 iPad 远程看取景、调硬件变焦与旋转（零 AI 费用）。
                   </Text>
 
-                  {session.has_preview_frame && (
+                  {previewImgSource && (
                     <View style={styles.previewFrameBox}>
                       <Image
-                        source={deskImageSource(
-                          session.session_id,
-                          'preview-frame',
-                          session.preview_revision || 0,
-                          authToken
-                        )}
+                        source={previewImgSource}
                         style={styles.previewImg}
                         resizeMode="contain"
                       />
@@ -1256,14 +1338,9 @@ export default function DeskScreen({ navigation }: any) {
                     style={{ fontSize: 15, color: '#ecf4ee', lineHeight: 22 }}
                   />
                 ) : null}
-                {problem.has_clean_frame && session?.session_id && (
+                {cleanImgSource && (
                   <Image
-                    source={deskImageSource(
-                      session.session_id,
-                      'clean-frame',
-                      problem.draft_revision,
-                      authToken
-                    )}
+                    source={cleanImgSource}
                     style={styles.extractImg}
                     resizeMode="contain"
                   />
@@ -1291,19 +1368,14 @@ export default function DeskScreen({ navigation }: any) {
               ) : showCorrection ? (
                 <View style={styles.correctionWrap}>
                   <Text style={styles.amberText}>已撤回旧提示 · 轻点草稿对应行放大重读</Text>
-                  {problem.draft_frame_count > 0 && session?.session_id && (
+                  {draftImgSource && (
                     <Pressable
                       onLayout={handleDraftLayout}
                       onPress={handleTapDraft}
                       style={styles.draftTapBox}
                     >
                       <Image
-                        source={deskImageSource(
-                          session.session_id,
-                          'draft-frame',
-                          problem.draft_revision,
-                          authToken
-                        )}
+                        source={draftImgSource}
                         style={styles.draftTapImg}
                         resizeMode="contain"
                       />
@@ -1392,15 +1464,10 @@ export default function DeskScreen({ navigation }: any) {
                             {showCleanOverlay ? '收起干净原图' : '对照干净原图看条件'}
                           </Text>
                         </Pressable>
-                        {showCleanOverlay && (
+                        {showCleanOverlay && cleanImgSource && (
                           <View style={styles.cleanOverlayBox}>
                             <Image
-                              source={deskImageSource(
-                                session.session_id,
-                                'clean-frame',
-                                problem.draft_revision,
-                                authToken
-                              )}
+                              source={cleanImgSource}
                               style={styles.cleanOverlayImg}
                               resizeMode="contain"
                             />
@@ -1629,15 +1696,10 @@ export default function DeskScreen({ navigation }: any) {
                       <Text style={styles.primarySmallBtnText}>🔭 看一眼取景</Text>
                     </Pressable>
                   </View>
-                  {session.has_preview_frame && (
+                  {previewImgSource && (
                     <View style={styles.previewFrameBox}>
                       <Image
-                        source={deskImageSource(
-                          session.session_id,
-                          'preview-frame',
-                          session.preview_revision || 0,
-                          authToken
-                        )}
+                        source={previewImgSource}
                         style={styles.previewImg}
                         resizeMode="contain"
                       />
@@ -1734,19 +1796,14 @@ export default function DeskScreen({ navigation }: any) {
 
                 {railTab === 'clean' && (
                   <View style={{ gap: 10 }}>
-                    {problem.has_clean_frame && session?.session_id ? (
+                    {cleanImgSource ? (
                       <Pressable
                         onLayout={handleRailImgLayout}
                         onPress={handleTapRailImage}
                         style={styles.railImageBox}
                       >
                         <Image
-                          source={deskImageSource(
-                            session.session_id,
-                            'clean-frame',
-                            problem.draft_revision,
-                            authToken
-                          )}
+                          source={cleanImgSource}
                           style={styles.railImage}
                           resizeMode="contain"
                           onLoad={(e) => {
@@ -1801,19 +1858,14 @@ export default function DeskScreen({ navigation }: any) {
 
                 {railTab === 'draft' && (
                   <View style={{ gap: 10 }}>
-                    {problem.draft_frame_count > 0 && session?.session_id ? (
+                    {draftImgSource ? (
                       <Pressable
                         onLayout={handleRailImgLayout}
                         onPress={handleTapRailImage}
                         style={styles.railImageBox}
                       >
                         <Image
-                          source={deskImageSource(
-                            session.session_id,
-                            'draft-frame',
-                            problem.draft_revision,
-                            authToken
-                          )}
+                          source={draftImgSource}
                           style={styles.railImage}
                           resizeMode="contain"
                           onLoad={(e) => {
@@ -1888,15 +1940,10 @@ export default function DeskScreen({ navigation }: any) {
 
                 {railTab === 'preview' && (
                   <View style={{ gap: 10 }}>
-                    {session?.has_preview_frame && session?.session_id ? (
+                    {previewImgSource ? (
                       <View style={styles.railImageBox}>
                         <Image
-                          source={deskImageSource(
-                            session.session_id,
-                            'preview-frame',
-                            session.preview_revision || 0,
-                            authToken
-                          )}
+                          source={previewImgSource}
                           style={styles.railImage}
                           resizeMode="contain"
                         />

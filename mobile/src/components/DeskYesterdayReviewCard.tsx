@@ -9,7 +9,7 @@ type Props = {
   onMarkTransfer: (logId: number, status: 'step1_ok' | 'full_ok' | 'skipped') => void
 }
 
-export default function DeskYesterdayReviewCard({
+const DeskYesterdayReviewCard = React.memo(function DeskYesterdayReviewCard({
   items,
   totalPending,
   busyId = null,
@@ -97,7 +97,9 @@ export default function DeskYesterdayReviewCard({
       )}
     </View>
   )
-}
+})
+
+export default DeskYesterdayReviewCard
 
 const styles = StyleSheet.create({
   card: {
