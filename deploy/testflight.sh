@@ -63,6 +63,7 @@ if [[ -n "${RUN_ON_STUDIO:-}" && "$(hostname -s)" != "holism-MS" ]]; then
         --exclude='mobile/ios/build' \
         --exclude='mobile/ios/build-archive' \
         --exclude='backend/.venv' \
+        --exclude='backend/data/.env*' \
         --exclude='backend/data/*.db*' \
         "$PROJ_ROOT/" "$STUDIO_HOST:$STUDIO_REPO/"
     REMOTE_ENV="SKIP_BUILD_BUMP=1"

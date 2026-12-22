@@ -38,6 +38,7 @@ step "1/5 rsync  $LOCAL_DIR  →  $REMOTE"
 rsync -az --delete \
     --exclude='node_modules' \
     --exclude='venv' \
+    --exclude='.venv' \
     --exclude='backend/data/*.db' \
     --exclude='backend/data/*.db-journal' \
     --exclude='backend/data/*.db-wal' \
