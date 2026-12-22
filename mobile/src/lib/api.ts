@@ -65,9 +65,80 @@ function toQs(
   return parts.length ? '?' + parts.join('&') : ''
 }
 
+const DEFAULT_TIMEOUT_MS = 15000
+const RETRYABLE_HTTP_STATUSES = new Set([502, 503, 504])
+
+type ResilientOpts = {
+  skipAuth?: boolean
+  timeoutMs?: number
+  retries?: number
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function fetchWithResilience(
+  url: string,
+  init: RequestInit,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+  retries = 0,
+  buildBody?: () => RequestInit['body']
+): Promise<Response> {
+  let lastErr: unknown
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    if (init.signal?.aborted) {
+      throw new Error('Aborted')
+    }
+    const hasAbort = typeof AbortController !== 'undefined' && timeoutMs > 0
+    const controller = hasAbort ? new AbortController() : null
+    let timedOut = false
+    const onCallerAbort = () => {
+      controller?.abort()
+    }
+    if (controller && init.signal) {
+      init.signal.addEventListener('abort', onCallerAbort, { once: true })
+    }
+    const timer = controller
+      ? setTimeout(() => {
+          timedOut = true
+          controller.abort()
+        }, timeoutMs)
+      : null
+    try {
+      const attemptBody = buildBody ? buildBody() : init.body
+      const fetchInit: RequestInit = controller
+        ? { ...init, body: attemptBody, signal: controller.signal }
+        : { ...init, body: attemptBody }
+      const res = await fetch(url, fetchInit)
+      if (RETRYABLE_HTTP_STATUSES.has(res.status) && attempt < retries) {
+        await sleep((attempt === 0 ? 350 : 900) + Math.floor(Math.random() * 120))
+        continue
+      }
+      return res
+    } catch (err) {
+      if (!timedOut && init.signal?.aborted) {
+        throw err
+      }
+      lastErr = timedOut ? new TypeError('Network request timed out') : err
+      if (attempt < retries) {
+        await sleep((attempt === 0 ? 350 : 900) + Math.floor(Math.random() * 120))
+        continue
+      }
+      throw lastErr
+    } finally {
+      if (timer) clearTimeout(timer)
+      if (controller && init.signal) {
+        init.signal.removeEventListener('abort', onCallerAbort)
+      }
+    }
+  }
+  throw lastErr
+}
+
 async function request<T>(
   path: string,
-  opts: RequestInit & { skipAuth?: boolean } = {}
+  opts: RequestInit & ResilientOpts = {}
 ): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -77,9 +148,16 @@ async function request<T>(
     const token = await loadToken()
     if (token) headers['Authorization'] = `Bearer ${token}`
   }
-  const rest = { ...opts }
-  delete rest.skipAuth
-  const res = await fetch(API_BASE_URL + path, { ...rest, headers })
+  const { skipAuth: _skip, timeoutMs, retries, ...rest } = opts
+  const method = (rest.method || 'GET').toUpperCase()
+  const effectiveRetries = retries !== undefined ? retries : method === 'GET' ? 1 : 0
+  const effectiveTimeout = timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const res = await fetchWithResilience(
+    API_BASE_URL + path,
+    { ...rest, headers },
+    effectiveTimeout,
+    effectiveRetries
+  )
   if (!res.ok) {
     // RN 的 fetch 不允许 body 被读两次, 先 text() 再尝试解析 JSON.
     let text = ''
@@ -110,16 +188,32 @@ async function request<T>(
 }
 
 // --- multipart ---
-async function requestForm<T>(path: string, form: FormData): Promise<T> {
-  const headers: Record<string, string> = {}
-  const token = await loadToken()
-  if (token) headers['Authorization'] = `Bearer ${token}`
+async function requestForm<T>(
+  path: string,
+  formOrBuilder: FormData | (() => FormData),
+  opts: ResilientOpts & { headers?: Record<string, string> } = {}
+): Promise<T> {
+  const headers: Record<string, string> = {
+    ...(opts.headers || {}),
+  }
+  if (!opts.skipAuth) {
+    const token = await loadToken()
+    if (token) headers['Authorization'] = `Bearer ${token}`
+  }
+  const buildBody =
+    typeof formOrBuilder === 'function' ? () => formOrBuilder() as any : undefined
   // 不要手动设 Content-Type, fetch 会自动带 boundary
-  const res = await fetch(API_BASE_URL + path, {
-    method: 'POST',
-    headers,
-    body: form as any,
-  })
+  const res = await fetchWithResilience(
+    API_BASE_URL + path,
+    {
+      method: 'POST',
+      headers,
+      body: typeof formOrBuilder === 'function' ? undefined : (formOrBuilder as any),
+    },
+    opts.timeoutMs ?? 25000,
+    opts.retries ?? 0,
+    buildBody
+  )
   if (!res.ok) {
     let text = ''
     try {
@@ -1100,7 +1194,10 @@ export const api = {
       body: JSON.stringify(payload || {}),
     }),
   getDeskSession: (sessionId: string) =>
-    request<DeskSessionState>(`/api/desk/sessions/${sessionId}`),
+    request<DeskSessionState>(`/api/desk/sessions/${sessionId}`, {
+      timeoutMs: 6500,
+      retries: 1,
+    }),
   sendDeskCameraCommand: (
     sessionId: string,
     action: 'capture_clean' | 'capture_draft' | 'capture_preview'
@@ -1109,6 +1206,7 @@ export const api = {
       `/api/desk/sessions/${sessionId}/camera-command`,
       {
         method: 'POST',
+        timeoutMs: 8000,
         body: JSON.stringify({ action }),
       }
     ),
@@ -1118,15 +1216,20 @@ export const api = {
   ) =>
     request<DeskSessionState>(`/api/desk/sessions/${sessionId}/camera-settings`, {
       method: 'POST',
+      timeoutMs: 8000,
+      retries: 1,
       body: JSON.stringify(payload),
     }),
   refreshDeskPairCode: (sessionId: string) =>
     request<DeskSessionState>(`/api/desk/sessions/${sessionId}/pair-code`, {
       method: 'POST',
+      timeoutMs: 8000,
     }),
   endDeskSession: (sessionId: string) =>
     request<{ ok: boolean }>(`/api/desk/sessions/${sessionId}/end`, {
       method: 'POST',
+      timeoutMs: 8000,
+      retries: 1,
     }),
   startDeskProblem: (
     sessionId: string,
@@ -1139,20 +1242,26 @@ export const api = {
   ) =>
     request<DeskSessionState>(`/api/desk/sessions/${sessionId}/problem`, {
       method: 'POST',
+      timeoutMs: 10000,
       body: JSON.stringify(payload),
     }),
   pauseDeskSession: (sessionId: string, paused: boolean) =>
     request<DeskSessionState>(`/api/desk/sessions/${sessionId}/pause`, {
       method: 'POST',
+      timeoutMs: 8000,
+      retries: 1,
       body: JSON.stringify({ paused }),
     }),
   dismissDeskInvite: (sessionId: string) =>
     request<DeskSessionState>(`/api/desk/sessions/${sessionId}/dismiss-invite`, {
       method: 'POST',
+      timeoutMs: 8000,
+      retries: 1,
     }),
   reportDeskMisread: (sessionId: string) =>
     request<DeskSessionState>(`/api/desk/sessions/${sessionId}/misread`, {
       method: 'POST',
+      timeoutMs: 8000,
     }),
   requestDeskHint: (payload: {
     session_id: string
@@ -1165,6 +1274,7 @@ export const api = {
   }) =>
     request<DeskHintResponse>('/api/desk/hint', {
       method: 'POST',
+      timeoutMs: 45000,
       body: JSON.stringify(payload),
     }),
   postDeskObservation: (
@@ -1184,6 +1294,8 @@ export const api = {
     }>(`/api/desk/sessions/${sessionId}/observe`, {
       method: 'POST',
       skipAuth: Boolean(cameraToken),
+      timeoutMs: 7000,
+      retries: 1,
       headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
       body: JSON.stringify({ event }),
     }),
@@ -1269,6 +1381,8 @@ export const api = {
     request<DeskAutoConnectResponse>('/api/desk/camera/auto-connect', {
       method: 'POST',
       skipAuth: true,
+      timeoutMs: 7000,
+      retries: 1,
       headers: { 'X-Desk-Device-Token': deviceToken },
       body: JSON.stringify({ client }),
     }),
@@ -1285,6 +1399,8 @@ export const api = {
       `/api/desk/sessions/${sessionId}/camera-status${ackCmdId ? `?ack_cmd_id=${encodeURIComponent(ackCmdId)}` : ''}`,
       {
         skipAuth: true,
+        timeoutMs: 6500,
+        retries: 1,
         headers: { 'X-Desk-Camera-Token': cameraToken },
       }
     ),
@@ -1294,8 +1410,30 @@ export const api = {
       {
         method: 'POST',
         skipAuth: Boolean(cameraToken),
+        timeoutMs: 25000,
+        retries: 2,
         headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
         body: JSON.stringify({ image_b64: imageB64 }),
+      }
+    ),
+  uploadDeskCleanFrameFile: (sessionId: string, fileUri: string, cameraToken?: string) =>
+    requestForm<{
+      ok: boolean
+      problem_id: string
+      revision: number
+      blueprint_status: string
+    }>(
+      `/api/desk/sessions/${sessionId}/clean-frame`,
+      () => {
+        const fd = new FormData()
+        fd.append('file', { uri: fileUri, name: 'clean.jpg', type: 'image/jpeg' } as any)
+        return fd
+      },
+      {
+        skipAuth: Boolean(cameraToken),
+        timeoutMs: 25000,
+        retries: 2,
+        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
       }
     ),
   uploadDeskDraftFrame: (
@@ -1309,8 +1447,31 @@ export const api = {
       {
         method: 'POST',
         skipAuth: Boolean(cameraToken),
+        timeoutMs: 25000,
+        retries: 2,
         headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
         body: JSON.stringify({ image_b64: imageB64, has_new_stroke: hasNewStroke }),
+      }
+    ),
+  uploadDeskDraftFrameFile: (
+    sessionId: string,
+    fileUri: string,
+    hasNewStroke = true,
+    cameraToken?: string
+  ) =>
+    requestForm<{ ok: boolean; revision: number }>(
+      `/api/desk/sessions/${sessionId}/draft-frame`,
+      () => {
+        const fd = new FormData()
+        fd.append('file', { uri: fileUri, name: 'draft.jpg', type: 'image/jpeg' } as any)
+        fd.append('has_new_stroke', hasNewStroke ? '1' : '0')
+        return fd
+      },
+      {
+        skipAuth: Boolean(cameraToken),
+        timeoutMs: 25000,
+        retries: 2,
+        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
       }
     ),
   uploadDeskPreviewFrame: (sessionId: string, imageB64: string, cameraToken?: string) =>
@@ -1319,8 +1480,25 @@ export const api = {
       {
         method: 'POST',
         skipAuth: Boolean(cameraToken),
+        timeoutMs: 18000,
+        retries: 2,
         headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
         body: JSON.stringify({ image_b64: imageB64 }),
+      }
+    ),
+  uploadDeskPreviewFrameFile: (sessionId: string, fileUri: string, cameraToken?: string) =>
+    requestForm<{ ok: boolean; preview_revision: number }>(
+      `/api/desk/sessions/${sessionId}/preview-frame`,
+      () => {
+        const fd = new FormData()
+        fd.append('file', { uri: fileUri, name: 'preview.jpg', type: 'image/jpeg' } as any)
+        return fd
+      },
+      {
+        skipAuth: Boolean(cameraToken),
+        timeoutMs: 18000,
+        retries: 2,
+        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
       }
     ),
 }

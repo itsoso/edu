@@ -478,4 +478,76 @@ describe('EduMobile 原生下一笔双屏', () => {
       tree.unmount()
     })
   })
+
+  it('乐观更新：远程旋转/变焦 0ms 响应并在接口报错时干净回滚', async () => {
+    jest.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen4-max',
+      solver_configured: true,
+      solver_model: 'qwen4-max',
+      hint_model: 'qwen4-max',
+      solver_protocol: 'openai',
+    })
+    jest.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    jest.spyOn(api, 'listDeskTrustedCameras').mockResolvedValue([])
+    jest.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+    })
+    const activeSess = {
+      session_id: 'desk_opt_1',
+      experiment_mode: 'B_vision' as const,
+      sleep_guard_enabled: true,
+      sleep_guard_hour: 22,
+      sleep_guard_active: false,
+      pair_code: null,
+      pair_code_expires_in: 0,
+      camera_connected: true,
+      camera_client: 'ios-app',
+      camera_settings: { zoom: 1 as const, rotation: 0 as const, dim_screen: false },
+      has_preview_frame: false,
+      preview_revision: 0,
+      paused: false,
+      occluded: false,
+      ended: false,
+      problem: null,
+    }
+    jest.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: activeSess })
+
+    let rejectSettings!: (err: Error) => void
+    jest.spyOn(api, 'updateDeskCameraSettings').mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectSettings = reject
+        })
+    )
+
+    let tree!: renderer.ReactTestRenderer
+    await act(async () => {
+      tree = renderer.create(<DeskScreen navigation={{ goBack: jest.fn() }} />)
+    })
+    await flushPromises()
+
+    expect(findByText(tree.root, '🔄 旋转 90° (0°)').length).toBeGreaterThan(0)
+
+    // 点击旋转后在网络请求返回前，UI 已 0ms 乐观切换到 90°
+    await act(async () => {
+      findPressableWithText(tree.root, '🔄 旋转 90° (0°)').props.onPress()
+    })
+    expect(findByText(tree.root, '🔄 旋转 90° (90°)').length).toBeGreaterThan(0)
+
+    // 网络失败后回滚到 0° 并提示错误
+    await act(async () => {
+      rejectSettings(new Error('网络暂时不可用'))
+    })
+    await flushPromises()
+    expect(findByText(tree.root, '🔄 旋转 90° (0°)').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '网络暂时不可用').length).toBeGreaterThan(0)
+
+    await act(async () => {
+      tree.unmount()
+    })
+  })
 })

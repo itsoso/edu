@@ -5,12 +5,10 @@ import {
   AppStateStatus,
   Image,
   LayoutChangeEvent,
-  Modal,
   Pressable,
   ScrollView,
   StatusBar,
   StyleSheet,
-  Switch,
   Text,
   TextInput,
   View,
@@ -34,8 +32,6 @@ import {
 import {
   buildDeskStartProblemPayload,
   DEFAULT_DESK_PACING_PREFS,
-  DESK_RHYTHM_PRESETS,
-  DESK_SLEEP_HOURS,
   DeskRhythmKey,
   DeskSleepGuardHour,
   expandBoxToProblemCrop,
@@ -47,20 +43,14 @@ import { API_BASE_URL } from '../lib/config'
 import { useAuth } from '../lib/auth'
 import { useResponsive } from '../lib/responsive'
 import { deskCameraNative } from '../lib/deskCameraNative'
+import DeskParkModal, { DeskParkSubmitPayload } from '../components/DeskParkModal'
+import DeskStartCard from '../components/DeskStartCard'
 import DeskYesterdayReviewCard from '../components/DeskYesterdayReviewCard'
 import MathText from '../components/MathText'
 import QrCodeSvg from '../components/QrCodeSvg'
 
 type FocusBox = { x1: number; y1: number; x2: number; y2: number }
 type SubQuestionTag = '' | '第(1)问' | '第(2)问' | '第(3)问'
-
-const STUCK_REASON_CHOICES: Array<{ key: DeskStuckReason; label: string }> = [
-  { key: 'read_miss', label: '读题漏条件' },
-  { key: 'aux_line', label: '辅助线/模型卡壳' },
-  { key: 'algebra_slip', label: '代数变形/计算卡壳' },
-  { key: 'case_split', label: '分类讨论漏解' },
-  { key: 'concept_gap', label: '思路无从下手' },
-]
 
 function formatDuration(sec: number): string {
   const s = Math.max(0, Math.floor(sec))
@@ -100,9 +90,10 @@ export default function DeskScreen({ navigation }: any) {
   const [sleepGuardHour, setSleepGuardHour] = useState<DeskSleepGuardHour>(
     DEFAULT_DESK_PACING_PREFS.sleepGuardHour
   )
-  const [problemLabel, setProblemLabel] = useState('')
   const [rhythmKey, setRhythmKey] = useState<DeskRhythmKey>(DEFAULT_DESK_PACING_PREFS.rhythmKey)
+  const [startingProblem, setStartingProblem] = useState(false)
   const [cropBusy, setCropBusy] = useState(false)
+  const [netDegraded, setNetDegraded] = useState(false)
 
   // 运行态视图状态
   const [showClock, setShowClock] = useState(false)
@@ -116,7 +107,8 @@ export default function DeskScreen({ navigation }: any) {
   const [showSplitRail, setShowSplitRail] = useState(true)
   const [railTab, setRailTab] = useState<'clean' | 'draft' | 'preview' | 'extract'>('clean')
   const [railImgSize, setRailImgSize] = useState({ width: 0, height: 0 })
-  const [railNaturalSize, setRailNaturalSize] = useState({ width: 0, height: 0 })
+  const [cleanNaturalSize, setCleanNaturalSize] = useState({ width: 0, height: 0 })
+  const [draftNaturalSize, setDraftNaturalSize] = useState({ width: 0, height: 0 })
   const [railFocusBox, setRailFocusBox] = useState<FocusBox | null>(null)
   const [subQuestionFocus, setSubQuestionFocus] = useState<SubQuestionTag>('')
   const [remoteShutterBusy, setRemoteShutterBusy] = useState(false)
@@ -128,12 +120,9 @@ export default function DeskScreen({ navigation }: any) {
   const [correctionNote, setCorrectionNote] = useState('')
   const [clarifyReply, setClarifyReply] = useState('')
 
-  // 体面止损弹窗
+  // 体面止损弹窗（输入状态由 DeskParkModal 独立持有，避免打字触发整页重绘）
   const [showParkModal, setShowParkModal] = useState(false)
-  const [parkKnown, setParkKnown] = useState('')
-  const [parkStuck, setParkStuck] = useState('')
-  const [parkReason, setParkReason] = useState<DeskStuckReason | ''>('')
-  const [saveToMistakes, setSaveToMistakes] = useState(true)
+  const [parkBusy, setParkBusy] = useState(false)
 
   const reqSeqRef = useRef(0)
   const hintShownAtRef = useRef(0)
@@ -142,6 +131,32 @@ export default function DeskScreen({ navigation }: any) {
   const showClockRef = useRef(false)
   const latestElapsedSecRef = useRef(0)
   const latestCameraAgeRef = useRef(0)
+  const pollFailCountRef = useRef(0)
+  const optimisticInFlightRef = useRef(0)
+  const settingsSeqRef = useRef(0)
+  const pauseSeqRef = useRef(0)
+  const startingProblemRef = useRef(false)
+  const parkBusyRef = useRef(false)
+  const transferInFlightRef = useRef<Set<number>>(new Set())
+  const sessionRef = useRef<DeskSessionState | null>(null)
+  sessionRef.current = session
+  const yesterdayReviewRef = useRef<DeskYesterdayReviewItem[]>([])
+  yesterdayReviewRef.current = yesterdayReview
+  const logsRef = useRef<DeskLogItem[]>([])
+  logsRef.current = logs
+  const confirmedSettingsRef = useRef<{
+    zoom: 1 | 1.5 | 2
+    rotation: 0 | 90 | 180 | 270
+    dim_screen: boolean
+  } | null>(null)
+  const confirmedPausedRef = useRef<boolean>(false)
+  const pacingPrefsRef = useRef({
+    rhythmKey: DEFAULT_DESK_PACING_PREFS.rhythmKey as DeskRhythmKey,
+    sleepGuardEnabled: DEFAULT_DESK_PACING_PREFS.sleepGuardEnabled,
+    sleepGuardHour: DEFAULT_DESK_PACING_PREFS.sleepGuardHour as DeskSleepGuardHour,
+  })
+  const experimentModeRef = useRef<'A_timer' | 'B_vision'>('B_vision')
+  experimentModeRef.current = experimentMode
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const inviteAutoHideRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -195,6 +210,8 @@ export default function DeskScreen({ navigation }: any) {
         setConfig(cfg)
         if (activeRes?.session && !activeRes.session.ended) {
           setSession(activeRes.session)
+          confirmedSettingsRef.current = activeRes.session.camera_settings ?? null
+          confirmedPausedRef.current = activeRes.session.paused
           latestElapsedSecRef.current = activeRes.session.problem?.elapsed_sec ?? 0
           latestCameraAgeRef.current = activeRes.session.camera_last_seen_age_sec ?? 0
           lastDraftRevRef.current = activeRes.session.problem?.draft_revision || 0
@@ -212,6 +229,7 @@ export default function DeskScreen({ navigation }: any) {
     void loadDeskPacingPrefs()
       .then((savedPrefs) => {
         if (!active) return
+        pacingPrefsRef.current = savedPrefs
         setRhythmKey(savedPrefs.rhythmKey)
         setSleepGuard(savedPrefs.sleepGuardEnabled)
         setSleepGuardHour(savedPrefs.sleepGuardHour)
@@ -240,17 +258,28 @@ export default function DeskScreen({ navigation }: any) {
     }
   }, [session?.session_id, session?.ended, session?.paused])
 
-  // 2.5 秒轻量状态轮询（带 inFlight 防并发重叠 + 可见字段比对，无变化时不触发整页重渲染）
+  // 2.5 秒轻量状态轮询（带 inFlight 防并发重叠 + 断网波动感知 + 可见字段比对）
   useEffect(() => {
-    if (!session?.session_id || session.ended) return
+    if (!session?.session_id || session.ended) {
+      pollFailCountRef.current = 0
+      setNetDegraded(false)
+      return
+    }
     const sid = session.session_id
     let inFlight = false
+    let cancelled = false
     const timer = setInterval(() => {
-      if (inFlight) return
+      if (inFlight || optimisticInFlightRef.current > 0) return
       inFlight = true
       void api
         .getDeskSession(sid)
         .then((next) => {
+          if (cancelled) return
+          pollFailCountRef.current = 0
+          setNetDegraded((prev) => (prev ? false : prev))
+          if (optimisticInFlightRef.current > 0) return
+          confirmedSettingsRef.current = next.camera_settings ?? confirmedSettingsRef.current
+          confirmedPausedRef.current = next.paused
           latestElapsedSecRef.current = next.problem?.elapsed_sec ?? 0
           latestCameraAgeRef.current = next.camera_last_seen_age_sec ?? 0
           setSession((prev) => {
@@ -282,12 +311,21 @@ export default function DeskScreen({ navigation }: any) {
             }
           }
         })
-        .catch(() => {})
+        .catch(() => {
+          if (cancelled) return
+          pollFailCountRef.current += 1
+          if (pollFailCountRef.current >= 2) {
+            setNetDegraded(true)
+          }
+        })
         .finally(() => {
           inFlight = false
         })
     }, 2500)
-    return () => clearInterval(timer)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
   }, [session?.session_id, session?.ended, showToastNotice])
 
   // 本地平滑计时 + 15 秒 idle_tick（仅在用户展开「查看用时」时每秒刷新 UI，避免做题期间每秒重渲染整页）
@@ -406,31 +444,51 @@ export default function DeskScreen({ navigation }: any) {
     authToken,
   ])
 
-  const updatePacingPrefs = (patch: {
-    rhythmKey?: DeskRhythmKey
-    sleepGuardEnabled?: boolean
-    sleepGuardHour?: DeskSleepGuardHour
-  }) => {
-    const nextRhythm = patch.rhythmKey ?? rhythmKey
-    const nextEnabled = patch.sleepGuardEnabled ?? sleepGuard
-    const nextHour = patch.sleepGuardHour ?? sleepGuardHour
-    if (patch.rhythmKey !== undefined) setRhythmKey(nextRhythm)
-    if (patch.sleepGuardEnabled !== undefined) setSleepGuard(nextEnabled)
-    if (patch.sleepGuardHour !== undefined) setSleepGuardHour(nextHour)
-    void saveDeskPacingPrefs({
-      rhythmKey: nextRhythm,
-      sleepGuardEnabled: nextEnabled,
-      sleepGuardHour: nextHour,
-    })
-  }
+  const updatePacingPrefs = useCallback(
+    (patch: {
+      rhythmKey?: DeskRhythmKey
+      sleepGuardEnabled?: boolean
+      sleepGuardHour?: DeskSleepGuardHour
+    }) => {
+      const cur = pacingPrefsRef.current
+      const next = {
+        rhythmKey: patch.rhythmKey ?? cur.rhythmKey,
+        sleepGuardEnabled: patch.sleepGuardEnabled ?? cur.sleepGuardEnabled,
+        sleepGuardHour: patch.sleepGuardHour ?? cur.sleepGuardHour,
+      }
+      pacingPrefsRef.current = next
+      if (patch.rhythmKey !== undefined) setRhythmKey(next.rhythmKey)
+      if (patch.sleepGuardEnabled !== undefined) setSleepGuard(next.sleepGuardEnabled)
+      if (patch.sleepGuardHour !== undefined) setSleepGuardHour(next.sleepGuardHour)
+      void saveDeskPacingPrefs(next)
+    },
+    []
+  )
+
+  const handleChangeRhythm = useCallback(
+    (key: DeskRhythmKey) => updatePacingPrefs({ rhythmKey: key }),
+    [updatePacingPrefs]
+  )
+  const handleChangeSleepGuard = useCallback(
+    (enabled: boolean) => updatePacingPrefs({ sleepGuardEnabled: enabled }),
+    [updatePacingPrefs]
+  )
+  const handleChangeSleepGuardHour = useCallback(
+    (hour: DeskSleepGuardHour) => updatePacingPrefs({ sleepGuardHour: hour }),
+    [updatePacingPrefs]
+  )
+  const handleChangeExperimentMode = useCallback((mode: 'A_timer' | 'B_vision') => {
+    experimentModeRef.current = mode
+    setExperimentMode(mode)
+  }, [])
 
   const handleOpenSession = async () => {
     setError(null)
     try {
       const st = await api.createDeskSession({
-        experiment_mode: experimentMode,
-        sleep_guard_enabled: sleepGuard,
-        sleep_guard_hour: sleepGuardHour,
+        experiment_mode: experimentModeRef.current,
+        sleep_guard_enabled: pacingPrefsRef.current.sleepGuardEnabled,
+        sleep_guard_hour: pacingPrefsRef.current.sleepGuardHour,
       })
       setSession(st)
       latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
@@ -447,6 +505,7 @@ export default function DeskScreen({ navigation }: any) {
   const handleEndSession = async () => {
     if (!session?.session_id) return
     reqSeqRef.current += 1
+    optimisticInFlightRef.current = 0
     try {
       await api.endDeskSession(session.session_id)
       setSession(null)
@@ -462,27 +521,29 @@ export default function DeskScreen({ navigation }: any) {
     }
   }
 
-  const handleStartProblem = async () => {
+  const handleStartProblem = useCallback(async (label: string) => {
+    if (startingProblemRef.current) return
+    startingProblemRef.current = true
+    setStartingProblem(true)
     setError(null)
     try {
-      let current = session
+      let current = sessionRef.current
       if (!current || current.ended) {
         current = await api.createDeskSession({
-          experiment_mode: experimentMode,
-          sleep_guard_enabled: sleepGuard,
-          sleep_guard_hour: sleepGuardHour,
+          experiment_mode: experimentModeRef.current,
+          sleep_guard_enabled: pacingPrefsRef.current.sleepGuardEnabled,
+          sleep_guard_hour: pacingPrefsRef.current.sleepGuardHour,
         })
       }
       const st = await api.startDeskProblem(
         current.session_id,
-        buildDeskStartProblemPayload(rhythmKey, problemLabel)
+        buildDeskStartProblemPayload(pacingPrefsRef.current.rhythmKey, label)
       )
       reqSeqRef.current += 1
       lastDraftRevRef.current = st.problem?.draft_revision || 0
       latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
       latestCameraAgeRef.current = st.camera_last_seen_age_sec ?? 0
       setSession(st)
-      setProblemLabel('')
       setActiveHint(null)
       setShowCleanOverlay(false)
       setShowExtractPreview(false)
@@ -494,8 +555,11 @@ export default function DeskScreen({ navigation }: any) {
       setShowParkModal(false)
     } catch (e: any) {
       setError(e?.message || '开题失败')
+    } finally {
+      startingProblemRef.current = false
+      setStartingProblem(false)
     }
-  }
+  }, [])
 
   const handleRemoteCameraCapture = async (
     action: 'capture_clean' | 'capture_draft' | 'capture_preview'
@@ -524,20 +588,50 @@ export default function DeskScreen({ navigation }: any) {
     patch: { zoom?: 1 | 1.5 | 2; rotation?: 0 | 90 | 180 | 270; dim_screen?: boolean },
     triggerPreview = false
   ) => {
-    if (!session?.session_id) return
+    const cur = sessionRef.current
+    if (!cur?.session_id) return
+    const sid = cur.session_id
+    const fallbackSettings = confirmedSettingsRef.current ??
+      cur.camera_settings ?? { zoom: 1 as const, rotation: 0 as const, dim_screen: false }
+    const seq = ++settingsSeqRef.current
     setError(null)
+    // 0ms 乐观更新：点击变焦/旋转/熄屏立刻切换视觉状态，无需苦等跨境往返
+    optimisticInFlightRef.current += 1
+    setSession((prev) =>
+      prev && prev.session_id === sid
+        ? {
+            ...prev,
+            camera_settings: {
+              ...(prev.camera_settings ?? fallbackSettings),
+              ...patch,
+            },
+          }
+        : prev
+    )
+    if (triggerPreview) {
+      setRailTab('preview')
+    }
     try {
-      const st = await api.updateDeskCameraSettings(session.session_id, {
+      const st = await api.updateDeskCameraSettings(sid, {
         ...patch,
         trigger_preview: triggerPreview,
       })
-      setSession(st)
+      if (seq === settingsSeqRef.current) {
+        confirmedSettingsRef.current = st.camera_settings ?? fallbackSettings
+        setSession(st)
+      }
       if (triggerPreview) {
-        setRailTab('preview')
         showToastNotice('已调整头顶 iPhone 构图，约 2 秒后刷新取景图…', 2800)
       }
     } catch (e: any) {
-      setError(e?.message || '远程调整相机参数失败')
+      if (seq === settingsSeqRef.current) {
+        setSession((prev) =>
+          prev && prev.session_id === sid ? { ...prev, camera_settings: fallbackSettings } : prev
+        )
+        setError(e?.message || '远程调整相机参数失败')
+      }
+    } finally {
+      optimisticInFlightRef.current = Math.max(0, optimisticInFlightRef.current - 1)
     }
   }
 
@@ -709,59 +803,120 @@ export default function DeskScreen({ navigation }: any) {
   }
 
   const handleTogglePause = async () => {
-    if (!session?.session_id) return
+    const cur = sessionRef.current
+    if (!cur?.session_id) return
+    const sid = cur.session_id
+    const rollbackPaused = confirmedPausedRef.current
+    const nextPaused = !cur.paused
+    const seq = ++pauseSeqRef.current
+    setError(null)
+    optimisticInFlightRef.current += 1
+    setSession((prev) => (prev && prev.session_id === sid ? { ...prev, paused: nextPaused } : prev))
+    if (nextPaused) {
+      setActiveHint(null)
+      setShowCleanOverlay(false)
+      setShowCorrection(false)
+    }
     try {
-      const st = await api.pauseDeskSession(session.session_id, !session.paused)
-      setSession(st)
-      if (!session.paused) {
-        setActiveHint(null)
-        setShowCleanOverlay(false)
-        setShowCorrection(false)
+      const st = await api.pauseDeskSession(sid, nextPaused)
+      if (seq === pauseSeqRef.current) {
+        confirmedPausedRef.current = st.paused
+        setSession(st)
       }
     } catch (e: any) {
-      setError(e?.message || '切换暂停失败')
+      if (seq === pauseSeqRef.current) {
+        setSession((prev) =>
+          prev && prev.session_id === sid ? { ...prev, paused: rollbackPaused } : prev
+        )
+        setError(e?.message || '切换暂停失败')
+      }
+    } finally {
+      optimisticInFlightRef.current = Math.max(0, optimisticInFlightRef.current - 1)
     }
   }
 
-  const handleFinish = async (parked: boolean) => {
-    if (!session?.session_id) return
-    reqSeqRef.current += 1
-    setHintLoading(false)
-    setHintStatusText('')
-    const note = parked
-      ? [
-          parkKnown.trim() ? `我已知道：${parkKnown.trim()}` : '',
-          parkStuck.trim() ? `还没弄懂：${parkStuck.trim()}` : '',
-        ]
-          .filter(Boolean)
-          .join('；')
-      : ''
+  const handleDismissInvite = async () => {
+    const cur = sessionRef.current
+    if (!cur?.session_id) return
+    const sid = cur.session_id
+    const probId = cur.problem?.problem_id
+    const prevInvite = cur.problem?.pending_invite ?? null
+    setError(null)
+    optimisticInFlightRef.current += 1
+    setSession((prev) =>
+      prev && prev.session_id === sid && prev.problem
+        ? { ...prev, problem: { ...prev.problem, pending_invite: null } }
+        : prev
+    )
     try {
-      await api.finishDeskProblem(session.session_id, {
-        parked,
-        park_note: note,
-        stuck_reason: parked ? parkReason : '',
-        save_to_mistakes: parked && saveToMistakes,
-      })
-      const st = await api.getDeskSession(session.session_id)
+      const st = await api.dismissDeskInvite(sid)
       setSession(st)
-      latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
-      latestCameraAgeRef.current = st.camera_last_seen_age_sec ?? 0
-      setActiveHint(null)
-      setShowCleanOverlay(false)
-      setShowExtractPreview(false)
-      setShowCorrection(false)
-      setShowParkModal(false)
-      setParkKnown('')
-      setParkStuck('')
-      setParkReason('')
-      setRailFocusBox(null)
-      showToastNotice(parked ? '已留好记号，先做下一题吧' : '这一题完成啦，收笔很利落', 3500)
-      await loadHistory()
     } catch (e: any) {
-      setError(e?.message || '结束本题失败')
+      if (sessionRef.current?.session_id === sid && sessionRef.current?.problem?.problem_id === probId) {
+        setSession((prev) =>
+          prev && prev.session_id === sid && prev.problem && prev.problem.problem_id === probId
+            ? { ...prev, problem: { ...prev.problem, pending_invite: prevInvite } }
+            : prev
+        )
+        setError(e?.message || '忽略提示失败，请重试')
+      }
+    } finally {
+      optimisticInFlightRef.current = Math.max(0, optimisticInFlightRef.current - 1)
     }
   }
+
+  const handleFinish = useCallback(
+    async (parked: boolean, parkPayload?: DeskParkSubmitPayload) => {
+      const cur = sessionRef.current
+      if (!cur?.session_id || parkBusyRef.current) return
+      parkBusyRef.current = true
+      setParkBusy(true)
+      reqSeqRef.current += 1
+      setHintLoading(false)
+      setHintStatusText('')
+      const known = parkPayload?.parkKnown?.trim() || ''
+      const stuck = parkPayload?.parkStuck?.trim() || ''
+      const note = parked
+        ? [known ? `我已知道：${known}` : '', stuck ? `还没弄懂：${stuck}` : '']
+            .filter(Boolean)
+            .join('；')
+        : ''
+      try {
+        await api.finishDeskProblem(cur.session_id, {
+          parked,
+          park_note: note,
+          stuck_reason: parked ? parkPayload?.parkReason || '' : '',
+          save_to_mistakes: Boolean(parked && parkPayload?.saveToMistakes),
+        })
+        const st = await api.getDeskSession(cur.session_id)
+        setSession(st)
+        latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
+        latestCameraAgeRef.current = st.camera_last_seen_age_sec ?? 0
+        setActiveHint(null)
+        setShowCleanOverlay(false)
+        setShowExtractPreview(false)
+        setShowCorrection(false)
+        setShowParkModal(false)
+        setRailFocusBox(null)
+        showToastNotice(parked ? '已留好记号，先做下一题吧' : '这一题完成啦，收笔很利落', 3500)
+        await loadHistory()
+      } catch (e: any) {
+        setError(e?.message || '结束本题失败')
+      } finally {
+        parkBusyRef.current = false
+        setParkBusy(false)
+      }
+    },
+    [loadHistory, showToastNotice]
+  )
+
+  const handleCloseParkModal = useCallback(() => setShowParkModal(false), [])
+  const handleSubmitParkModal = useCallback(
+    (payload: DeskParkSubmitPayload) => {
+      void handleFinish(true, payload)
+    },
+    [handleFinish]
+  )
 
   const handleSingleDeviceCapture = async (kind: 'clean' | 'draft') => {
     if (!session?.session_id) return
@@ -810,16 +965,19 @@ export default function DeskScreen({ navigation }: any) {
 
   const handleRailImgLayout = (e: LayoutChangeEvent) => {
     const { width: w, height: h } = e.nativeEvent.layout
-    setRailImgSize({ width: w, height: h })
+    if (w > 0 && h > 0) {
+      setRailImgSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }))
+    }
   }
 
-  // 计算 resizeMode="contain" 下图片在容器内的真实绘制矩形（避免 letterbox 留白导致标点错位）
+  // 计算 resizeMode="contain" 下图片在容器内的真实绘制矩形（按当前 Tab 独立取自然宽高，避免切栏错位）
+  const activeRailNaturalSize = railTab === 'draft' ? draftNaturalSize : cleanNaturalSize
   const railRenderRect = useMemo(() => {
     const bw = railImgSize.width
     const bh = railImgSize.height
     if (!bw || !bh) return { offX: 0, offY: 0, renderW: 0, renderH: 0 }
-    const nw = railNaturalSize.width
-    const nh = railNaturalSize.height
+    const nw = activeRailNaturalSize.width
+    const nh = activeRailNaturalSize.height
     if (!nw || !nh) return { offX: 0, offY: 0, renderW: bw, renderH: bh }
     const imgAspect = nw / nh
     const boxAspect = bw / bh
@@ -829,7 +987,7 @@ export default function DeskScreen({ navigation }: any) {
     }
     const renderW = bh * imgAspect
     return { offX: (bw - renderW) / 2, offY: 0, renderW, renderH: bh }
-  }, [railImgSize, railNaturalSize])
+  }, [railImgSize, activeRailNaturalSize])
 
   const handleTapRailImage = (e: any) => {
     const { offX, offY, renderW, renderH } = railRenderRect
@@ -846,21 +1004,52 @@ export default function DeskScreen({ navigation }: any) {
 
   const handleTransferUpdate = useCallback(
     async (logId: number, status: 'step1_ok' | 'full_ok' | 'skipped') => {
+      if (transferInFlightRef.current.has(logId)) return
+      transferInFlightRef.current.add(logId)
       setReviewBusyId(logId)
       setError(null)
-      try {
-        await api.updateDeskTransfer(logId, status)
+      // 同步从 ref 捕获快照，避免 React 18 并发批处理下 updater 延迟执行导致回滚变量为空
+      const curReviews = yesterdayReviewRef.current
+      const removedIdx = curReviews.findIndex((it) => it.id === logId)
+      const removedItem = removedIdx >= 0 ? curReviews[removedIdx] : null
+      const matchedLog = logsRef.current.find((it) => it.id === logId)
+      const prevLogStatus = matchedLog ? matchedLog.transfer_status : null
+
+      if (removedItem) {
         setYesterdayReview((prev) => prev.filter((it) => it.id !== logId))
         setYesterdayPendingTotal((prev) => Math.max(0, prev - 1))
+      }
+      if (prevLogStatus !== null) {
+        setLogs((prev) =>
+          prev.map((it) => (it.id === logId ? { ...it, transfer_status: status } : it))
+        )
+      }
+      try {
+        await api.updateDeskTransfer(logId, status)
         showToastNotice(
           status === 'skipped' ? '已留到周末同类微练' : '✓ 已记录独立突破，太棒了！',
           2600
         )
-        await loadHistory()
+        void loadHistory()
       } catch (e: any) {
+        if (removedItem) {
+          setYesterdayReview((prev) => {
+            if (prev.some((it) => it.id === removedItem.id)) return prev
+            const copy = prev.slice()
+            copy.splice(Math.min(removedIdx, copy.length), 0, removedItem)
+            return copy
+          })
+          setYesterdayPendingTotal((prev) => prev + 1)
+        }
+        if (prevLogStatus !== null) {
+          setLogs((prev) =>
+            prev.map((it) => (it.id === logId ? { ...it, transfer_status: prevLogStatus } : it))
+          )
+        }
         setError(e?.message || '复盘打卡失败，请稍后重试')
       } finally {
-        setReviewBusyId(null)
+        transferInFlightRef.current.delete(logId)
+        setReviewBusyId((cur) => (cur === logId ? null : cur))
       }
     },
     [loadHistory, showToastNotice]
@@ -928,7 +1117,10 @@ export default function DeskScreen({ navigation }: any) {
       {/* 极简暗色顶栏 */}
       <View style={[styles.header, { paddingHorizontal: deskHPadding }]}>
         <View style={styles.headerLeft}>
-          <Pressable onPress={() => navigation.goBack()} style={styles.outlineChip}>
+          <Pressable
+            onPress={() => navigation.goBack()}
+            style={({ pressed }) => [styles.outlineChip, pressed && styles.btnPressed]}
+          >
             <Text style={styles.outlineChipText}>← 返回</Text>
           </Pressable>
           <Text style={styles.brandTitle}>下一笔</Text>
@@ -938,6 +1130,11 @@ export default function DeskScreen({ navigation }: any) {
         </View>
 
         <View style={styles.headerRight}>
+          {netDegraded && (
+            <View style={[styles.statusPill, styles.statusPillWarn]}>
+              <Text style={styles.statusPillText}>📡 网络波动，自动重连中…</Text>
+            </View>
+          )}
           {session && !session.ended && (
             <>
               <View
@@ -960,7 +1157,10 @@ export default function DeskScreen({ navigation }: any) {
                         : '未连相机'}
                 </Text>
               </View>
-              <Pressable onPress={() => void handleEndSession()} style={styles.outlineChip}>
+              <Pressable
+                onPress={() => void handleEndSession()}
+                style={({ pressed }) => [styles.outlineChip, pressed && styles.btnPressed]}
+              >
                 <Text style={styles.outlineChipText}>结束今晚伴学</Text>
               </Pressable>
             </>
@@ -1005,108 +1205,19 @@ export default function DeskScreen({ navigation }: any) {
               onMarkTransfer={handleReviewCardMark}
             />
             <View style={[styles.sceneGrid, isTablet && styles.sceneGridRow]}>
-            <View style={[styles.panel, isTablet && { flex: 3 }]}>
-              <Text style={styles.eyebrow}>难题陪练模式</Text>
-              <Text style={styles.heroTitle}>挑一道想认真啃的数学题</Text>
-              <Text style={styles.heroDesc}>
-                普通基础题照常写就好。遇到几何综合或二次函数难题再开陪练，一次最多给 2 句短问句，绝不剧透答案。
-              </Text>
-
-              <View style={styles.formRow}>
-                <View style={{ flex: 1, gap: 6 }}>
-                  <Text style={styles.label}>题号（可空）</Text>
-                  <TextInput
-                    value={problemLabel}
-                    onChangeText={setProblemLabel}
-                    placeholder="例如 第 22 题"
-                    placeholderTextColor="#5f8276"
-                    maxLength={24}
-                    onSubmitEditing={() => void handleStartProblem()}
-                    style={styles.input}
-                  />
-                </View>
-
-                <View style={{ flex: 1.4, gap: 6 }}>
-                  <Text style={styles.label}>个人时间节奏（自动记忆）</Text>
-                  <View style={[styles.segmentRow, { flexWrap: 'wrap' }]}>
-                    {DESK_RHYTHM_PRESETS.map((p) => {
-                      const active = rhythmKey === p.key
-                      return (
-                        <Pressable
-                          key={p.key}
-                          onPress={() => updatePacingPrefs({ rhythmKey: p.key })}
-                          style={[
-                            styles.segmentBtn,
-                            { minWidth: '46%' },
-                            active && styles.segmentBtnActive,
-                          ]}
-                        >
-                          <Text
-                            style={[
-                              styles.segmentText,
-                              active && styles.segmentTextActive,
-                            ]}
-                          >
-                            {p.label}
-                          </Text>
-                        </Pressable>
-                      )
-                    })}
-                  </View>
-                </View>
-              </View>
-
-              <View style={styles.modeBar}>
-                <View style={styles.modeBtns}>
-                  <Text style={styles.mutedSmall}>实验:</Text>
-                  <Pressable
-                    onPress={() => setExperimentMode('A_timer')}
-                    style={[
-                      styles.miniTab,
-                      experimentMode === 'A_timer' && styles.miniTabActive,
-                    ]}
-                  >
-                    <Text style={styles.miniTabText}>A 固定时间</Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={() => setExperimentMode('B_vision')}
-                    style={[
-                      styles.miniTab,
-                      experimentMode === 'B_vision' && styles.miniTabActive,
-                    ]}
-                  >
-                    <Text style={styles.miniTabText}>B 纸面进度</Text>
-                  </Pressable>
-                </View>
-                <View style={[styles.switchRow, { flexWrap: 'wrap' }]}>
-                  <Text style={styles.mutedSmall}>{sleepGuardHour}:00 后收紧</Text>
-                  <View style={styles.modeBtns}>
-                    {DESK_SLEEP_HOURS.map((hr) => (
-                      <Pressable
-                        key={hr}
-                        onPress={() => updatePacingPrefs({ sleepGuardHour: hr })}
-                        style={[
-                          styles.miniTab,
-                          sleepGuardHour === hr && styles.miniTabActive,
-                        ]}
-                      >
-                        <Text style={styles.miniTabText}>{hr}点</Text>
-                      </Pressable>
-                    ))}
-                  </View>
-                  <Switch
-                    value={sleepGuard}
-                    onValueChange={(v) => updatePacingPrefs({ sleepGuardEnabled: v })}
-                    trackColor={{ false: '#23453d', true: '#3f8c73' }}
-                    thumbColor="#daf1ce"
-                  />
-                </View>
-              </View>
-
-              <Pressable onPress={() => void handleStartProblem()} style={styles.primaryBtnLarge}>
-                <Text style={styles.primaryBtnText}>开始这一题</Text>
-              </Pressable>
-            </View>
+              <DeskStartCard
+                isTablet={isTablet}
+                rhythmKey={rhythmKey}
+                experimentMode={experimentMode}
+                sleepGuard={sleepGuard}
+                sleepGuardHour={sleepGuardHour}
+                starting={startingProblem}
+                onChangeRhythm={handleChangeRhythm}
+                onChangeExperimentMode={handleChangeExperimentMode}
+                onChangeSleepGuard={handleChangeSleepGuard}
+                onChangeSleepGuardHour={handleChangeSleepGuardHour}
+                onStartProblem={handleStartProblem}
+              />
 
             {/* 右侧：iPhone 观察眼配对与远程机位校准 */}
             <View style={[styles.sidePanel, isTablet && { flex: 2 }]}>
@@ -1607,11 +1718,8 @@ export default function DeskScreen({ navigation }: any) {
                     </Pressable>
                   )}
                   <Pressable
-                    onPress={() =>
-                      session?.session_id &&
-                      void api.dismissDeskInvite(session.session_id).then(setSession)
-                    }
-                    style={styles.secondaryBtn}
+                    onPress={() => void handleDismissInvite()}
+                    style={({ pressed }) => [styles.secondaryBtn, pressed && styles.btnPressed]}
                   >
                     <Text style={styles.secondaryBtnText}>
                       {pendingInvite.kind === 'time_check'
@@ -1628,17 +1736,31 @@ export default function DeskScreen({ navigation }: any) {
                     <Pressable
                       disabled={hintLoading}
                       onPress={() => void handleRequestHint()}
-                      style={styles.secondaryBtn}
+                      style={({ pressed }) => [
+                        styles.secondaryBtn,
+                        pressed && styles.btnPressed,
+                      ]}
                     >
                       <Text style={styles.secondaryBtnText}>
                         {hintsUsed === 0 ? '我需要提示' : '试过了，再给一句'}
                       </Text>
                     </Pressable>
                   )}
-                  <Pressable onPress={() => void handleFinish(false)} style={styles.outlineBtn}>
+                  <Pressable
+                    disabled={parkBusy}
+                    onPress={() => void handleFinish(false)}
+                    style={({ pressed }) => [
+                      styles.outlineBtn,
+                      parkBusy && { opacity: 0.5 },
+                      pressed && styles.btnPressed,
+                    ]}
+                  >
                     <Text style={styles.outlineBtnText}>写完了</Text>
                   </Pressable>
-                  <Pressable onPress={() => setShowParkModal(true)} style={styles.ghostBtn}>
+                  <Pressable
+                    onPress={() => setShowParkModal(true)}
+                    style={({ pressed }) => [styles.ghostBtn, pressed && styles.btnPressed]}
+                  >
                     <Text style={styles.ghostBtnText}>先跳过</Text>
                   </Pressable>
                 </>
@@ -1786,7 +1908,11 @@ export default function DeskScreen({ navigation }: any) {
                       <Pressable
                         key={tabKey}
                         onPress={() => setRailTab(tabKey)}
-                        style={[styles.miniTab, railTab === tabKey && styles.miniTabActive]}
+                        style={({ pressed }) => [
+                          styles.miniTab,
+                          railTab === tabKey && styles.miniTabActive,
+                          pressed && styles.btnPressed,
+                        ]}
                       >
                         <Text style={styles.miniTabText}>{tabLabel}</Text>
                       </Pressable>
@@ -1794,111 +1920,108 @@ export default function DeskScreen({ navigation }: any) {
                   </View>
                 </View>
 
-                {railTab === 'clean' && (
-                  <View style={{ gap: 10 }}>
-                    {cleanImgSource ? (
-                      <Pressable
-                        onLayout={handleRailImgLayout}
-                        onPress={handleTapRailImage}
-                        style={styles.railImageBox}
-                      >
-                        <Image
-                          source={cleanImgSource}
-                          style={styles.railImage}
-                          resizeMode="contain"
-                          onLoad={(e) => {
-                            const s = e.nativeEvent?.source
-                            if (s?.width && s?.height) {
-                              setRailNaturalSize({ width: s.width, height: s.height })
-                            }
-                          }}
+                {/* 保活侧栏图像面板（display: none 切换，iPad Pro 切 Tab 0ms 零闪烁零重新下载） */}
+                <View style={[styles.railPane, railTab !== 'clean' && styles.hiddenPane]}>
+                  {cleanImgSource ? (
+                    <Pressable
+                      onLayout={handleRailImgLayout}
+                      onPress={handleTapRailImage}
+                      style={styles.railImageBox}
+                    >
+                      <Image
+                        source={cleanImgSource}
+                        style={styles.railImage}
+                        resizeMode="contain"
+                        onLoad={(e) => {
+                          const s = e.nativeEvent?.source
+                          if (s?.width && s?.height) {
+                            setCleanNaturalSize({ width: s.width, height: s.height })
+                          }
+                        }}
+                      />
+                      {activeHint?.region?.bbox && railRenderRect.renderW > 0 && (
+                        <View
+                          pointerEvents="none"
+                          style={[
+                            styles.amberHighlightBox,
+                            {
+                              left: railRenderRect.offX + activeHint.region.bbox[0] * railRenderRect.renderW,
+                              top: railRenderRect.offY + activeHint.region.bbox[1] * railRenderRect.renderH,
+                              width:
+                                (activeHint.region.bbox[2] - activeHint.region.bbox[0]) *
+                                railRenderRect.renderW,
+                              height:
+                                (activeHint.region.bbox[3] - activeHint.region.bbox[1]) *
+                                railRenderRect.renderH,
+                            },
+                          ]}
                         />
-                        {activeHint?.region?.bbox && railRenderRect.renderW > 0 && (
-                          <View
-                            pointerEvents="none"
-                            style={[
-                              styles.amberHighlightBox,
-                              {
-                                left: railRenderRect.offX + activeHint.region.bbox[0] * railRenderRect.renderW,
-                                top: railRenderRect.offY + activeHint.region.bbox[1] * railRenderRect.renderH,
-                                width:
-                                  (activeHint.region.bbox[2] - activeHint.region.bbox[0]) *
-                                  railRenderRect.renderW,
-                                height:
-                                  (activeHint.region.bbox[3] - activeHint.region.bbox[1]) *
-                                  railRenderRect.renderH,
-                              },
-                            ]}
-                          />
-                        )}
-                        {railFocusBox && railRenderRect.renderW > 0 && (
-                          <View
-                            pointerEvents="none"
-                            style={[
-                              styles.focusOverlay,
-                              {
-                                left: railRenderRect.offX + railFocusBox.x1 * railRenderRect.renderW,
-                                top: railRenderRect.offY + railFocusBox.y1 * railRenderRect.renderH,
-                                width: (railFocusBox.x2 - railFocusBox.x1) * railRenderRect.renderW,
-                                height: (railFocusBox.y2 - railFocusBox.y1) * railRenderRect.renderH,
-                              },
-                            ]}
-                          />
-                        )}
-                      </Pressable>
-                    ) : (
-                      <View style={styles.railEmptyBox}>
-                        <Text style={styles.mutedSmall}>
-                          尚未定格干净原题（T0），点击下方「远程拍原题」后将常驻在此并支持轻点标卡点。
-                        </Text>
-                      </View>
-                    )}
-                  </View>
-                )}
+                      )}
+                      {railFocusBox && railRenderRect.renderW > 0 && (
+                        <View
+                          pointerEvents="none"
+                          style={[
+                            styles.focusOverlay,
+                            {
+                              left: railRenderRect.offX + railFocusBox.x1 * railRenderRect.renderW,
+                              top: railRenderRect.offY + railFocusBox.y1 * railRenderRect.renderH,
+                              width: (railFocusBox.x2 - railFocusBox.x1) * railRenderRect.renderW,
+                              height: (railFocusBox.y2 - railFocusBox.y1) * railRenderRect.renderH,
+                            },
+                          ]}
+                        />
+                      )}
+                    </Pressable>
+                  ) : (
+                    <View style={styles.railEmptyBox}>
+                      <Text style={styles.mutedSmall}>
+                        尚未定格干净原题（T0），点击下方「远程拍原题」后将常驻在此并支持轻点标卡点。
+                      </Text>
+                    </View>
+                  )}
+                </View>
 
-                {railTab === 'draft' && (
-                  <View style={{ gap: 10 }}>
-                    {draftImgSource ? (
-                      <Pressable
-                        onLayout={handleRailImgLayout}
-                        onPress={handleTapRailImage}
-                        style={styles.railImageBox}
-                      >
-                        <Image
-                          source={draftImgSource}
-                          style={styles.railImage}
-                          resizeMode="contain"
-                          onLoad={(e) => {
-                            const s = e.nativeEvent?.source
-                            if (s?.width && s?.height) {
-                              setRailNaturalSize({ width: s.width, height: s.height })
-                            }
-                          }}
+                <View style={[styles.railPane, railTab !== 'draft' && styles.hiddenPane]}>
+                  {draftImgSource ? (
+                    <Pressable
+                      onLayout={handleRailImgLayout}
+                      onPress={handleTapRailImage}
+                      style={styles.railImageBox}
+                    >
+                      <Image
+                        source={draftImgSource}
+                        style={styles.railImage}
+                        resizeMode="contain"
+                        onLoad={(e) => {
+                          const s = e.nativeEvent?.source
+                          if (s?.width && s?.height) {
+                            setDraftNaturalSize({ width: s.width, height: s.height })
+                          }
+                        }}
+                      />
+                      {railFocusBox && railRenderRect.renderW > 0 && (
+                        <View
+                          pointerEvents="none"
+                          style={[
+                            styles.focusOverlay,
+                            {
+                              left: railRenderRect.offX + railFocusBox.x1 * railRenderRect.renderW,
+                              top: railRenderRect.offY + railFocusBox.y1 * railRenderRect.renderH,
+                              width: (railFocusBox.x2 - railFocusBox.x1) * railRenderRect.renderW,
+                              height: (railFocusBox.y2 - railFocusBox.y1) * railRenderRect.renderH,
+                            },
+                          ]}
                         />
-                        {railFocusBox && railRenderRect.renderW > 0 && (
-                          <View
-                            pointerEvents="none"
-                            style={[
-                              styles.focusOverlay,
-                              {
-                                left: railRenderRect.offX + railFocusBox.x1 * railRenderRect.renderW,
-                                top: railRenderRect.offY + railFocusBox.y1 * railRenderRect.renderH,
-                                width: (railFocusBox.x2 - railFocusBox.x1) * railRenderRect.renderW,
-                                height: (railFocusBox.y2 - railFocusBox.y1) * railRenderRect.renderH,
-                              },
-                            ]}
-                          />
-                        )}
-                      </Pressable>
-                    ) : (
-                      <View style={styles.railEmptyBox}>
-                        <Text style={styles.mutedSmall}>
-                          落笔停顿 2 秒或点「远程同步草稿」后将显示最新草稿，支持用手指/Apple Pencil 点哪里问哪里。
-                        </Text>
-                      </View>
-                    )}
-                  </View>
-                )}
+                      )}
+                    </Pressable>
+                  ) : (
+                    <View style={styles.railEmptyBox}>
+                      <Text style={styles.mutedSmall}>
+                        落笔停顿 2 秒或点「远程同步草稿」后将显示最新草稿，支持用手指/Apple Pencil 点哪里问哪里。
+                      </Text>
+                    </View>
+                  )}
+                </View>
 
                 {(railTab === 'clean' || railTab === 'draft') && (
                   <View style={styles.zoomRow}>
@@ -1908,7 +2031,11 @@ export default function DeskScreen({ navigation }: any) {
                           <Pressable
                             disabled={cropBusy}
                             onPress={() => void handleCropCleanProblem()}
-                            style={[styles.secondaryBtn, cropBusy && { opacity: 0.5 }]}
+                            style={({ pressed }) => [
+                              styles.secondaryBtn,
+                              cropBusy && { opacity: 0.5 },
+                              pressed && styles.btnPressed,
+                            ]}
                           >
                             <Text style={styles.secondaryBtnText}>
                               {cropBusy ? '裁剪重识中…' : '✂️ 裁出单题重识'}
@@ -1919,12 +2046,19 @@ export default function DeskScreen({ navigation }: any) {
                           <Pressable
                             disabled={hintLoading}
                             onPress={() => void handleRequestHint({ focusRegion: railFocusBox })}
-                            style={[styles.primarySmallBtn, hintLoading && { opacity: 0.5 }]}
+                            style={({ pressed }) => [
+                              styles.primarySmallBtn,
+                              hintLoading && { opacity: 0.5 },
+                              pressed && styles.btnPressed,
+                            ]}
                           >
                             <Text style={styles.primarySmallBtnText}>📍 针对标出位置给提示</Text>
                           </Pressable>
                         )}
-                        <Pressable onPress={() => setRailFocusBox(null)} style={styles.outlineChip}>
+                        <Pressable
+                          onPress={() => setRailFocusBox(null)}
+                          style={({ pressed }) => [styles.outlineChip, pressed && styles.btnPressed]}
+                        >
                           <Text style={styles.outlineChipText}>清除标点</Text>
                         </Pressable>
                       </>
@@ -1938,38 +2072,34 @@ export default function DeskScreen({ navigation }: any) {
                   </View>
                 )}
 
-                {railTab === 'preview' && (
-                  <View style={{ gap: 10 }}>
-                    {previewImgSource ? (
-                      <View style={styles.railImageBox}>
-                        <Image
-                          source={previewImgSource}
-                          style={styles.railImage}
-                          resizeMode="contain"
-                        />
-                      </View>
-                    ) : (
-                      <View style={styles.railEmptyBox}>
-                        <Text style={styles.mutedSmall}>
-                          点下方「🔭 看一眼取景」实时检查头顶 iPhone 画面构图（零 AI 费用）。
-                        </Text>
-                      </View>
-                    )}
-                  </View>
-                )}
-
-                {railTab === 'extract' && (
-                  <View style={styles.extractDrawer}>
-                    {problem.problem_extract?.problem_text ? (
-                      <MathText
-                        text={problem.problem_extract.problem_text}
-                        style={{ fontSize: 15, color: '#ecf4ee', lineHeight: 22 }}
+                <View style={[styles.railPane, railTab !== 'preview' && styles.hiddenPane]}>
+                  {previewImgSource ? (
+                    <View style={styles.railImageBox}>
+                      <Image
+                        source={previewImgSource}
+                        style={styles.railImage}
+                        resizeMode="contain"
                       />
-                    ) : (
-                      <Text style={styles.mutedSmall}>定格原题后，此处将显示不剧透的已识别题干供核对。</Text>
-                    )}
-                  </View>
-                )}
+                    </View>
+                  ) : (
+                    <View style={styles.railEmptyBox}>
+                      <Text style={styles.mutedSmall}>
+                        点下方「🔭 看一眼取景」实时检查头顶 iPhone 画面构图（零 AI 费用）。
+                      </Text>
+                    </View>
+                  )}
+                </View>
+
+                <View style={[styles.extractDrawer, railTab !== 'extract' && styles.hiddenPane]}>
+                  {problem.problem_extract?.problem_text ? (
+                    <MathText
+                      text={problem.problem_extract.problem_text}
+                      style={{ fontSize: 15, color: '#ecf4ee', lineHeight: 22 }}
+                    />
+                  ) : (
+                    <Text style={styles.mutedSmall}>定格原题后，此处将显示不剧透的已识别题干供核对。</Text>
+                  )}
+                </View>
 
                 {session?.camera_connected && !session?.paused && (
                   <View style={styles.calibControls}>
@@ -2191,71 +2321,13 @@ export default function DeskScreen({ navigation }: any) {
         )}
       </ScrollView>
 
-      {/* 体面止损弹窗 */}
-      <Modal
+      {/* 体面止损弹窗（独立持有输入状态，打字不重绘整页） */}
+      <DeskParkModal
         visible={showParkModal}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setShowParkModal(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <Text style={styles.eyebrow}>体面收笔 · 留到回看</Text>
-            <Text style={styles.modalTitle}>在纸上或这里留一句</Text>
-            <Text style={styles.mutedSmall}>
-              记录下卡在哪一步，明天盖住旧稿独立写第一步，或带着这句话直接问老师。
-            </Text>
-            <Text style={styles.label}>这次主要卡在哪里？（可选，用于周末针对微练）</Text>
-            <View style={styles.zoomRow}>
-              {STUCK_REASON_CHOICES.map((r) => {
-                const active = parkReason === r.key
-                return (
-                  <Pressable
-                    key={r.key}
-                    onPress={() => setParkReason(active ? '' : r.key)}
-                    style={[styles.miniTab, active && styles.miniTabActive]}
-                  >
-                    <Text style={styles.miniTabText}>{r.label}</Text>
-                  </Pressable>
-                )
-              })}
-            </View>
-            <Text style={styles.label}>我已知道…</Text>
-            <TextInput
-              value={parkKnown}
-              onChangeText={setParkKnown}
-              placeholder="例如：两个三角形相似 / 已经配完方"
-              placeholderTextColor="#628679"
-              style={styles.input}
-            />
-            <Text style={styles.label}>还没弄懂…</Text>
-            <TextInput
-              value={parkStuck}
-              onChangeText={setParkStuck}
-              placeholder="例如：怎样用上梯形面积 / 取值范围"
-              placeholderTextColor="#628679"
-              style={styles.input}
-            />
-            <View style={styles.switchRow}>
-              <Text style={styles.outlineChipText}>同时收入错题本（不写答案）</Text>
-              <Switch
-                value={saveToMistakes}
-                onValueChange={setSaveToMistakes}
-                trackColor={{ false: '#23453d', true: '#3f8c73' }}
-                thumbColor="#daf1ce"
-              />
-            </View>
-            <View style={styles.modalBtns}>
-              <Pressable onPress={() => setShowParkModal(false)} style={styles.outlineChip}>
-                <Text style={styles.outlineChipText}>返回继续</Text>
-              </Pressable>
-              <Pressable onPress={() => void handleFinish(true)} style={styles.primaryBtn}>
-                <Text style={styles.primaryBtnText}>留好记号，做下一题</Text>
-              </Pressable>
-            </View>
-          </View>
-        </View>
-      </Modal>
+        busy={parkBusy}
+        onClose={handleCloseParkModal}
+        onSubmit={handleSubmitParkModal}
+      />
     </SafeAreaView>
   )
 }
@@ -2742,4 +2814,7 @@ const styles = StyleSheet.create({
     padding: 12,
     gap: 8,
   },
+  railPane: { gap: 10 },
+  hiddenPane: { display: 'none' },
+  btnPressed: { opacity: 0.72, transform: [{ scale: 0.98 }] },
 })

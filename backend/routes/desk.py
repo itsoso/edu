@@ -296,6 +296,25 @@ def update_camera_settings(session_id: str):
     return jsonify(s.public_state())
 
 
+def _jpeg_frame_response(raw: bytes) -> Response:
+    """返回私有 JPEG 帧并支持 ETag/304 条件校验（不改变暂停/结束即 404 的隐私边界）."""
+    etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+    inm = (request.headers.get("If-None-Match") or "").strip()
+    headers = {
+        "Cache-Control": "private, no-cache",
+        "ETag": etag,
+        "Vary": "Authorization, Cookie",
+    }
+    if inm:
+        tokens = [t.strip() for t in inm.split(",")]
+        matched = inm == "*" or any(
+            t == "*" or t == etag or t == f"W/{etag}" for t in tokens
+        )
+        if matched:
+            return Response(status=304, headers=headers)
+    return Response(raw, mimetype="image/jpeg", headers=headers)
+
+
 @bp.get("/api/desk/sessions/<session_id>/preview-frame")
 @student_only
 def get_preview_frame(session_id: str):
@@ -303,7 +322,7 @@ def get_preview_frame(session_id: str):
     raw = desk_store.get_preview_frame_bytes(session_id, g.owner_id)
     if not raw:
         return jsonify({"error": "no_preview_frame"}), 404
-    return Response(raw, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
+    return _jpeg_frame_response(raw)
 
 
 @bp.post("/api/desk/sessions/<session_id>/pair-code")
@@ -377,7 +396,7 @@ def get_clean_frame(session_id: str):
     raw = desk_store.get_clean_frame_bytes(session_id, g.owner_id)
     if not raw:
         return jsonify({"error": "no_clean_frame"}), 404
-    return Response(raw, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
+    return _jpeg_frame_response(raw)
 
 
 @bp.get("/api/desk/sessions/<session_id>/draft-frame")
@@ -387,7 +406,7 @@ def get_draft_frame(session_id: str):
     raw = desk_store.get_latest_draft_frame_bytes(session_id, g.owner_id)
     if not raw:
         return jsonify({"error": "no_draft_frame"}), 404
-    return Response(raw, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
+    return _jpeg_frame_response(raw)
 
 
 @bp.get("/api/desk/sessions/<session_id>/stream")

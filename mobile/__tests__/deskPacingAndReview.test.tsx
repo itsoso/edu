@@ -14,6 +14,8 @@ import {
   type DeskRhythmKey,
 } from '../src/lib/deskPacing'
 import DeskYesterdayReviewCard from '../src/components/DeskYesterdayReviewCard'
+import DeskStartCard from '../src/components/DeskStartCard'
+import DeskParkModal from '../src/components/DeskParkModal'
 import QrCodeSvg, { buildQrPathData } from '../src/components/QrCodeSvg'
 import type { DeskSessionState, DeskYesterdayReviewItem } from '../src/lib/api'
 
@@ -351,5 +353,71 @@ describe('iPad Pro 性能防卡顿：单 Path 二维码与轮询去重', () => {
     // 隐藏用时（includeElapsed=false）时不触发整页重渲染；展开用时时触发更新
     expect(isDeskSessionVisuallyEqual(probA, probB, false)).toBe(true)
     expect(isDeskSessionVisuallyEqual(probA, probB, true)).toBe(false)
+  })
+})
+
+describe('DeskStartCard 与 DeskParkModal 局部状态隔离', () => {
+  it('DeskStartCard 局部持有题号并在点击「开始这一题」时传入父回调', () => {
+    const onStartProblem = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskStartCard
+          isTablet
+          rhythmKey="standard"
+          experimentMode="B_vision"
+          sleepGuard
+          sleepGuardHour={22}
+          onChangeRhythm={jest.fn()}
+          onChangeExperimentMode={jest.fn()}
+          onChangeSleepGuard={jest.fn()}
+          onChangeSleepGuardHour={jest.fn()}
+          onStartProblem={onStartProblem}
+        />
+      )
+    })
+    const input = tree.root.findByProps({ placeholder: '例如 第 22 题' })
+    act(() => {
+      input.props.onChangeText('第 25 题')
+    })
+    act(() => {
+      findPressableWithText(tree.root, '开始这一题').props.onPress()
+    })
+    expect(onStartProblem).toHaveBeenCalledWith('第 25 题')
+    act(() => {
+      tree.unmount()
+    })
+  })
+
+  it('DeskParkModal 选择卡壳错因并填写笔记后提交完整 payload', () => {
+    const onSubmit = jest.fn()
+    const onClose = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskParkModal visible onClose={onClose} onSubmit={onSubmit} />
+      )
+    })
+    act(() => {
+      findPressableWithText(tree.root, '辅助线/模型卡壳').props.onPress()
+    })
+    const knownInput = tree.root.findByProps({ placeholder: '例如：两个三角形相似 / 已经配完方' })
+    const stuckInput = tree.root.findByProps({ placeholder: '例如：怎样用上梯形面积 / 取值范围' })
+    act(() => {
+      knownInput.props.onChangeText('已知 AB=AC')
+      stuckInput.props.onChangeText('不会连中线')
+    })
+    act(() => {
+      findPressableWithText(tree.root, '留好记号，做下一题').props.onPress()
+    })
+    expect(onSubmit).toHaveBeenCalledWith({
+      parkKnown: '已知 AB=AC',
+      parkStuck: '不会连中线',
+      parkReason: 'aux_line',
+      saveToMistakes: true,
+    })
+    act(() => {
+      tree.unmount()
+    })
   })
 })

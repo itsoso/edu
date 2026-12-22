@@ -1279,6 +1279,88 @@ def test_yesterday_review_prioritizes_prior_day_and_enforces_student_only(client
     assert client.get("/api/desk/yesterday-review").status_code == 403
 
 
+def test_desk_frame_etag_304_and_privacy_after_pause(client, helpers, monkeypatch):
+    """帧下载支持 ETag/304 条件复用省流量，且暂停清空后即使带旧 If-None-Match 也必须返回 404."""
+    import routes.desk as desk_routes
+
+    monkeypatch.setattr(desk_routes, "_run_t0_presolve_bg", lambda *a, **k: None)
+    monkeypatch.setattr(desk_routes, "_run_draft_analyze_bg", lambda *a, **k: None)
+    helpers.register_student(client, username="etag_kid")
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 12 题"})
+
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (120, 90), color=(220, 220, 220)).save(buf, format="JPEG")
+    raw_jpg = buf.getvalue()
+
+    # 同时验证二进制 multipart/form-data 上传路径
+    r_prev = client.post(
+        f"/api/desk/sessions/{sid}/preview-frame",
+        data={"file": (BytesIO(raw_jpg), "preview.jpg")},
+        content_type="multipart/form-data",
+    )
+    assert r_prev.status_code == 200
+
+    r_clean = client.post(
+        f"/api/desk/sessions/{sid}/clean-frame",
+        data={"file": (BytesIO(raw_jpg), "clean.jpg")},
+        content_type="multipart/form-data",
+    )
+    assert r_clean.status_code == 202
+
+    r_draft = client.post(
+        f"/api/desk/sessions/{sid}/draft-frame",
+        data={"file": (BytesIO(raw_jpg), "draft.jpg"), "has_new_stroke": "1"},
+        content_type="multipart/form-data",
+    )
+    assert r_draft.status_code == 200
+
+    for kind in ("preview-frame", "clean-frame", "draft-frame"):
+        r1 = client.get(f"/api/desk/sessions/{sid}/{kind}")
+        assert r1.status_code == 200
+        etag = r1.headers.get("ETag")
+        assert etag
+        assert r1.headers.get("Cache-Control") == "private, no-cache"
+        assert "Authorization" in (r1.headers.get("Vary") or "")
+        r304 = client.get(f"/api/desk/sessions/{sid}/{kind}", headers={"If-None-Match": etag})
+        assert r304.status_code == 304
+        assert r304.data == b""
+        assert (
+            client.get(
+                f"/api/desk/sessions/{sid}/{kind}",
+                headers={"If-None-Match": f'"other", W/{etag}'},
+            ).status_code
+            == 304
+        )
+        assert (
+            client.get(
+                f"/api/desk/sessions/{sid}/{kind}", headers={"If-None-Match": "*"}
+            ).status_code
+            == 304
+        )
+
+    # 暂停清空草稿帧后，带旧 ETag 或 * 访问 draft-frame 必须返回 404（绝不误返 304 泄露旧帧）
+    draft_etag = client.get(f"/api/desk/sessions/{sid}/draft-frame").headers["ETag"]
+    client.post(f"/api/desk/sessions/{sid}/pause", json={"paused": True})
+    assert (
+        client.get(
+            f"/api/desk/sessions/{sid}/draft-frame", headers={"If-None-Match": draft_etag}
+        ).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            f"/api/desk/sessions/{sid}/draft-frame", headers={"If-None-Match": "*"}
+        ).status_code
+        == 404
+    )
+
+
+
 
 
 

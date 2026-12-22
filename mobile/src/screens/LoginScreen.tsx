@@ -35,8 +35,11 @@ export default function LoginScreen({ navigation }: any) {
       let friendly = msg
       if (msg.includes('invalid_credentials')) {
         friendly = '用户名或密码错误'
-      } else if (msg.includes('Network request failed')) {
-        friendly = '网络请求失败：请检查系统设置中是否允许 EduMobile 使用无线局域网，或稍后重试'
+      } else if (
+        msg.includes('Network request failed') ||
+        msg.includes('Network request timed out')
+      ) {
+        friendly = '网络请求失败或超时：请检查系统设置中是否允许 EduMobile 使用无线局域网，或稍后重试'
       } else if (msg.includes('health_login_unavailable')) {
         friendly = '统一登录服务暂时不可用，请稍后重试'
       } else if (

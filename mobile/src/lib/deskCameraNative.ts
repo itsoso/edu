@@ -16,6 +16,11 @@ export type DeskNativeCameraEvent =
   | { type: 'low_sharpness' }
   | { type: 'thermal_state'; level: 'nominal' | 'fair' | 'serious' | 'critical' }
 
+export type CapturedStillFile = {
+  uri: string
+  bytes: number
+}
+
 type NativeCameraModuleType = {
   setIdleTimerDisabled: (disabled: boolean) => void
   startCamera: (options: { scanQr?: boolean }) => Promise<boolean>
@@ -29,6 +34,12 @@ type NativeCameraModuleType = {
     maxEdge?: number
     quality?: number
   }) => Promise<string>
+  captureStillFile?: (options: {
+    deskew?: boolean
+    maxEdge?: number
+    quality?: number
+  }) => Promise<CapturedStillFile>
+  cleanupTempFile?: (uri: string) => void
 }
 
 const rawModule: NativeCameraModuleType | undefined =
@@ -108,6 +119,32 @@ export const deskCameraNative = {
       maxEdge: opts?.maxEdge ?? 1600,
       quality: opts?.quality ?? 0.84,
     })
+  },
+
+  supportsFileCapture(): boolean {
+    return typeof rawModule?.captureStillFile === 'function'
+  },
+
+  async captureStillFile(opts?: {
+    deskew?: boolean
+    maxEdge?: number
+    quality?: number
+  }): Promise<CapturedStillFile> {
+    if (!rawModule?.captureStillFile) throw new Error('native_file_capture_unavailable')
+    return rawModule.captureStillFile({
+      deskew: opts?.deskew ?? true,
+      maxEdge: opts?.maxEdge ?? 1600,
+      quality: opts?.quality ?? 0.84,
+    })
+  },
+
+  cleanupTempFile(uri?: string | null): void {
+    if (!uri) return
+    try {
+      rawModule?.cleanupTempFile?.(uri)
+    } catch {
+      /* ignore */
+    }
   },
 
   subscribe(listener: (ev: DeskNativeCameraEvent) => void): () => void {

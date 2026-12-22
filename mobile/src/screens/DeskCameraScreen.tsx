@@ -58,6 +58,7 @@ export default function DeskCameraScreen({ navigation }: any) {
   const [statusText, setStatusText] = useState('对准 iPad 上的二维码自动配对，或输入 6 位码')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [netDegraded, setNetDegraded] = useState(false)
 
   const mountedRef = useRef(true)
   const pairingRef = useRef(false)
@@ -70,6 +71,8 @@ export default function DeskCameraScreen({ navigation }: any) {
   const handledCmdIdsRef = useRef<Set<string>>(new Set())
   const lastRemoteSettingsKeyRef = useRef<string>('1:0:false')
   const captureInFlightRef = useRef(false)
+  const statusPollInFlightRef = useRef(false)
+  const consecutivePollErrorsRef = useRef(0)
   const idleTickCounterRef = useRef(0)
 
   useEffect(() => {
@@ -282,13 +285,25 @@ export default function DeskCameraScreen({ navigation }: any) {
     setBusy(true)
     setError(null)
     setStatusText('正在拍摄高清干净原题（自动四点拉直）…')
+    let tempUri: string | null = null
     try {
-      const b64 = await deskCameraNative.captureStillJpeg({
-        deskew: true,
-        maxEdge: 1800,
-        quality: 0.88,
-      })
-      const res = await api.uploadDeskCleanFrame(info.sessionId, b64, info.cameraToken)
+      let res: { ok: boolean; problem_id: string; revision: number; blueprint_status: string }
+      if (deskCameraNative.supportsFileCapture()) {
+        const captured = await deskCameraNative.captureStillFile({
+          deskew: true,
+          maxEdge: 1600,
+          quality: 0.84,
+        })
+        tempUri = captured.uri
+        res = await api.uploadDeskCleanFrameFile(info.sessionId, captured.uri, info.cameraToken)
+      } else {
+        const b64 = await deskCameraNative.captureStillJpeg({
+          deskew: true,
+          maxEdge: 1600,
+          quality: 0.84,
+        })
+        res = await api.uploadDeskCleanFrame(info.sessionId, b64, info.cameraToken)
+      }
       if (!mountedRef.current) return
       remoteProblemIdRef.current = res.problem_id
       setCleanLocked(true)
@@ -303,6 +318,7 @@ export default function DeskCameraScreen({ navigation }: any) {
         setError(`原题拍摄失败：${e?.message || '请确认镜头无遮挡'}`)
       }
     } finally {
+      deskCameraNative.cleanupTempFile(tempUri)
       captureInFlightRef.current = false
       if (mountedRef.current) setBusy(false)
     }
@@ -315,13 +331,29 @@ export default function DeskCameraScreen({ navigation }: any) {
         return
       }
       captureInFlightRef.current = true
+      let tempUri: string | null = null
       try {
-        const b64 = await deskCameraNative.captureStillJpeg({
-          deskew: true,
-          maxEdge: 1400,
-          quality: 0.82,
-        })
-        await api.uploadDeskDraftFrame(info.sessionId, b64, hasNewStroke, info.cameraToken)
+        if (deskCameraNative.supportsFileCapture()) {
+          const captured = await deskCameraNative.captureStillFile({
+            deskew: true,
+            maxEdge: 1280,
+            quality: 0.78,
+          })
+          tempUri = captured.uri
+          await api.uploadDeskDraftFrameFile(
+            info.sessionId,
+            captured.uri,
+            hasNewStroke,
+            info.cameraToken
+          )
+        } else {
+          const b64 = await deskCameraNative.captureStillJpeg({
+            deskew: true,
+            maxEdge: 1280,
+            quality: 0.78,
+          })
+          await api.uploadDeskDraftFrame(info.sessionId, b64, hasNewStroke, info.cameraToken)
+        }
         if (!mountedRef.current) return
         setError(null)
         setDraftCount((c) => c + 1)
@@ -336,6 +368,7 @@ export default function DeskCameraScreen({ navigation }: any) {
           setError(`草稿同步失败：${e?.message || '网络或相机暂不可用'}`)
         }
       } finally {
+        deskCameraNative.cleanupTempFile(tempUri)
         captureInFlightRef.current = false
       }
     },
@@ -348,13 +381,24 @@ export default function DeskCameraScreen({ navigation }: any) {
       return
     }
     captureInFlightRef.current = true
+    let tempUri: string | null = null
     try {
-      const b64 = await deskCameraNative.captureStillJpeg({
-        deskew: false,
-        maxEdge: 1200,
-        quality: 0.78,
-      })
-      await api.uploadDeskPreviewFrame(info.sessionId, b64, info.cameraToken)
+      if (deskCameraNative.supportsFileCapture()) {
+        const captured = await deskCameraNative.captureStillFile({
+          deskew: false,
+          maxEdge: 960,
+          quality: 0.72,
+        })
+        tempUri = captured.uri
+        await api.uploadDeskPreviewFrameFile(info.sessionId, captured.uri, info.cameraToken)
+      } else {
+        const b64 = await deskCameraNative.captureStillJpeg({
+          deskew: false,
+          maxEdge: 960,
+          quality: 0.72,
+        })
+        await api.uploadDeskPreviewFrame(info.sessionId, b64, info.cameraToken)
+      }
       if (mountedRef.current) {
         setError(null)
         setStatusText('✓ 实时取景校准图已回传 iPad')
@@ -368,6 +412,7 @@ export default function DeskCameraScreen({ navigation }: any) {
         setError(`取景图回传失败：${e?.message || '请稍后重试'}`)
       }
     } finally {
+      deskCameraNative.cleanupTempFile(tempUri)
       captureInFlightRef.current = false
     }
   }, [stopAndEndSession])
@@ -580,12 +625,13 @@ export default function DeskCameraScreen({ navigation }: any) {
     return () => sub.remove()
   }, [])
 
-  // 每 2.5 秒同步 iPad 会话生命周期、远程机位设置、远程快门指令与 idle_tick 心跳
+  // 每 2.5 秒同步 iPad 会话生命周期、远程机位设置、远程快门指令与 idle_tick 心跳（带 inFlight 防并发堆积）
   useEffect(() => {
     if (!paired || remoteEnded) return
     const timer = setInterval(() => {
       const info = pairedRef.current
-      if (!info) return
+      if (!info || statusPollInFlightRef.current) return
+      statusPollInFlightRef.current = true
       idleTickCounterRef.current += 1
       if (idleTickCounterRef.current % 6 === 0 && !remotePausedRef.current) {
         void api.postDeskObservation(info.sessionId, 'idle_tick', info.cameraToken).catch(() => {})
@@ -594,6 +640,8 @@ export default function DeskCameraScreen({ navigation }: any) {
         .getDeskCameraStatus(info.sessionId, info.cameraToken)
         .then((st) => {
           if (!mountedRef.current) return
+          consecutivePollErrorsRef.current = 0
+          setNetDegraded(false)
           if (st.ended) {
             stopAndEndSession('今晚伴学已结束，摄像头已自动关闭')
             return
@@ -638,9 +686,18 @@ export default function DeskCameraScreen({ navigation }: any) {
           }
         })
         .catch((err: any) => {
-          if (err?.status === 401 && mountedRef.current) {
+          if (!mountedRef.current) return
+          if (err?.status === 401) {
             stopAndEndSession('伴学会话已结束，摄像头已自动关闭')
+          } else {
+            consecutivePollErrorsRef.current += 1
+            if (consecutivePollErrorsRef.current >= 2) {
+              setNetDegraded(true)
+            }
           }
+        })
+        .finally(() => {
+          statusPollInFlightRef.current = false
         })
     }, 2500)
     return () => clearInterval(timer)
@@ -820,9 +877,16 @@ export default function DeskCameraScreen({ navigation }: any) {
           <View style={styles.controls}>
             <View style={styles.statusRow}>
               <Text style={styles.statusText} numberOfLines={1}>
-                {remotePaused ? '⏸ iPad 已暂停，停止采集' : statusText}
+                {remotePaused
+                  ? '⏸ iPad 已暂停，停止采集'
+                  : netDegraded
+                    ? '📡 网络波动，正在自动重连…'
+                    : statusText}
               </Text>
-              <Pressable onPress={() => setDimScreen(true)} style={styles.smallChip}>
+              <Pressable
+                onPress={() => setDimScreen(true)}
+                style={({ pressed }) => [styles.smallChip, pressed && { opacity: 0.72 }]}
+              >
                 <Text style={styles.smallChipText}>🌙 低亮省电</Text>
               </Pressable>
             </View>
@@ -867,9 +931,10 @@ export default function DeskCameraScreen({ navigation }: any) {
               <Pressable
                 disabled={busy || !cameraReady || remotePaused}
                 onPress={() => void handleCaptureClean()}
-                style={[
+                style={({ pressed }) => [
                   styles.primaryAction,
                   (busy || !cameraReady || remotePaused) && { opacity: 0.45 },
+                  pressed && { opacity: 0.78, transform: [{ scale: 0.985 }] },
                 ]}
               >
                 <Text style={styles.primaryActionText}>
@@ -879,7 +944,11 @@ export default function DeskCameraScreen({ navigation }: any) {
               <Pressable
                 disabled={!cameraReady || remotePaused}
                 onPress={() => void handleCaptureDraft(true)}
-                style={[styles.secondaryAction, (!cameraReady || remotePaused) && { opacity: 0.45 }]}
+                style={({ pressed }) => [
+                  styles.secondaryAction,
+                  (!cameraReady || remotePaused) && { opacity: 0.45 },
+                  pressed && { opacity: 0.78, transform: [{ scale: 0.985 }] },
+                ]}
               >
                 <Text style={styles.secondaryActionText}>📝 同步草稿</Text>
               </Pressable>

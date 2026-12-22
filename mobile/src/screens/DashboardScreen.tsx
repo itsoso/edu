@@ -205,7 +205,10 @@ export default function DashboardScreen() {
       }
       return
     }
+    let tipInFlight = false
     pollRef.current = setInterval(async () => {
+      if (tipInFlight) return
+      tipInFlight = true
       try {
         const t = await api.dailyTip()
         setTip(t)
@@ -215,6 +218,8 @@ export default function DashboardScreen() {
         }
       } catch {
         /* ignore */
+      } finally {
+        tipInFlight = false
       }
     }, 3000)
     return () => {
@@ -225,10 +230,31 @@ export default function DashboardScreen() {
     }
   }, [tipGenerating])
 
+  const pendingTogglesRef = useRef<Set<number>>(new Set())
+
   async function toggle(task: Task) {
-    const done = checkins.some((c) => c.task_id === task.id)
+    if (pendingTogglesRef.current.has(task.id)) return
+    const prevEntry = checkins.find((c) => c.task_id === task.id) || null
+    const done = prevEntry !== null
+    const nextCompleted = !done
+    pendingTogglesRef.current.add(task.id)
+    // 0ms 乐观更新勾选态，消除跨海请求导致的点击迟滞感
+    setCheckins((curr) =>
+      nextCompleted
+        ? [
+            ...curr.filter((c) => c.task_id !== task.id),
+            {
+              id: -task.id,
+              task_id: task.id,
+              checkin_date: today,
+              completed: 1,
+              duration_minutes: task.minutes || null,
+              note: null,
+            },
+          ]
+        : curr.filter((c) => c.task_id !== task.id)
+    )
     try {
-      const nextCompleted = !done
       await api.upsertCheckin({
         task_id: task.id,
         checkin_date: today,
@@ -242,10 +268,20 @@ export default function DashboardScreen() {
           hour_of_day: new Date().getHours(),
         },
       })
-      const updated = await api.listCheckins(today)
-      setCheckins(updated)
-      api.dashboardSummary().then(setSummary).catch(() => {})
+      pendingTogglesRef.current.delete(task.id)
+      // 仅当全部并发勾选落定后再全量校准，避免先返回的请求覆写其他任务的乐观勾选态
+      if (pendingTogglesRef.current.size === 0) {
+        void api.listCheckins(today).then(setCheckins).catch(() => {})
+      }
+      void api.dashboardSummary().then(setSummary).catch(() => {})
     } catch (e: any) {
+      pendingTogglesRef.current.delete(task.id)
+      // 按 task_id 精确回滚，不覆盖并发操作中的其他任务
+      setCheckins((curr) =>
+        done && prevEntry
+          ? [...curr.filter((c) => c.task_id !== task.id), prevEntry]
+          : curr.filter((c) => c.task_id !== task.id)
+      )
       Alert.alert('打卡失败', String(e?.message || e))
     }
   }
