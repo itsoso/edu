@@ -203,7 +203,14 @@ export default function MistakesScreen() {
     // iPhone: tap toggles inline-expand (legacy behavior).
     const expanded = !isTablet && isSelected
     return (
+      <View style={[
+        styles.card,
+        m.mastered ? styles.cardMastered : null,
+        isTablet && isSelected ? styles.cardSelected : null,
+      ]}>
       <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded }}
         onPress={() => {
           if (!isSelected) {
             signals.track('mistake.view_detail', {
@@ -214,11 +221,6 @@ export default function MistakesScreen() {
           }
           setSelectedId(isSelected ? null : m.id)
         }}
-        style={[
-          styles.card,
-          m.mastered ? styles.cardMastered : null,
-          isTablet && isSelected ? styles.cardSelected : null,
-        ]}
       >
         <View style={styles.badgeRow}>
           <View style={styles.subjectBadge}>
@@ -261,6 +263,7 @@ export default function MistakesScreen() {
           </View>
         )}
 
+      </Pressable>
         {expanded && (
           <ExpandedDetail
             mistake={m}
@@ -270,17 +273,15 @@ export default function MistakesScreen() {
             onDelete={() => remove(m.id)}
           />
         )}
-      </Pressable>
+      </View>
     )
   }
 
   const selectedMistake =
     selectedId != null ? mistakes.find((m) => m.id === selectedId) ?? null : null
 
-  const listNode = (
-    <>
-      {/* Filter pills */}
-      <View style={[styles.filterWrap, { paddingHorizontal: hPadding }]}>
+  const filters = (
+      <View style={styles.filterWrap}>
         <Text style={styles.filterLabel}>科目:</Text>
         <View style={styles.pillsRow}>
           <FilterPill
@@ -316,7 +317,10 @@ export default function MistakesScreen() {
           />
         </View>
       </View>
+  )
 
+  const listNode = (
+    <>
       {err ? <Text style={styles.errorText}>{err}</Text> : null}
       {offlineHint ? (
         <View style={styles.offlineBanner}>
@@ -330,6 +334,7 @@ export default function MistakesScreen() {
         <ActivityIndicator style={{ marginTop: 40 }} color={colors.brand} />
       ) : (
         <FlatList
+          removeClippedSubviews={false}
           data={mistakes}
           keyExtractor={(m) => String(m.id)}
           renderItem={renderItem}
@@ -342,11 +347,14 @@ export default function MistakesScreen() {
           refreshing={loading}
           onRefresh={reload}
           ListHeaderComponent={
-            total > 0 ? (
+            <>
+              {filters}
+              {total > 0 ? (
               <Text style={styles.totalText}>
                 共 {total} 道 · 已加载 {mistakes.length}
               </Text>
-            ) : null
+              ) : null}
+            </>
           }
           ListEmptyComponent={
             !loading ? (
@@ -441,11 +449,12 @@ export default function MistakesScreen() {
 
   return (
     <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
-      <View style={[styles.header, { paddingHorizontal: hPadding }]}>
-        <View style={{ flex: 1 }}>
+      <View style={[styles.header, !isTablet && styles.phoneHeader, { paddingHorizontal: hPadding }]}>
+        <View style={isTablet ? { flex: 1 } : undefined}>
           <Text style={styles.title}>错题本</Text>
           <Text style={styles.subtitle}>记录 → 归因 → 重做 → 标记掌握</Text>
         </View>
+        <View style={styles.headerActions}>
         <Pressable
           onPress={() => navigation.navigate('ScanSolve' as never)}
           style={styles.scanSolveButton}
@@ -467,6 +476,7 @@ export default function MistakesScreen() {
         >
           <Text style={styles.addButtonText}>+ 添加</Text>
         </Pressable>
+        </View>
       </View>
 
       {isTablet ? (
@@ -618,15 +628,11 @@ function ExpandedDetail({
   const navigation = useNavigation<any>()
 
   return (
-    <View
-      style={styles.detailBlock}
-      // prevent parent Pressable collapsing when tapping inside
-      onStartShouldSetResponder={() => true}
-    >
+    <View style={styles.detailBlock}>
       {mistake.solution_steps ? (
         <View style={styles.solutionBox}>
           <Text style={styles.solutionLabel}>参考思路</Text>
-          <MathText text={mistake.solution_steps} style={styles.solutionText} />
+          <MathText text={mistake.solution_steps} style={styles.solutionText} markdown />
         </View>
       ) : null}
 
@@ -680,6 +686,8 @@ const styles = StyleSheet.create({
     paddingBottom: 8,
   },
   title: { fontSize: 22, fontWeight: '700', color: colors.slate900 },
+  phoneHeader: { flexDirection: 'column', gap: 12 },
+  headerActions: { flexDirection: 'row', flexWrap: 'wrap', rowGap: 8 },
   subtitle: { fontSize: 13, color: colors.slate500, marginTop: 4 },
   addButton: {
     backgroundColor: colors.brand,
@@ -708,7 +716,6 @@ const styles = StyleSheet.create({
   scanSolveButtonText: { color: '#fff', fontSize: 13, fontWeight: '600' },
 
   filterWrap: {
-    paddingHorizontal: 16,
     paddingBottom: 8,
     gap: 6,
   },

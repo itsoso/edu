@@ -7,6 +7,12 @@ jest.mock('react-native-safe-area-context', () =>
 );
 
 jest.mock('react-native-webview', () => ({ WebView: 'WebView' }));
+jest.mock('react-native-svg', () => ({
+  __esModule: true,
+  default: 'Svg',
+  Svg: 'Svg',
+  Rect: 'Rect',
+}));
 jest.mock('react-native-video', () => 'Video');
 jest.mock('react-native-gifted-charts', () => ({
   BarChart: 'BarChart',

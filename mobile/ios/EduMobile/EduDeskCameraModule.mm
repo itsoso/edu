@@ -1,0 +1,887 @@
+#import "EduDeskCameraModule.h"
+
+#import <AVFoundation/AVFoundation.h>
+#import <CoreImage/CoreImage.h>
+#import <ImageIO/ImageIO.h>
+#import <UIKit/UIKit.h>
+#import <Vision/Vision.h>
+#import <atomic>
+
+static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
+
+@class EduDeskCameraCoordinator;
+
+@interface EduDeskCameraPreviewUIView : UIView
+@property (nonatomic, readonly) AVCaptureVideoPreviewLayer *previewLayer;
+@property (nonatomic, assign) NSInteger rotationDeg;
+@end
+
+@interface EduDeskCameraCoordinator
+    : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate,
+                AVCapturePhotoCaptureDelegate,
+                AVCaptureMetadataOutputObjectsDelegate>
+
++ (instancetype)shared;
+
+@property (nonatomic, readonly) AVCaptureSession *captureSession;
+@property (atomic, copy, nullable) void (^eventSink)(NSDictionary *payload);
+
+- (void)registerPreviewView:(EduDeskCameraPreviewUIView *)view;
+- (void)unregisterPreviewView:(EduDeskCameraPreviewUIView *)view;
+
+- (void)startWithScanQr:(BOOL)scanQr
+             completion:(void (^)(BOOL ok, NSString *_Nullable errorCode))completion;
+- (void)stop;
+- (void)setQrScanEnabled:(BOOL)enabled;
+- (void)setPaused:(BOOL)paused;
+- (void)resetDiffState;
+- (void)applyZoom:(CGFloat)zoom rotationDeg:(NSInteger)rotationDeg;
+- (void)captureStillWithDeskew:(BOOL)deskew
+                       maxEdge:(CGFloat)maxEdge
+                       quality:(CGFloat)quality
+                       resolve:(RCTPromiseResolveBlock)resolve
+                        reject:(RCTPromiseRejectBlock)reject;
+@end
+
+@implementation EduDeskCameraPreviewUIView {
+  AVCaptureVideoPreviewLayer *_previewLayer;
+}
+
+- (AVCaptureVideoPreviewLayer *)previewLayer {
+  return _previewLayer;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+  self = [super initWithFrame:frame];
+  if (self) {
+    self.backgroundColor = [UIColor blackColor];
+    self.clipsToBounds = YES;
+    _previewLayer = [AVCaptureVideoPreviewLayer layer];
+    _previewLayer.videoGravity = AVLayerVideoGravityResizeAspectFill;
+    [self.layer addSublayer:_previewLayer];
+  }
+  return self;
+}
+
+- (void)layoutSubviews {
+  [super layoutSubviews];
+  [self updatePreviewLayerLayout];
+}
+
+- (void)setRotationDeg:(NSInteger)rotationDeg {
+  NSInteger norm = ((rotationDeg % 360) + 360) % 360;
+  _rotationDeg = norm;
+  [self updatePreviewLayerLayout];
+}
+
+- (void)updatePreviewLayerLayout {
+  CGRect b = self.bounds;
+  if (CGRectIsEmpty(b)) return;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  BOOL swapped = (_rotationDeg == 90 || _rotationDeg == 270);
+  _previewLayer.bounds = swapped ? CGRectMake(0, 0, b.size.height, b.size.width)
+                                 : CGRectMake(0, 0, b.size.width, b.size.height);
+  _previewLayer.position = CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b));
+  CGFloat rad = (CGFloat)_rotationDeg * M_PI / 180.0;
+  _previewLayer.affineTransform = CGAffineTransformMakeRotation(rad);
+  [CATransaction commit];
+}
+
+- (void)didMoveToWindow {
+  [super didMoveToWindow];
+  if (self.window) {
+    [[EduDeskCameraCoordinator shared] registerPreviewView:self];
+  } else {
+    [[EduDeskCameraCoordinator shared] unregisterPreviewView:self];
+  }
+}
+
+@end
+
+#pragma mark - Shared Capture Coordinator (Strict sessionQueue Ownership)
+
+@implementation EduDeskCameraCoordinator {
+  dispatch_queue_t _sessionQueue;
+  AVCaptureSession *_captureSession;
+  AVCaptureDevice *_videoDevice;
+  AVCapturePhotoOutput *_photoOutput;
+  AVCaptureVideoDataOutput *_videoOutput;
+  AVCaptureMetadataOutput *_metadataOutput;
+  CIContext *_ciContext;
+  NSHashTable<EduDeskCameraPreviewUIView *> *_previewViews;
+
+  BOOL _configured;
+  BOOL _notificationsRegistered;
+  BOOL _qrScanEnabled;
+  BOOL _sessionPaused;
+  BOOL _sessionHandOccluded;
+  NSInteger _rotationDeg;
+  CGFloat _requestedZoom;
+
+  NSTimeInterval _lastSampleTs;
+  NSTimeInterval _lastQrEmitTs;
+  NSArray<NSNumber *> *_prevGridLuma;
+  NSArray<NSNumber *> *_prevSettledBlocks;
+  NSMutableDictionary<NSNumber *, NSNumber *> *_darkenedBlockTs;
+  NSMutableDictionary<NSNumber *, NSMutableArray<NSNumber *> *> *_eraseHistory;
+  NSInteger _stableSeconds;
+  BOOL _pendingDraftSync;
+
+  RCTPromiseResolveBlock _pendingResolve;
+  RCTPromiseRejectBlock _pendingReject;
+  NSUUID *_pendingPhotoToken;
+  BOOL _pendingDeskew;
+  CGFloat _pendingMaxEdge;
+  CGFloat _pendingQuality;
+}
+
++ (instancetype)shared {
+  static EduDeskCameraCoordinator *inst = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    inst = [[EduDeskCameraCoordinator alloc] init];
+  });
+  return inst;
+}
+
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    _sessionQueue = dispatch_queue_create("life.executor.edu.desk.camera", DISPATCH_QUEUE_SERIAL);
+    _captureSession = [[AVCaptureSession alloc] init];
+    _photoOutput = [[AVCapturePhotoOutput alloc] init];
+    _videoOutput = [[AVCaptureVideoDataOutput alloc] init];
+    _metadataOutput = [[AVCaptureMetadataOutput alloc] init];
+    _ciContext = [CIContext contextWithOptions:nil];
+    _previewViews = [NSHashTable weakObjectsHashTable];
+    _darkenedBlockTs = [NSMutableDictionary dictionary];
+    _eraseHistory = [NSMutableDictionary dictionary];
+    _requestedZoom = 1.0;
+    _rotationDeg = 0;
+  }
+  return self;
+}
+
+- (AVCaptureSession *)captureSession {
+  return _captureSession;
+}
+
+- (void)registerPreviewView:(EduDeskCameraPreviewUIView *)view {
+  __weak EduDeskCameraPreviewUIView *weakView = view;
+  dispatch_async(_sessionQueue, ^{
+    NSInteger rot = self->_rotationDeg;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      EduDeskCameraPreviewUIView *strongView = weakView;
+      if (!strongView) return;
+      strongView.previewLayer.session = self->_captureSession;
+      strongView.rotationDeg = rot;
+      [self->_previewViews addObject:strongView];
+    });
+  });
+}
+
+- (void)unregisterPreviewView:(EduDeskCameraPreviewUIView *)view {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [self->_previewViews removeObject:view];
+    if (view.previewLayer.session == self->_captureSession) {
+      view.previewLayer.session = nil;
+    }
+  });
+}
+
+- (void)emitEvent:(NSDictionary *)payload {
+  void (^sink)(NSDictionary *) = self.eventSink;
+  if (sink) {
+    sink(payload);
+  }
+}
+
+- (void)resetDiffStateOnQueue {
+  _prevGridLuma = nil;
+  _prevSettledBlocks = nil;
+  [_darkenedBlockTs removeAllObjects];
+  [_eraseHistory removeAllObjects];
+  _stableSeconds = 0;
+  _pendingDraftSync = NO;
+  _sessionHandOccluded = NO;
+}
+
+- (void)cancelPendingPhotoOnQueueWithCode:(NSString *)code message:(NSString *)msg {
+  if (_pendingReject) {
+    RCTPromiseRejectBlock reject = _pendingReject;
+    _pendingResolve = nil;
+    _pendingReject = nil;
+    _pendingPhotoToken = nil;
+    reject(code, msg, nil);
+  }
+}
+
+- (void)applyThermalThrottleOnQueue:(AVCaptureDevice *)device {
+  if (!device) return;
+  BOOL supports10fps = NO;
+  for (AVFrameRateRange *range in device.activeFormat.videoSupportedFrameRateRanges) {
+    if (range.minFrameRate <= 10.0 && range.maxFrameRate >= 10.0) {
+      supports10fps = YES;
+      break;
+    }
+  }
+  if (!supports10fps) return;
+  NSError *lockErr = nil;
+  if ([device lockForConfiguration:&lockErr]) {
+    device.activeVideoMinFrameDuration = CMTimeMake(1, 10);
+    [device unlockForConfiguration];
+  }
+}
+
+- (void)applyZoomOnQueue:(CGFloat)zoom {
+  _requestedZoom = MAX(1.0, MIN(3.0, zoom));
+  if (!_videoDevice) return;
+  CGFloat maxZ = MIN(4.0, _videoDevice.activeFormat.videoMaxZoomFactor);
+  CGFloat minZ = 1.0;
+  if (@available(iOS 11.0, *)) {
+    minZ = MAX(1.0, _videoDevice.minAvailableVideoZoomFactor);
+  }
+  CGFloat clamped = MAX(minZ, MIN(maxZ, _requestedZoom));
+  NSError *err = nil;
+  if ([_videoDevice lockForConfiguration:&err]) {
+    _videoDevice.videoZoomFactor = clamped;
+    [_videoDevice unlockForConfiguration];
+  }
+}
+
+- (void)configureSessionIfNeededOnQueue:(void (^)(BOOL ok, NSString *_Nullable err))completion {
+  if (_configured) {
+    completion(YES, nil);
+    return;
+  }
+
+  AVCaptureDevice *device =
+      [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+                                         mediaType:AVMediaTypeVideo
+                                          position:AVCaptureDevicePositionBack];
+  if (!device) {
+    device = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+  }
+  if (!device) {
+    completion(NO, @"camera_unavailable");
+    return;
+  }
+
+  NSError *inputErr = nil;
+  AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:device error:&inputErr];
+  if (!input || inputErr) {
+    completion(NO, @"camera_input_failed");
+    return;
+  }
+
+  [_captureSession beginConfiguration];
+  if ([_captureSession canSetSessionPreset:AVCaptureSessionPresetPhoto]) {
+    _captureSession.sessionPreset = AVCaptureSessionPresetPhoto;
+  }
+  if ([_captureSession canAddInput:input]) {
+    [_captureSession addInput:input];
+    _videoDevice = device;
+  } else {
+    [_captureSession commitConfiguration];
+    completion(NO, @"camera_add_input_failed");
+    return;
+  }
+
+  if ([_captureSession canAddOutput:_photoOutput]) {
+    [_captureSession addOutput:_photoOutput];
+    AVCaptureConnection *photoConn = [_photoOutput connectionWithMediaType:AVMediaTypeVideo];
+    if (photoConn && photoConn.isVideoOrientationSupported) {
+      photoConn.videoOrientation = AVCaptureVideoOrientationPortrait;
+    }
+  }
+
+  _videoOutput.alwaysDiscardsLateVideoFrames = YES;
+  _videoOutput.videoSettings = @{
+    (NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA)
+  };
+  [_videoOutput setSampleBufferDelegate:self queue:_sessionQueue];
+  if ([_captureSession canAddOutput:_videoOutput]) {
+    [_captureSession addOutput:_videoOutput];
+  }
+
+  if ([_captureSession canAddOutput:_metadataOutput]) {
+    [_captureSession addOutput:_metadataOutput];
+    [_metadataOutput setMetadataObjectsDelegate:self queue:_sessionQueue];
+    if ([_metadataOutput.availableMetadataObjectTypes containsObject:AVMetadataObjectTypeQRCode]) {
+      _metadataOutput.metadataObjectTypes = _qrScanEnabled ? @[ AVMetadataObjectTypeQRCode ] : @[];
+    }
+  }
+
+  [_captureSession commitConfiguration];
+  [self applyThermalThrottleOnQueue:_videoDevice];
+  [self applyZoomOnQueue:_requestedZoom];
+  _configured = YES;
+
+  if (!_notificationsRegistered) {
+    _notificationsRegistered = YES;
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleSessionInterrupted:)
+                                                 name:AVCaptureSessionWasInterruptedNotification
+                                               object:_captureSession];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleSessionInterruptionEnded:)
+                                                 name:AVCaptureSessionInterruptionEndedNotification
+                                               object:_captureSession];
+  }
+
+  completion(YES, nil);
+}
+
+- (void)startWithScanQr:(BOOL)scanQr
+             completion:(void (^)(BOOL ok, NSString *_Nullable errorCode))completion {
+  AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+  if (status == AVAuthorizationStatusDenied || status == AVAuthorizationStatusRestricted) {
+    completion(NO, @"camera_permission_denied");
+    return;
+  }
+
+  void (^launchBlock)(void) = ^{
+    dispatch_async(self->_sessionQueue, ^{
+      self->_qrScanEnabled = scanQr;
+      self->_sessionPaused = NO;
+      [self resetDiffStateOnQueue];
+      [self configureSessionIfNeededOnQueue:^(BOOL ok, NSString *_Nullable err) {
+        if (!ok) {
+          completion(NO, err);
+          return;
+        }
+        if ([self->_metadataOutput.availableMetadataObjectTypes
+                containsObject:AVMetadataObjectTypeQRCode]) {
+          self->_metadataOutput.metadataObjectTypes =
+              self->_qrScanEnabled ? @[ AVMetadataObjectTypeQRCode ] : @[];
+        }
+        if (!self->_captureSession.isRunning) {
+          [self->_captureSession startRunning];
+        }
+        completion(YES, nil);
+      }];
+    });
+  };
+
+  if (status == AVAuthorizationStatusNotDetermined) {
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
+                             completionHandler:^(BOOL granted) {
+                               if (granted) {
+                                 launchBlock();
+                               } else {
+                                 completion(NO, @"camera_permission_denied");
+                               }
+                             }];
+  } else {
+    launchBlock();
+  }
+}
+
+- (void)stop {
+  dispatch_async(_sessionQueue, ^{
+    self->_qrScanEnabled = NO;
+    self->_sessionPaused = YES;
+    [self cancelPendingPhotoOnQueueWithCode:@"camera_stopped" message:@"Camera stopped"];
+    [self resetDiffStateOnQueue];
+    if (self->_captureSession.isRunning) {
+      [self->_captureSession stopRunning];
+    }
+  });
+}
+
+- (void)setQrScanEnabled:(BOOL)enabled {
+  dispatch_async(_sessionQueue, ^{
+    self->_qrScanEnabled = enabled;
+    if (self->_configured &&
+        [self->_metadataOutput.availableMetadataObjectTypes
+            containsObject:AVMetadataObjectTypeQRCode]) {
+      self->_metadataOutput.metadataObjectTypes =
+          enabled ? @[ AVMetadataObjectTypeQRCode ] : @[];
+    }
+  });
+}
+
+- (void)setPaused:(BOOL)paused {
+  dispatch_async(_sessionQueue, ^{
+    self->_sessionPaused = paused;
+    if (paused) {
+      [self resetDiffStateOnQueue];
+    }
+  });
+}
+
+- (void)resetDiffState {
+  dispatch_async(_sessionQueue, ^{
+    [self resetDiffStateOnQueue];
+  });
+}
+
+- (void)applyZoom:(CGFloat)zoom rotationDeg:(NSInteger)rotationDeg {
+  NSInteger norm = ((rotationDeg % 360) + 360) % 360;
+  dispatch_async(_sessionQueue, ^{
+    BOOL changed = (fabs(zoom - self->_requestedZoom) > 0.01) || (norm != self->_rotationDeg);
+    self->_rotationDeg = norm;
+    [self applyZoomOnQueue:zoom];
+    if (changed) {
+      [self resetDiffStateOnQueue];
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      for (EduDeskCameraPreviewUIView *v in self->_previewViews) {
+        v.rotationDeg = norm;
+      }
+    });
+  });
+}
+
+- (void)handleSessionInterrupted:(NSNotification *)note {
+  dispatch_async(_sessionQueue, ^{
+    [self cancelPendingPhotoOnQueueWithCode:@"camera_interrupted" message:@"Camera interrupted"];
+    [self emitEvent:@{@"type" : @"interrupted"}];
+  });
+}
+
+- (void)handleSessionInterruptionEnded:(NSNotification *)note {
+  dispatch_async(_sessionQueue, ^{
+    [self emitEvent:@{@"type" : @"visible"}];
+  });
+}
+
+- (void)captureStillWithDeskew:(BOOL)deskew
+                       maxEdge:(CGFloat)maxEdge
+                       quality:(CGFloat)quality
+                       resolve:(RCTPromiseResolveBlock)resolve
+                        reject:(RCTPromiseRejectBlock)reject {
+  dispatch_async(_sessionQueue, ^{
+    if (!self->_captureSession.isRunning) {
+      reject(@"camera_not_running", @"Camera session is not running", nil);
+      return;
+    }
+    if (self->_pendingResolve != nil) {
+      reject(@"camera_busy", @"Another capture is already in progress", nil);
+      return;
+    }
+
+    NSUUID *token = [NSUUID UUID];
+    self->_pendingResolve = resolve;
+    self->_pendingReject = reject;
+    self->_pendingPhotoToken = token;
+    self->_pendingDeskew = deskew;
+    self->_pendingMaxEdge = maxEdge > 0 ? maxEdge : 1600.0;
+    self->_pendingQuality = quality > 0.1 && quality <= 1.0 ? quality : 0.84;
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
+                   self->_sessionQueue, ^{
+                     if (self->_pendingPhotoToken && [self->_pendingPhotoToken isEqual:token]) {
+                       [self cancelPendingPhotoOnQueueWithCode:@"capture_timeout"
+                                                       message:@"Photo capture timed out"];
+                     }
+                   });
+
+    AVCaptureConnection *photoConn = [self->_photoOutput connectionWithMediaType:AVMediaTypeVideo];
+    if (photoConn && photoConn.isVideoOrientationSupported) {
+      photoConn.videoOrientation = AVCaptureVideoOrientationPortrait;
+    }
+    AVCapturePhotoSettings *settings =
+        [AVCapturePhotoSettings photoSettingsWithFormat:@{AVVideoCodecKey : AVVideoCodecTypeJPEG}];
+    [self->_photoOutput capturePhotoWithSettings:settings delegate:self];
+  });
+}
+
+#pragma mark - Image Transform & Apple Vision Document Deskew
+
+- (CIImage *)applyExtraRotation:(NSInteger)deg toImage:(CIImage *)img {
+  if (deg == 90) {
+    return [img imageByApplyingOrientation:kCGImagePropertyOrientationRight];
+  } else if (deg == 180) {
+    return [img imageByApplyingOrientation:kCGImagePropertyOrientationDown];
+  } else if (deg == 270) {
+    return [img imageByApplyingOrientation:kCGImagePropertyOrientationLeft];
+  }
+  return img;
+}
+
+- (CIImage *)deskewPaperIfDetected:(CIImage *)ciImg {
+  VNDetectDocumentSegmentationRequest *req = [[VNDetectDocumentSegmentationRequest alloc] init];
+  VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCIImage:ciImg options:@{}];
+  NSError *err = nil;
+  if (![handler performRequests:@[ req ] error:&err]) {
+    return ciImg;
+  }
+  VNRectangleObservation *obs = req.results.firstObject;
+  if (!obs || obs.confidence < 0.72f) {
+    return ciImg;
+  }
+  CGRect ext = ciImg.extent;
+  CIVector *tl = [CIVector vectorWithX:ext.origin.x + obs.topLeft.x * ext.size.width
+                                     Y:ext.origin.y + obs.topLeft.y * ext.size.height];
+  CIVector *tr = [CIVector vectorWithX:ext.origin.x + obs.topRight.x * ext.size.width
+                                     Y:ext.origin.y + obs.topRight.y * ext.size.height];
+  CIVector *bl = [CIVector vectorWithX:ext.origin.x + obs.bottomLeft.x * ext.size.width
+                                     Y:ext.origin.y + obs.bottomLeft.y * ext.size.height];
+  CIVector *br = [CIVector vectorWithX:ext.origin.x + obs.bottomRight.x * ext.size.width
+                                     Y:ext.origin.y + obs.bottomRight.y * ext.size.height];
+  return [ciImg imageByApplyingFilter:@"CIPerspectiveCorrection"
+                  withInputParameters:@{
+                    @"inputTopLeft" : tl,
+                    @"inputTopRight" : tr,
+                    @"inputBottomLeft" : bl,
+                    @"inputBottomRight" : br,
+                  }];
+}
+
+- (NSData *)processCapturedJPEG:(NSData *)rawData
+                       rotation:(NSInteger)rotationDeg
+                         deskew:(BOOL)deskew
+                        maxEdge:(CGFloat)maxEdge
+                        quality:(CGFloat)quality {
+  CIImage *ci = [CIImage imageWithData:rawData options:@{kCIImageApplyOrientationProperty : @YES}];
+  if (!ci) return rawData;
+  ci = [self applyExtraRotation:rotationDeg toImage:ci];
+  if (deskew) {
+    ci = [self deskewPaperIfDetected:ci];
+  }
+  CGRect ext = ci.extent;
+  CGFloat longEdge = MAX(ext.size.width, ext.size.height);
+  if (longEdge > maxEdge && longEdge > 1.0) {
+    CGFloat scale = maxEdge / longEdge;
+    ci = [ci imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+  }
+  CGImageRef cgImg = [_ciContext createCGImage:ci fromRect:ci.extent];
+  if (!cgImg) return rawData;
+  UIImage *uiImg = [UIImage imageWithCGImage:cgImg];
+  CGImageRelease(cgImg);
+  NSData *jpeg = UIImageJPEGRepresentation(uiImg, quality);
+  return jpeg ?: rawData;
+}
+
+#pragma mark - AVCapturePhotoCaptureDelegate
+
+- (void)photoOutput:(AVCapturePhotoOutput *)output
+    didFinishProcessingPhoto:(AVCapturePhoto *)photo
+                       error:(NSError *)error {
+  NSData *rawData = (error == nil) ? [photo fileDataRepresentation] : nil;
+  dispatch_async(_sessionQueue, ^{
+    if (!self->_pendingResolve) return;
+    RCTPromiseResolveBlock resolve = self->_pendingResolve;
+    RCTPromiseRejectBlock reject = self->_pendingReject;
+    BOOL deskew = self->_pendingDeskew;
+    CGFloat maxEdge = self->_pendingMaxEdge;
+    CGFloat quality = self->_pendingQuality;
+    NSInteger rot = self->_rotationDeg;
+    self->_pendingResolve = nil;
+    self->_pendingReject = nil;
+    self->_pendingPhotoToken = nil;
+
+    if (!rawData) {
+      reject(@"capture_failed", error.localizedDescription ?: @"No photo data", error);
+      return;
+    }
+    NSData *processed = [self processCapturedJPEG:rawData
+                                         rotation:rot
+                                           deskew:deskew
+                                          maxEdge:maxEdge
+                                          quality:quality];
+    NSString *b64 = [processed base64EncodedStringWithOptions:0];
+    resolve([NSString stringWithFormat:@"data:image/jpeg;base64,%@", b64]);
+  });
+}
+
+#pragma mark - AVCaptureMetadataOutputObjectsDelegate (Built-in QR Pairing Scanner)
+
+- (void)metadataOutput:(AVCaptureMetadataOutput *)output
+    didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)metadataObjects
+              fromConnection:(AVCaptureConnection *)connection {
+  if (!_qrScanEnabled) return;
+  NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+  if (now - _lastQrEmitTs < 1.5) return;
+
+  for (AVMetadataObject *obj in metadataObjects) {
+    if (![obj isKindOfClass:[AVMetadataMachineReadableCodeObject class]]) continue;
+    NSString *val = ((AVMetadataMachineReadableCodeObject *)obj).stringValue;
+    if (!val.length) continue;
+
+    NSString *code = nil;
+    NSURLComponents *comps = [NSURLComponents componentsWithString:val];
+    if (comps) {
+      for (NSURLQueryItem *item in comps.queryItems) {
+        if ([item.name isEqualToString:@"code"] && item.value.length >= 4) {
+          code = [item.value uppercaseString];
+          break;
+        }
+      }
+    }
+    if (!code) {
+      NSString *trimmed =
+          [[val stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+              uppercaseString];
+      if (trimmed.length >= 4 && trimmed.length <= 10) {
+        code = trimmed;
+      }
+    }
+    if (code.length >= 4) {
+      _lastQrEmitTs = now;
+      [self emitEvent:@{@"type" : @"qr_detected", @"code" : code}];
+      break;
+    }
+  }
+}
+
+#pragma mark - 1fps Local Neural Engine Hand Pose & 6x4 Repeated-Erase Detector
+
+- (NSArray<NSNumber *> *)computeLowResGrid:(CVPixelBufferRef)pixelBuffer {
+  CIImage *ci = [CIImage imageWithCVPixelBuffer:pixelBuffer];
+  CGFloat w = MAX(1.0, ci.extent.size.width);
+  CGFloat h = MAX(1.0, ci.extent.size.height);
+  CIImage *scaled =
+      [ci imageByApplyingTransform:CGAffineTransformMakeScale(48.0 / w, 36.0 / h)];
+  uint8_t bytes[48 * 36 * 4];
+  CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+  [_ciContext render:scaled
+            toBitmap:bytes
+            rowBytes:48 * 4
+              bounds:CGRectMake(0, 0, 48, 36)
+              format:kCIFormatRGBA8
+          colorSpace:cs];
+  CGColorSpaceRelease(cs);
+
+  NSMutableArray<NSNumber *> *grid = [NSMutableArray arrayWithCapacity:48 * 36];
+  for (int i = 0; i < 48 * 36; i++) {
+    int b = i * 4;
+    float luma = 0.299f * bytes[b] + 0.587f * bytes[b + 1] + 0.114f * bytes[b + 2];
+    [grid addObject:@(luma)];
+  }
+  return grid;
+}
+
+- (BOOL)detectRepeatedEraseWithGrid:(NSArray<NSNumber *> *)grid now:(NSTimeInterval)now {
+  const int cols = 6, rows = 4;
+  float sums[24] = {0};
+  int counts[24] = {0};
+  for (int y = 0; y < 36; y++) {
+    int by = MIN(rows - 1, (y * rows) / 36);
+    for (int x = 0; x < 48; x++) {
+      int bx = MIN(cols - 1, (x * cols) / 48);
+      int idx = by * cols + bx;
+      sums[idx] += grid[y * 48 + x].floatValue;
+      counts[idx] += 1;
+    }
+  }
+  NSMutableArray<NSNumber *> *curBlocks = [NSMutableArray arrayWithCapacity:24];
+  for (int i = 0; i < 24; i++) {
+    [curBlocks addObject:@(counts[i] > 0 ? sums[i] / counts[i] : 0.0f)];
+  }
+  NSArray<NSNumber *> *prev = _prevSettledBlocks;
+  _prevSettledBlocks = curBlocks;
+  if (!prev || prev.count != 24) return NO;
+
+  float deltas[24];
+  float deltaSum = 0.0f;
+  for (int i = 0; i < 24; i++) {
+    deltas[i] = curBlocks[i].floatValue - prev[i].floatValue;
+    deltaSum += deltas[i];
+  }
+  float globalShift = deltaSum / 24.0f;
+  int localized = 0;
+  for (int i = 0; i < 24; i++) {
+    if (fabsf(deltas[i] - globalShift) > 6.0f) localized++;
+  }
+  if (localized < 1 || localized > 6) return NO;
+
+  BOOL repeated = NO;
+  for (int i = 0; i < 24; i++) {
+    float adj = deltas[i] - globalShift;
+    NSNumber *key = @(i);
+    if (adj < -6.0f) {
+      _darkenedBlockTs[key] = @(now);
+    } else if (adj > 6.0f && _darkenedBlockTs[key]) {
+      NSTimeInterval lastDark = _darkenedBlockTs[key].doubleValue;
+      if (now - lastDark < 120.0) {
+        NSMutableArray<NSNumber *> *hist = _eraseHistory[key] ?: [NSMutableArray array];
+        NSMutableArray<NSNumber *> *recent = [NSMutableArray array];
+        for (NSNumber *ts in hist) {
+          if (now - ts.doubleValue < 120.0) [recent addObject:ts];
+        }
+        [recent addObject:@(now)];
+        _eraseHistory[key] = recent;
+        if (recent.count >= 2) repeated = YES;
+      }
+    }
+  }
+  return repeated;
+}
+
+- (void)captureOutput:(AVCaptureOutput *)output
+    didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+           fromConnection:(AVCaptureConnection *)connection {
+  NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+  if (now - _lastSampleTs < 1.0) return;
+  _lastSampleTs = now;
+
+  if (_sessionPaused || _qrScanEnabled) return;
+  CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
+  if (!pixelBuffer) return;
+
+  // 1. Apple Vision Neural Engine 手部遮挡检测
+  VNDetectHumanHandPoseRequest *handReq = [[VNDetectHumanHandPoseRequest alloc] init];
+  handReq.maximumHandCount = 2;
+  VNImageRequestHandler *handler =
+      [[VNImageRequestHandler alloc] initWithCVPixelBuffer:pixelBuffer
+                                               orientation:kCGImagePropertyOrientationRight
+                                                   options:@{}];
+  NSError *handErr = nil;
+  [handler performRequests:@[ handReq ] error:&handErr];
+  BOOL handVisible = (handReq.results.count > 0);
+
+  if (handVisible) {
+    _stableSeconds = 0;
+    _pendingDraftSync = YES;
+    if (!_sessionHandOccluded) {
+      _sessionHandOccluded = YES;
+      [self emitEvent:@{@"type" : @"hand_occluded"}];
+    }
+    return;
+  }
+
+  // 2. 低分辨率帧差 + 局部反复擦改检测
+  NSArray<NSNumber *> *grid = [self computeLowResGrid:pixelBuffer];
+  if (_prevGridLuma && _prevGridLuma.count == grid.count) {
+    int changed = 0;
+    for (NSUInteger i = 0; i < grid.count; i++) {
+      if (fabsf(grid[i].floatValue - _prevGridLuma[i].floatValue) > 18.0f) {
+        changed++;
+      }
+    }
+    float ratio = (float)changed / (float)grid.count;
+    // ratio > 0.015f covers both writing strokes and larger motion/page turns
+    if (ratio > 0.015f) {
+      _stableSeconds = 0;
+      _pendingDraftSync = YES;
+    } else {
+      _stableSeconds += 1;
+      if (_sessionHandOccluded && _stableSeconds >= 2) {
+        _sessionHandOccluded = NO;
+        [self emitEvent:@{@"type" : @"visible"}];
+      }
+      if (_pendingDraftSync && _stableSeconds >= 2) {
+        _pendingDraftSync = NO;
+        BOOL isErase = [self detectRepeatedEraseWithGrid:grid now:now];
+        [self emitEvent:@{@"type" : isErase ? @"repeated_erase" : @"settled_stroke"}];
+      }
+    }
+  }
+  _prevGridLuma = grid;
+}
+
+@end
+
+#pragma mark - React Native EventEmitter Module
+
+@implementation EduDeskCameraModule {
+  std::atomic<bool> _hasListeners;
+}
+
+RCT_EXPORT_MODULE(EduDeskCameraModule)
+
++ (BOOL)requiresMainQueueSetup {
+  return NO;
+}
+
+- (NSArray<NSString *> *)supportedEvents {
+  return @[ kDeskCameraEventName ];
+}
+
+- (void)startObserving {
+  _hasListeners.store(true);
+  __weak EduDeskCameraModule *weakSelf = self;
+  [EduDeskCameraCoordinator shared].eventSink = ^(NSDictionary *payload) {
+    EduDeskCameraModule *strongSelf = weakSelf;
+    if (strongSelf && strongSelf->_hasListeners.load()) {
+      [strongSelf sendEventWithName:kDeskCameraEventName body:payload];
+    }
+  };
+}
+
+- (void)stopObserving {
+  _hasListeners.store(false);
+  [EduDeskCameraCoordinator shared].eventSink = nil;
+}
+
+- (void)invalidate {
+  _hasListeners.store(false);
+  [EduDeskCameraCoordinator shared].eventSink = nil;
+  [super invalidate];
+}
+
+RCT_EXPORT_METHOD(setIdleTimerDisabled:(BOOL)disabled) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [UIApplication sharedApplication].idleTimerDisabled = disabled;
+  });
+}
+
+RCT_EXPORT_METHOD(startCamera:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+  BOOL scanQr = [options[@"scanQr"] boolValue];
+  [[EduDeskCameraCoordinator shared] startWithScanQr:scanQr
+                                          completion:^(BOOL ok, NSString *_Nullable errCode) {
+                                            if (ok) {
+                                              resolve(@YES);
+                                            } else {
+                                              reject(errCode ?: @"camera_start_failed",
+                                                     @"Failed to start native desk camera",
+                                                     nil);
+                                            }
+                                          }];
+}
+
+RCT_EXPORT_METHOD(stopCamera) {
+  [[EduDeskCameraCoordinator shared] stop];
+}
+
+RCT_EXPORT_METHOD(setQrScanEnabled:(BOOL)enabled) {
+  [[EduDeskCameraCoordinator shared] setQrScanEnabled:enabled];
+}
+
+RCT_EXPORT_METHOD(setPaused:(BOOL)paused) {
+  [[EduDeskCameraCoordinator shared] setPaused:paused];
+}
+
+RCT_EXPORT_METHOD(resetDiffState) {
+  [[EduDeskCameraCoordinator shared] resetDiffState];
+}
+
+RCT_EXPORT_METHOD(setCameraConfig:(NSDictionary *)config) {
+  CGFloat zoom = config[@"zoom"] ? [config[@"zoom"] doubleValue] : 1.0;
+  NSInteger rotation = config[@"rotation"] ? [config[@"rotation"] integerValue] : 0;
+  [[EduDeskCameraCoordinator shared] applyZoom:zoom rotationDeg:rotation];
+}
+
+RCT_EXPORT_METHOD(captureStillJpeg:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+  BOOL deskew = options[@"deskew"] != nil ? [options[@"deskew"] boolValue] : YES;
+  CGFloat maxEdge = options[@"maxEdge"] ? [options[@"maxEdge"] doubleValue] : 1600.0;
+  CGFloat quality = options[@"quality"] ? [options[@"quality"] doubleValue] : 0.84;
+  [[EduDeskCameraCoordinator shared] captureStillWithDeskew:deskew
+                                                    maxEdge:maxEdge
+                                                    quality:quality
+                                                    resolve:resolve
+                                                     reject:reject];
+}
+
+@end
+
+#pragma mark - React Native Native Preview ViewManager
+
+@implementation EduDeskCameraViewManager
+
+RCT_EXPORT_MODULE(EduDeskCameraView)
+
+- (UIView *)view {
+  EduDeskCameraPreviewUIView *view = [[EduDeskCameraPreviewUIView alloc] initWithFrame:CGRectZero];
+  [[EduDeskCameraCoordinator shared] registerPreviewView:view];
+  return view;
+}
+
+@end

@@ -14,6 +14,8 @@ import { useResponsive } from '../lib/responsive'
 type NavProp = NativeStackNavigationProp<Record<string, undefined>>
 
 const ITEMS: { route: string; icon: string; title: string; desc: string }[] = [
+  { route: 'Desk', icon: '🖋️', title: '下一笔', desc: '初三数学纸笔双屏陪练 (iPad 副屏)' },
+  { route: 'DeskCamera', icon: '📷', title: '下一笔观察眼', desc: 'iPhone 俯拍采集端 (Vision 10fps)' },
   { route: 'Assignments', icon: '📋', title: '任务', desc: '家长布置 / 学生待办' },
   { route: 'Plan', icon: '📅', title: '周计划', desc: '编辑本周任务 / 跳过 / 替换' },
   { route: 'Schedule', icon: '🗓️', title: '课程日历', desc: '周末接送安排 · 潘立言 / 潘友闻' },

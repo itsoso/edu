@@ -1,0 +1,249 @@
+import { describe, it, expect, jest, beforeEach } from '@jest/globals'
+import React from 'react'
+import renderer, { act } from 'react-test-renderer'
+import DeskScreen from '../src/screens/DeskScreen'
+import DeskCameraScreen from '../src/screens/DeskCameraScreen'
+import { api } from '../src/lib/api'
+
+const mockUseAuth = jest.fn()
+jest.mock('../src/lib/auth', () => ({
+  useAuth: () => mockUseAuth(),
+}))
+
+function findByText(root: renderer.ReactTestInstance, text: string) {
+  return root.findAll((node) => {
+    if (String(node.type) !== 'Text') return false
+    const children = node.props?.children
+    if (typeof children === 'string') return children.includes(text)
+    if (Array.isArray(children)) return children.join('').includes(text)
+    return false
+  })
+}
+
+function findPressableWithText(root: renderer.ReactTestInstance, text: string) {
+  return root.find((node) => {
+    if (typeof node.props?.onPress !== 'function') return false
+    return findByText(node, text).length > 0
+  })
+}
+
+async function flushPromises() {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 0))
+  })
+}
+
+describe('EduMobile 原生下一笔双屏', () => {
+  beforeEach(() => {
+    jest.restoreAllMocks()
+    mockUseAuth.mockReturnValue({
+      user: { id: 1, username: 'liyan', display_name: '立言', role: 'student', stage: '初三' },
+    })
+  })
+
+  it('家长账号在原生 App 访问 DeskScreen 时展示隐私边界拦截', async () => {
+    mockUseAuth.mockReturnValue({
+      user: { id: 2, username: 'dad', display_name: '爸爸', role: 'parent', student_id: 1 },
+    })
+    let tree!: renderer.ReactTestRenderer
+    await act(async () => {
+      tree = renderer.create(<DeskScreen navigation={{ goBack: jest.fn() }} />)
+    })
+    expect(findByText(tree.root, '「下一笔」仅限学生本人使用').length).toBeGreaterThan(0)
+    await act(async () => {
+      tree.unmount()
+    })
+  })
+
+  it('学生原生端自动续接会话并支持远程取景校准与远程变焦', async () => {
+    jest.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen4-max',
+      solver_configured: true,
+      solver_model: 'qwen4-max',
+      hint_model: 'qwen4-max',
+      solver_protocol: 'openai',
+    })
+    jest.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    jest.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+    })
+
+    const activeSess = {
+      session_id: 'desk_native_1',
+      experiment_mode: 'B_vision' as const,
+      sleep_guard_enabled: true,
+      sleep_guard_hour: 22,
+      sleep_guard_active: false,
+      pair_code: null,
+      pair_code_expires_in: 0,
+      camera_connected: true,
+      camera_client: 'ios-app',
+      camera_settings: { zoom: 1 as const, rotation: 0 as const, dim_screen: false },
+      has_preview_frame: true,
+      preview_revision: 1,
+      paused: false,
+      occluded: false,
+      ended: false,
+      problem: null,
+    }
+    jest.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: activeSess })
+    const cmdSpy = jest.spyOn(api, 'sendDeskCameraCommand').mockResolvedValue({
+      ok: true,
+      command: { id: 'cmd_1', action: 'capture_preview', ts: 1000 },
+    })
+    const settingsSpy = jest.spyOn(api, 'updateDeskCameraSettings').mockResolvedValue({
+      ...activeSess,
+      camera_settings: { zoom: 1.5, rotation: 0, dim_screen: false },
+    })
+
+    let tree!: renderer.ReactTestRenderer
+    await act(async () => {
+      tree = renderer.create(<DeskScreen navigation={{ goBack: jest.fn() }} />)
+    })
+    await flushPromises()
+
+    expect(findByText(tree.root, '🔭 看一眼取景').length).toBeGreaterThan(0)
+
+    await act(async () => {
+      findPressableWithText(tree.root, '🔭 看一眼取景').props.onPress()
+    })
+    expect(cmdSpy).toHaveBeenCalledWith('desk_native_1', 'capture_preview')
+
+    await act(async () => {
+      findPressableWithText(tree.root, '1.5×').props.onPress()
+    })
+    expect(settingsSpy).toHaveBeenCalledWith('desk_native_1', { zoom: 1.5, trigger_preview: true })
+
+    await act(async () => {
+      tree.unmount()
+    })
+  })
+
+  it('原生 iPhone 观察眼支持免登输入 6 位码配对', async () => {
+    const pairSpy = jest.spyOn(api, 'pairDeskCamera').mockResolvedValue({
+      session_id: 'desk_cam_1',
+      camera_token: 'tok_abc',
+      experiment_mode: 'B_vision',
+      problem: null,
+    })
+
+    let tree!: renderer.ReactTestRenderer
+    await act(async () => {
+      tree = renderer.create(<DeskCameraScreen navigation={{ goBack: jest.fn() }} />)
+    })
+    await flushPromises()
+
+    const input = tree.root.findByProps({ placeholder: '输入 6 位配对码' })
+    await act(async () => {
+      input.props.onChangeText('ABC234')
+    })
+    await act(async () => {
+      findPressableWithText(tree.root, '配对').props.onPress()
+    })
+    await flushPromises()
+
+    expect(pairSpy).toHaveBeenCalledWith('ABC234', 'ios-app')
+
+    await act(async () => {
+      tree.unmount()
+    })
+  })
+
+  it('iPad 横屏 / iPhone Duo 展开态做题中展示常驻对照图与题中远程变焦', async () => {
+    const RN = require('react-native')
+    jest.spyOn(RN, 'useWindowDimensions').mockReturnValue({
+      width: 1194,
+      height: 834,
+      scale: 2,
+      fontScale: 1,
+    })
+    jest.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen4-max',
+      solver_configured: true,
+      solver_model: 'qwen4-max',
+      hint_model: 'qwen4-max',
+      solver_protocol: 'openai',
+    })
+    jest.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    jest.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+    })
+    const activeProbSess = {
+      session_id: 'desk_ipad_split',
+      experiment_mode: 'B_vision' as const,
+      sleep_guard_enabled: true,
+      sleep_guard_hour: 22,
+      sleep_guard_active: false,
+      pair_code: null,
+      pair_code_expires_in: 0,
+      camera_connected: true,
+      camera_client: 'ios-app',
+      camera_settings: { zoom: 1 as const, rotation: 0 as const, dim_screen: false },
+      has_preview_frame: true,
+      preview_revision: 2,
+      paused: false,
+      occluded: false,
+      ended: false,
+      problem: {
+        problem_id: 'p_22',
+        label: '第 22 题',
+        preset: 'standard' as const,
+        early_min: 4,
+        late_min: 10,
+        effective_late_min: 10,
+        elapsed_sec: 90,
+        hints_used: 0,
+        max_hints: 2,
+        hints_given: [],
+        misread_count: 0,
+        has_clean_frame: true,
+        draft_frame_count: 1,
+        draft_revision: 1,
+        draft_analysis_warm: false,
+        blueprint_status: 'ready' as const,
+        problem_extract: {
+          problem_text: '已知 $AB=AC$',
+          topic_tag: '几何综合',
+          difficulty_tier: 'medium',
+          given_conditions: ['AB=AC'],
+          target_question: '求证三角形全等',
+          condition_regions: [],
+          legible: true,
+        },
+        pending_invite: null,
+        late_reminded: false,
+      },
+    }
+    jest.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: activeProbSess })
+    const settingsSpy = jest.spyOn(api, 'updateDeskCameraSettings').mockResolvedValue({
+      ...activeProbSess,
+      camera_settings: { zoom: 2, rotation: 0, dim_screen: false },
+    })
+
+    let tree!: renderer.ReactTestRenderer
+    await act(async () => {
+      tree = renderer.create(<DeskScreen navigation={{ goBack: jest.fn() }} />)
+    })
+    await flushPromises()
+
+    expect(findByText(tree.root, '对照图与机位侧栏').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '单栏专注').length).toBeGreaterThan(0)
+
+    await act(async () => {
+      findPressableWithText(tree.root, '2×').props.onPress()
+    })
+    expect(settingsSpy).toHaveBeenCalledWith('desk_ipad_split', { zoom: 2, trigger_preview: true })
+
+    await act(async () => {
+      tree.unmount()
+    })
+  })
+})

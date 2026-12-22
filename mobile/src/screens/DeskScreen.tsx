@@ -1,0 +1,2194 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ActivityIndicator,
+  AppState,
+  AppStateStatus,
+  Image,
+  LayoutChangeEvent,
+  Modal,
+  Pressable,
+  ScrollView,
+  StatusBar,
+  StyleSheet,
+  Switch,
+  Text,
+  TextInput,
+  View,
+} from 'react-native'
+import { SafeAreaView } from 'react-native-safe-area-context'
+import { launchCamera } from 'react-native-image-picker'
+import {
+  api,
+  DeskConfig,
+  DeskExperimentStats,
+  DeskHintResponse,
+  deskImageSource,
+  DeskLogItem,
+  DeskSessionState,
+  loadToken,
+} from '../lib/api'
+import { API_BASE_URL } from '../lib/config'
+import { useAuth } from '../lib/auth'
+import { useResponsive } from '../lib/responsive'
+import { deskCameraNative } from '../lib/deskCameraNative'
+import MathText from '../components/MathText'
+import QrCodeSvg from '../components/QrCodeSvg'
+
+type FocusBox = { x1: number; y1: number; x2: number; y2: number }
+type SubQuestionTag = '' | '第(1)问' | '第(2)问' | '第(3)问'
+
+function formatDuration(sec: number): string {
+  const s = Math.max(0, Math.floor(sec))
+  const m = Math.floor(s / 60)
+  const r = s % 60
+  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+}
+
+export default function DeskScreen({ navigation }: any) {
+  const { user } = useAuth()
+  const { width, isTablet, isLandscape } = useResponsive()
+  const isStudent = user?.role === 'student'
+  // 动态按当前窗口空间决定是否启用横屏双栏（自动兼容 iPad Pro 横屏与 iPhone Duo 展开态）
+  const isWideSplit = width >= 880 && isLandscape
+  const deskMaxWidth = isWideSplit ? 1160 : isTablet ? 780 : undefined
+  const deskHPadding = deskMaxWidth ? Math.max(20, (width - deskMaxWidth) / 2) : 16
+
+  const [authToken, setAuthToken] = useState<string | null>(null)
+  const [config, setConfig] = useState<DeskConfig | null>(null)
+  const [session, setSession] = useState<DeskSessionState | null>(null)
+  const [logs, setLogs] = useState<DeskLogItem[]>([])
+  const [stats, setStats] = useState<DeskExperimentStats | null>(null)
+  const [showStats, setShowStats] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [statusNotice, setStatusNotice] = useState<string | null>(null)
+
+  // 开题表单状态（双机原生默认 B 纸面进度，可随时切回 A 固定时间对照）
+  const [experimentMode, setExperimentMode] = useState<'A_timer' | 'B_vision'>('B_vision')
+  const [sleepGuard, setSleepGuard] = useState(true)
+  const [problemLabel, setProblemLabel] = useState('')
+  const [preset, setPreset] = useState<'standard' | 'challenge'>('standard')
+
+  // 运行态视图状态
+  const [showClock, setShowClock] = useState(false)
+  const [localElapsed, setLocalElapsed] = useState(0)
+  const [activeHint, setActiveHint] = useState<DeskHintResponse | null>(null)
+  const [hintLoading, setHintLoading] = useState(false)
+  const [showCleanOverlay, setShowCleanOverlay] = useState(false)
+  const [showExtractPreview, setShowExtractPreview] = useState(false)
+  const [showMidCalibration, setShowMidCalibration] = useState(false)
+  const [showSplitRail, setShowSplitRail] = useState(true)
+  const [railTab, setRailTab] = useState<'clean' | 'preview' | 'extract'>('clean')
+  const [subQuestionFocus, setSubQuestionFocus] = useState<SubQuestionTag>('')
+  const [remoteShutterBusy, setRemoteShutterBusy] = useState(false)
+
+  // “看错了”局部框选 & 笔迹澄清
+  const [showCorrection, setShowCorrection] = useState(false)
+  const [focusBox, setFocusBox] = useState<FocusBox | null>(null)
+  const [draftImgSize, setDraftImgSize] = useState({ width: 0, height: 0 })
+  const [correctionNote, setCorrectionNote] = useState('')
+  const [clarifyReply, setClarifyReply] = useState('')
+
+  // 体面止损弹窗
+  const [showParkModal, setShowParkModal] = useState(false)
+  const [parkKnown, setParkKnown] = useState('')
+  const [parkStuck, setParkStuck] = useState('')
+  const [saveToMistakes, setSaveToMistakes] = useState(true)
+
+  const reqSeqRef = useRef(0)
+  const hintShownAtRef = useRef(0)
+  const lastDraftRevRef = useRef<number>(0)
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const inviteAutoHideRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const showToastNotice = useCallback((msg: string, ms = 3200) => {
+    setStatusNotice(msg)
+    if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current)
+    noticeTimerRef.current = setTimeout(() => setStatusNotice(null), ms)
+  }, [])
+
+  const loadHistory = useCallback(async () => {
+    try {
+      const [items, st] = await Promise.all([api.listDeskLogs(14), api.getDeskStats(14)])
+      setLogs(items)
+      setStats(st)
+    } catch {
+      /* ignore */
+    }
+  }, [])
+
+  // 初始化：加载鉴权 token（用于原生 <Image> 带 Bearer Header）、配置、自动续接活跃会话及近 14 天记录
+  useEffect(() => {
+    if (!isStudent) return
+    let active = true
+    void (async () => {
+      try {
+        const [tok, cfg, activeRes, recent, st] = await Promise.all([
+          loadToken(),
+          api.getDeskConfig(),
+          api.getActiveDeskSession().catch(() => ({ session: null })),
+          api.listDeskLogs(14),
+          api.getDeskStats(14).catch(() => null),
+        ])
+        if (!active) return
+        setAuthToken(tok)
+        setConfig(cfg)
+        if (activeRes?.session && !activeRes.session.ended) {
+          setSession(activeRes.session)
+          lastDraftRevRef.current = activeRes.session.problem?.draft_revision || 0
+        }
+        setLogs(recent)
+        setStats(st)
+      } catch (e: any) {
+        if (active) setError(e?.message || '初始化失败')
+      }
+    })()
+    return () => {
+      active = false
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current)
+    }
+  }, [isStudent])
+
+  // 原生防息屏常亮（做题或等待取景期间保持常亮，暂停/离开自动恢复系统锁屏）
+  useEffect(() => {
+    const shouldKeepAwake = Boolean(session && !session.ended && !session.paused)
+    deskCameraNative.setIdleTimerDisabled(shouldKeepAwake)
+    return () => {
+      deskCameraNative.setIdleTimerDisabled(false)
+    }
+  }, [session?.session_id, session?.ended, session?.paused])
+
+  // 2.5 秒轻量状态轮询（比 RN WebSocket/SSE 更抗 Wi-Fi 切换，且同步远程取景/相机连接/后台预解）
+  useEffect(() => {
+    if (!session?.session_id || session.ended) return
+    const sid = session.session_id
+    const timer = setInterval(() => {
+      void api
+        .getDeskSession(sid)
+        .then((next) => {
+          setSession((prev) => {
+            if (prev && !prev.camera_connected && next.camera_connected) {
+              showToastNotice('✓ iPhone 观察眼已连接', 3000)
+            }
+            if (
+              prev?.problem &&
+              next.problem &&
+              !prev.problem.has_clean_frame &&
+              next.problem.has_clean_frame
+            ) {
+              showToastNotice('✓ 头顶 iPhone 已定格干净原题，正在后台识题预解', 3000)
+            }
+            return next
+          })
+          const nextRev = next.problem?.draft_revision || 0
+          if (nextRev > lastDraftRevRef.current) {
+            lastDraftRevRef.current = nextRev
+            if (Date.now() - hintShownAtRef.current >= 12000) {
+              setActiveHint(null)
+              setShowCleanOverlay(false)
+              setShowCorrection(false)
+            }
+          }
+        })
+        .catch(() => {})
+    }, 2500)
+    return () => clearInterval(timer)
+  }, [session?.session_id, session?.ended, showToastNotice])
+
+  // 本地平滑计时 + 15 秒 idle_tick（驱动 A_timer 与 22:00 睡眠守护）
+  useEffect(() => {
+    if (!session?.problem) {
+      setLocalElapsed(0)
+      return
+    }
+    setLocalElapsed(session.problem.elapsed_sec)
+  }, [session?.problem?.problem_id, session?.problem?.elapsed_sec])
+
+  useEffect(() => {
+    if (!session?.problem || session.paused || session.occluded || session.ended) return
+    const id = setInterval(() => setLocalElapsed((p) => p + 1), 1000)
+    return () => clearInterval(id)
+  }, [session?.problem?.problem_id, session?.paused, session?.occluded, session?.ended])
+
+  useEffect(() => {
+    if (!session?.session_id || !session.problem || session.paused || session.occluded || session.ended) {
+      return
+    }
+    const sid = session.session_id
+    const id = setInterval(() => {
+      void api
+        .postDeskObservation(sid, 'idle_tick')
+        .then((res) => {
+          if (res?.state) setSession(res.state)
+        })
+        .catch(() => {})
+    }, 15000)
+    return () => clearInterval(id)
+  }, [session?.session_id, session?.problem?.problem_id, session?.paused, session?.occluded, session?.ended])
+
+  // 20 秒无视微光邀请自动淡出
+  useEffect(() => {
+    if (inviteAutoHideRef.current) {
+      clearTimeout(inviteAutoHideRef.current)
+      inviteAutoHideRef.current = null
+    }
+    const kind = session?.problem?.pending_invite?.kind
+    if (session?.session_id && (kind === 'hint_invite' || kind === 'copy_slip')) {
+      const sid = session.session_id
+      inviteAutoHideRef.current = setTimeout(() => {
+        void api.dismissDeskInvite(sid).then(setSession).catch(() => {})
+      }, 20000)
+    }
+    return () => {
+      if (inviteAutoHideRef.current) clearTimeout(inviteAutoHideRef.current)
+    }
+  }, [
+    session?.session_id,
+    session?.problem?.pending_invite?.created_at,
+    session?.problem?.pending_invite?.kind,
+  ])
+
+  // 切后台自动暂停，保护计时与隐私帧
+  useEffect(() => {
+    if (!session?.session_id || !session.problem || session.paused || session.ended) return
+    const sid = session.session_id
+    const sub = AppState.addEventListener('change', (next: AppStateStatus) => {
+      if (next === 'background') {
+        void api.pauseDeskSession(sid, true).then(setSession).catch(() => {})
+      }
+    })
+    return () => sub.remove()
+  }, [session?.session_id, session?.problem?.problem_id, session?.paused, session?.ended])
+
+  const pairUrl = useMemo(() => {
+    if (!session?.pair_code) return ''
+    return `${API_BASE_URL}/desk/camera?code=${session.pair_code}`
+  }, [session?.pair_code])
+
+  const handleOpenSession = async () => {
+    setError(null)
+    try {
+      const st = await api.createDeskSession({
+        experiment_mode: experimentMode,
+        sleep_guard_enabled: sleepGuard,
+        sleep_guard_hour: 22,
+      })
+      setSession(st)
+      setActiveHint(null)
+      setShowCleanOverlay(false)
+      setShowExtractPreview(false)
+      setShowCorrection(false)
+    } catch (e: any) {
+      setError(e?.message || '无法开启伴学会话')
+    }
+  }
+
+  const handleEndSession = async () => {
+    if (!session?.session_id) return
+    reqSeqRef.current += 1
+    try {
+      await api.endDeskSession(session.session_id)
+      setSession(null)
+      setActiveHint(null)
+      setShowCleanOverlay(false)
+      setShowExtractPreview(false)
+      setShowCorrection(false)
+      showToastNotice('今晚伴学已结束，内存图片已清空，iPhone 相机将自动停止', 4000)
+    } catch (e: any) {
+      setError(e?.message || '结束会话失败')
+    }
+  }
+
+  const handleStartProblem = async () => {
+    setError(null)
+    try {
+      let current = session
+      if (!current || current.ended) {
+        current = await api.createDeskSession({
+          experiment_mode: experimentMode,
+          sleep_guard_enabled: sleepGuard,
+          sleep_guard_hour: 22,
+        })
+      }
+      const st = await api.startDeskProblem(current.session_id, {
+        label: problemLabel.trim() || undefined,
+        preset,
+      })
+      reqSeqRef.current += 1
+      lastDraftRevRef.current = st.problem?.draft_revision || 0
+      setSession(st)
+      setProblemLabel('')
+      setActiveHint(null)
+      setShowCleanOverlay(false)
+      setShowExtractPreview(false)
+      setShowCorrection(false)
+      setFocusBox(null)
+      setCorrectionNote('')
+      setClarifyReply('')
+      setSubQuestionFocus('')
+      setShowParkModal(false)
+    } catch (e: any) {
+      setError(e?.message || '开题失败')
+    }
+  }
+
+  const handleRemoteCameraCapture = async (
+    action: 'capture_clean' | 'capture_draft' | 'capture_preview'
+  ) => {
+    if (!session?.session_id || remoteShutterBusy) return
+    setError(null)
+    setRemoteShutterBusy(true)
+    try {
+      await api.sendDeskCameraCommand(session.session_id, action)
+      showToastNotice(
+        action === 'capture_clean'
+          ? '已通知头顶 iPhone 拍摄干净原题，请移开手静止约 2 秒…'
+          : action === 'capture_preview'
+            ? '正在让头顶 iPhone 回传一张取景校准图（约 2 秒）…'
+            : '已通知头顶 iPhone 同步最新草稿…',
+        3500
+      )
+    } catch (e: any) {
+      setError(e?.message || '远程快门指令发送失败')
+    } finally {
+      setTimeout(() => setRemoteShutterBusy(false), 2000)
+    }
+  }
+
+  const handleUpdateCameraSettings = async (
+    patch: { zoom?: 1 | 1.5 | 2; rotation?: 0 | 90 | 180 | 270; dim_screen?: boolean },
+    triggerPreview = false
+  ) => {
+    if (!session?.session_id) return
+    setError(null)
+    try {
+      const st = await api.updateDeskCameraSettings(session.session_id, {
+        ...patch,
+        trigger_preview: triggerPreview,
+      })
+      setSession(st)
+      if (triggerPreview) {
+        setRailTab('preview')
+        showToastNotice('已调整头顶 iPhone 构图，约 2 秒后刷新取景图…', 2800)
+      }
+    } catch (e: any) {
+      setError(e?.message || '远程调整相机参数失败')
+    }
+  }
+
+  const handleRequestHint = async (opts?: {
+    inlineDraftB64?: string
+    studentNote?: string
+    focusRegion?: FocusBox
+  }) => {
+    if (!session?.problem || hintLoading) return
+    setError(null)
+    setHintLoading(true)
+    const seq = ++reqSeqRef.current
+    try {
+      const nextLevel = (session.problem.hints_used >= 1 ? 2 : 1) as 1 | 2
+      const composedNote =
+        opts?.studentNote || (subQuestionFocus ? `当前主要卡在${subQuestionFocus}` : undefined)
+      const res = await api.requestDeskHint({
+        session_id: session.session_id,
+        problem_id: session.problem.problem_id,
+        hint_level: nextLevel,
+        request_seq: seq,
+        draft_image_b64: opts?.inlineDraftB64,
+        student_note: composedNote,
+        focus_region: opts?.focusRegion,
+      })
+      if (seq !== reqSeqRef.current) return
+      if (res.action === 'stale_discarded') {
+        showToastNotice('检测到新笔迹，旧提示已自动退场', 2500)
+      } else {
+        hintShownAtRef.current = Date.now()
+        setActiveHint(res)
+        setShowCleanOverlay(false)
+        setShowCorrection(false)
+        setClarifyReply('')
+        if (res.show_clean_diagram || res.region) {
+          setRailTab('clean')
+        }
+      }
+      const st = await api.getDeskSession(session.session_id)
+      if (seq === reqSeqRef.current) setSession(st)
+    } catch (e: any) {
+      if (seq === reqSeqRef.current) {
+        setError(e?.message || '获取提示失败，稍后再试')
+      }
+    } finally {
+      if (seq === reqSeqRef.current) setHintLoading(false)
+    }
+  }
+
+  const handleMisread = async () => {
+    if (!session?.session_id) return
+    reqSeqRef.current += 1
+    try {
+      const st = await api.reportDeskMisread(session.session_id)
+      setSession(st)
+      setActiveHint(null)
+      setShowCleanOverlay(false)
+      setFocusBox(null)
+      setCorrectionNote('')
+      setShowCorrection(true)
+      showToastNotice('已撤回这条提示（不计入提示次数），轻点草稿对应行可放大重读', 3500)
+    } catch (e: any) {
+      setError(e?.message || '撤回失败')
+    }
+  }
+
+  const handleReopenLastHint = () => {
+    const list = session?.problem?.hints_given || []
+    if (list.length === 0) return
+    const last = list[list.length - 1]
+    hintShownAtRef.current = Date.now()
+    setActiveHint({
+      action: 'ask_question',
+      question: last.question,
+      region: last.region || null,
+      show_clean_diagram: Boolean(last.show_clean_diagram),
+      hint_level: last.level,
+      hints_used: list.length,
+      max_hints: session?.problem?.max_hints || 2,
+      source: last.source,
+    })
+    setShowCorrection(false)
+  }
+
+  const handleTogglePause = async () => {
+    if (!session?.session_id) return
+    try {
+      const st = await api.pauseDeskSession(session.session_id, !session.paused)
+      setSession(st)
+      if (!session.paused) {
+        setActiveHint(null)
+        setShowCleanOverlay(false)
+        setShowCorrection(false)
+      }
+    } catch (e: any) {
+      setError(e?.message || '切换暂停失败')
+    }
+  }
+
+  const handleFinish = async (parked: boolean) => {
+    if (!session?.session_id) return
+    reqSeqRef.current += 1
+    const note = parked
+      ? [
+          parkKnown.trim() ? `我已知道：${parkKnown.trim()}` : '',
+          parkStuck.trim() ? `还没弄懂：${parkStuck.trim()}` : '',
+        ]
+          .filter(Boolean)
+          .join('；')
+      : ''
+    try {
+      await api.finishDeskProblem(session.session_id, {
+        parked,
+        park_note: note,
+        save_to_mistakes: parked && saveToMistakes,
+      })
+      const st = await api.getDeskSession(session.session_id)
+      setSession(st)
+      setActiveHint(null)
+      setShowCleanOverlay(false)
+      setShowExtractPreview(false)
+      setShowCorrection(false)
+      setShowParkModal(false)
+      setParkKnown('')
+      setParkStuck('')
+      showToastNotice(parked ? '已留好记号，先做下一题吧' : '这一题完成啦，收笔很利落', 3500)
+      await loadHistory()
+    } catch (e: any) {
+      setError(e?.message || '结束本题失败')
+    }
+  }
+
+  const handleSingleDeviceCapture = async (kind: 'clean' | 'draft') => {
+    if (!session?.session_id) return
+    try {
+      const res = await launchCamera({
+        mediaType: 'photo',
+        cameraType: 'back',
+        includeBase64: true,
+        maxWidth: kind === 'clean' ? 1800 : 1400,
+        maxHeight: kind === 'clean' ? 1800 : 1400,
+        quality: 0.8,
+      })
+      if (res.didCancel) return
+      const b64 = res.assets?.[0]?.base64
+      if (!b64) return
+      const dataUrl = `data:image/jpeg;base64,${b64}`
+      if (kind === 'clean') {
+        await api.uploadDeskCleanFrame(session.session_id, dataUrl)
+        showToastNotice('干净原题已定格，后台正在识题并预解蓝图', 3500)
+        const st = await api.getDeskSession(session.session_id)
+        setSession(st)
+      } else {
+        await handleRequestHint({ inlineDraftB64: dataUrl })
+      }
+    } catch (e: any) {
+      setError(e?.message || '单机拍照失败')
+    }
+  }
+
+  const handleDraftLayout = (e: LayoutChangeEvent) => {
+    const { width, height } = e.nativeEvent.layout
+    setDraftImgSize({ width, height })
+  }
+
+  const handleTapDraft = (e: any) => {
+    if (!draftImgSize.width || !draftImgSize.height) return
+    const cx = Math.max(0, Math.min(1, e.nativeEvent.locationX / draftImgSize.width))
+    const cy = Math.max(0, Math.min(1, e.nativeEvent.locationY / draftImgSize.height))
+    setFocusBox({
+      x1: Math.max(0, cx - 0.24),
+      y1: Math.max(0, cy - 0.14),
+      x2: Math.min(1, cx + 0.24),
+      y2: Math.min(1, cy + 0.14),
+    })
+  }
+
+  const handleTransferUpdate = async (
+    logId: number,
+    status: 'step1_ok' | 'full_ok' | 'skipped'
+  ) => {
+    try {
+      await api.updateDeskTransfer(logId, status)
+      await loadHistory()
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // 家长视角拦截（隐私契约）
+  if (!isStudent) {
+    return (
+      <SafeAreaView style={styles.root}>
+        <StatusBar barStyle="light-content" backgroundColor="#0c1f1b" />
+        <View style={styles.guardBox}>
+          <Text style={{ fontSize: 38 }}>🖋️</Text>
+          <Text style={styles.guardTitle}>「下一笔」仅限学生本人使用</Text>
+          <Text style={styles.guardDesc}>
+            为了保护独立思考空间、消除被监控感，双屏伴学不提供家长端实时画面或逐分钟记录。
+            学生主动收进错题本的题目会在错题本中同步。
+          </Text>
+          <Pressable onPress={() => navigation.goBack()} style={styles.primaryBtn}>
+            <Text style={styles.primaryBtnText}>返回学习系统</Text>
+          </Pressable>
+        </View>
+      </SafeAreaView>
+    )
+  }
+
+  const problem = session?.problem || null
+  const pendingInvite = problem?.pending_invite || null
+  const hintsUsed = problem?.hints_used || 0
+  const maxHints = problem?.max_hints || 2
+  const cameraStale = Boolean(
+    session?.camera_connected && (session.camera_last_seen_age_sec ?? 0) > 45
+  )
+
+  return (
+    <SafeAreaView style={styles.root} edges={['top', 'bottom', 'left', 'right']}>
+      <StatusBar barStyle="light-content" backgroundColor="#0c1f1b" />
+
+      {/* 极简暗色顶栏 */}
+      <View style={[styles.header, { paddingHorizontal: deskHPadding }]}>
+        <View style={styles.headerLeft}>
+          <Pressable onPress={() => navigation.goBack()} style={styles.outlineChip}>
+            <Text style={styles.outlineChipText}>← 返回</Text>
+          </Pressable>
+          <Text style={styles.brandTitle}>下一笔</Text>
+          {isTablet && (
+            <Text style={styles.brandSub}>初三数学纸笔陪练 · 把下一步留给自己</Text>
+          )}
+        </View>
+
+        <View style={styles.headerRight}>
+          {session && !session.ended && (
+            <>
+              <View
+                style={[
+                  styles.statusPill,
+                  session.occluded || cameraStale
+                    ? styles.statusPillWarn
+                    : session.camera_connected
+                      ? styles.statusPillOk
+                      : styles.statusPillMuted,
+                ]}
+              >
+                <Text style={styles.statusPillText}>
+                  {session.occluded
+                    ? '手部遮挡 · 冻结计时'
+                    : cameraStale
+                      ? '相机心跳延迟'
+                      : session.camera_connected
+                        ? `纸面已连 (${session.camera_client || 'cam'})`
+                        : '未连相机'}
+                </Text>
+              </View>
+              <Pressable onPress={() => void handleEndSession()} style={styles.outlineChip}>
+                <Text style={styles.outlineChipText}>结束今晚伴学</Text>
+              </Pressable>
+            </>
+          )}
+          {session?.sleep_guard_active && (
+            <View style={styles.statusPillWarn}>
+              <Text style={styles.statusPillText}>
+                🌙 睡眠守护 ({problem?.effective_late_min || 9}分)
+              </Text>
+            </View>
+          )}
+        </View>
+      </View>
+
+      <ScrollView
+        contentContainerStyle={[
+          styles.body,
+          { paddingHorizontal: deskHPadding },
+        ]}
+      >
+        {error && (
+          <View style={styles.errorBanner}>
+            <Text style={styles.errorBannerText}>{error}</Text>
+            <Pressable onPress={() => setError(null)}>
+              <Text style={styles.errorDismiss}>关闭</Text>
+            </Pressable>
+          </View>
+        )}
+        {statusNotice && (
+          <View style={styles.noticeBanner}>
+            <Text style={styles.noticeBannerText}>{statusNotice}</Text>
+          </View>
+        )}
+
+        {/* 场景 A: 尚未开题 -> 开题表单 + iPhone 配对与远程机位校准 */}
+        {!problem && (
+          <View style={[styles.sceneGrid, isTablet && styles.sceneGridRow]}>
+            <View style={[styles.panel, isTablet && { flex: 3 }]}>
+              <Text style={styles.eyebrow}>难题陪练模式</Text>
+              <Text style={styles.heroTitle}>挑一道想认真啃的数学题</Text>
+              <Text style={styles.heroDesc}>
+                普通基础题照常写就好。遇到几何综合或二次函数难题再开陪练，一次最多给 2 句短问句，绝不剧透答案。
+              </Text>
+
+              <View style={styles.formRow}>
+                <View style={{ flex: 1, gap: 6 }}>
+                  <Text style={styles.label}>题号（可空）</Text>
+                  <TextInput
+                    value={problemLabel}
+                    onChangeText={setProblemLabel}
+                    placeholder="例如 第 22 题"
+                    placeholderTextColor="#5f8276"
+                    maxLength={24}
+                    onSubmitEditing={() => void handleStartProblem()}
+                    style={styles.input}
+                  />
+                </View>
+
+                <View style={{ flex: 1, gap: 6 }}>
+                  <Text style={styles.label}>时间节奏</Text>
+                  <View style={styles.segmentRow}>
+                    <Pressable
+                      onPress={() => setPreset('standard')}
+                      style={[
+                        styles.segmentBtn,
+                        preset === 'standard' && styles.segmentBtnActive,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.segmentText,
+                          preset === 'standard' && styles.segmentTextActive,
+                        ]}
+                      >
+                        常规 4/10分
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => setPreset('challenge')}
+                      style={[
+                        styles.segmentBtn,
+                        preset === 'challenge' && styles.segmentBtnActive,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.segmentText,
+                          preset === 'challenge' && styles.segmentTextActive,
+                        ]}
+                      >
+                        压轴 6/14分
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              </View>
+
+              <View style={styles.modeBar}>
+                <View style={styles.modeBtns}>
+                  <Text style={styles.mutedSmall}>实验:</Text>
+                  <Pressable
+                    onPress={() => setExperimentMode('A_timer')}
+                    style={[
+                      styles.miniTab,
+                      experimentMode === 'A_timer' && styles.miniTabActive,
+                    ]}
+                  >
+                    <Text style={styles.miniTabText}>A 固定时间</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => setExperimentMode('B_vision')}
+                    style={[
+                      styles.miniTab,
+                      experimentMode === 'B_vision' && styles.miniTabActive,
+                    ]}
+                  >
+                    <Text style={styles.miniTabText}>B 纸面进度</Text>
+                  </Pressable>
+                </View>
+                <View style={styles.switchRow}>
+                  <Text style={styles.mutedSmall}>22:00 后收紧止损</Text>
+                  <Switch
+                    value={sleepGuard}
+                    onValueChange={setSleepGuard}
+                    trackColor={{ false: '#23453d', true: '#3f8c73' }}
+                    thumbColor="#daf1ce"
+                  />
+                </View>
+              </View>
+
+              <Pressable onPress={() => void handleStartProblem()} style={styles.primaryBtnLarge}>
+                <Text style={styles.primaryBtnText}>开始这一题</Text>
+              </Pressable>
+            </View>
+
+            {/* 右侧：iPhone 观察眼配对与远程机位校准 */}
+            <View style={[styles.sidePanel, isTablet && { flex: 2 }]}>
+              <Text style={styles.eyebrow}>iPhone 观察眼配对</Text>
+
+              {!session || session.ended ? (
+                <View style={{ gap: 12 }}>
+                  <Text style={styles.heroDesc}>
+                    开启双机会话后生成一次性二维码。在 iPhone 打开 EduMobile →「📷 下一笔观察眼」对准一扫即连，原生 Vision 10fps 防发热。
+                  </Text>
+                  <Pressable onPress={() => void handleOpenSession()} style={styles.secondaryBtn}>
+                    <Text style={styles.secondaryBtnText}>生成 iPhone 配对码</Text>
+                  </Pressable>
+                </View>
+              ) : session.camera_connected ? (
+                <View style={styles.calibBox}>
+                  <View style={styles.calibHeader}>
+                    <Text style={styles.calibOkTitle}>✓ iPhone 俯拍已就绪</Text>
+                    <Pressable
+                      disabled={remoteShutterBusy}
+                      onPress={() => void handleRemoteCameraCapture('capture_preview')}
+                      style={[styles.primarySmallBtn, remoteShutterBusy && { opacity: 0.5 }]}
+                    >
+                      <Text style={styles.primarySmallBtnText}>🔭 看一眼取景</Text>
+                    </Pressable>
+                  </View>
+                  <Text style={styles.mutedSmall}>
+                    手机挂在灯杆屏幕朝天花板，直接在 iPad 远程看取景、调硬件变焦与旋转（零 AI 费用）。
+                  </Text>
+
+                  {session.has_preview_frame && (
+                    <View style={styles.previewFrameBox}>
+                      <Image
+                        source={deskImageSource(
+                          session.session_id,
+                          'preview-frame',
+                          session.preview_revision || 0,
+                          authToken
+                        )}
+                        style={styles.previewImg}
+                        resizeMode="contain"
+                      />
+                    </View>
+                  )}
+
+                  <View style={styles.calibControls}>
+                    <View style={styles.zoomRow}>
+                      <Text style={styles.mutedSmall}>远程变焦:</Text>
+                      {([1, 1.5, 2] as const).map((z) => {
+                        const active = (session.camera_settings?.zoom ?? 1) === z
+                        return (
+                          <Pressable
+                            key={z}
+                            onPress={() => void handleUpdateCameraSettings({ zoom: z }, true)}
+                            style={[styles.zoomChip, active && styles.zoomChipActive]}
+                          >
+                            <Text style={[styles.zoomChipText, active && styles.zoomChipTextActive]}>
+                              {z}×
+                            </Text>
+                          </Pressable>
+                        )
+                      })}
+                    </View>
+                    <View style={styles.zoomRow}>
+                      <Pressable
+                        onPress={() => {
+                          const cur = session.camera_settings?.rotation ?? 0
+                          const next = (((cur + 90) % 360) as 0 | 90 | 180 | 270)
+                          void handleUpdateCameraSettings({ rotation: next }, true)
+                        }}
+                        style={styles.outlineChip}
+                      >
+                        <Text style={styles.outlineChipText}>
+                          🔄 旋转 90° ({session.camera_settings?.rotation ?? 0}°)
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() =>
+                          void handleUpdateCameraSettings(
+                            { dim_screen: !session.camera_settings?.dim_screen },
+                            false
+                          )
+                        }
+                        style={styles.outlineChip}
+                      >
+                        <Text style={styles.outlineChipText}>
+                          {session.camera_settings?.dim_screen ? '☀️ 亮起手机屏' : '🌙 熄暗手机屏'}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+
+                  <Pressable
+                    onPress={() => void api.refreshDeskPairCode(session.session_id).then(setSession)}
+                  >
+                    <Text style={styles.linkText}>重新生成配对码</Text>
+                  </Pressable>
+                </View>
+              ) : (
+                <View style={styles.qrBlock}>
+                  {pairUrl ? <QrCodeSvg value={pairUrl} size={146} /> : null}
+                  <View style={styles.codeCard}>
+                    <Text style={styles.mutedSmall}>iPhone 原生观察眼扫码或输入 6 位码</Text>
+                    <Text style={styles.bigPairCode}>{session.pair_code || '------'}</Text>
+                  </View>
+                  <Pressable
+                    onPress={() => void api.refreshDeskPairCode(session.session_id).then(setSession)}
+                    style={styles.outlineChip}
+                  >
+                    <Text style={styles.outlineChipText}>刷新配对码</Text>
+                  </Pressable>
+                </View>
+              )}
+
+              <Text style={styles.privacyFoot}>
+                只拍桌面纸笔，不拍人脸，不录视频文件，不向家长端推送实时画面。{config?.vision_configured ? `视觉:${config.vision_model}` : ''}
+              </Text>
+            </View>
+          </View>
+        )}
+
+        {/* 场景 B: 做题中的 OLED 深色副屏大卡片（iPad 横屏 / Duo 展开态自动启用左右分屏） */}
+        {problem && (
+          <View style={[styles.activeSplitGrid, isWideSplit && showSplitRail && styles.activeSplitGridRow]}>
+            <View
+              style={[
+                styles.stageCard,
+                isWideSplit && showSplitRail && { flex: 3 },
+                pendingInvite && styles.stageCardInvite,
+              ]}
+            >
+              {/* 顶栏 */}
+              <View style={styles.stageHeader}>
+                <View style={styles.stageMeta}>
+                  <Text style={styles.problemTitle}>{problem.label}</Text>
+                  {problem.problem_extract?.topic_tag ? (
+                    <View style={styles.topicChip}>
+                      <Text style={styles.topicChipText}>{problem.problem_extract.topic_tag}</Text>
+                    </View>
+                  ) : null}
+                  {problem.blueprint_status === 'extracting' && (
+                    <Text style={styles.amberText}>识题中…</Text>
+                  )}
+                  {problem.blueprint_status === 'solving' && (
+                    <Text style={styles.emeraldText}>后台预解中…</Text>
+                  )}
+                  {problem.blueprint_status === 'ready' &&
+                    problem.problem_extract?.legible !== false && (
+                      <Text style={styles.emeraldText}>
+                        ● 预解就绪{problem.draft_analysis_warm ? ' · 草稿已预热' : ''}
+                      </Text>
+                    )}
+                  {(problem.blueprint_status === 'failed' ||
+                    problem.problem_extract?.legible === false) && (
+                    <Text style={styles.amberText}>⚠️ 原题偏糊 · 建议重拍</Text>
+                  )}
+                </View>
+
+                <View style={styles.stageTools}>
+                  {isWideSplit && (
+                    <Pressable
+                      onPress={() => setShowSplitRail((v) => !v)}
+                      style={styles.outlineChip}
+                    >
+                      <Text style={styles.outlineChipText}>
+                        {showSplitRail ? '单栏专注' : '展开侧栏'}
+                      </Text>
+                    </Pressable>
+                  )}
+                  {!(isWideSplit && showSplitRail) &&
+                    (problem.problem_extract?.problem_text || problem.has_clean_frame) && (
+                      <Pressable
+                        onPress={() => setShowExtractPreview((v) => !v)}
+                        style={styles.outlineChip}
+                      >
+                        <Text style={styles.outlineChipText}>
+                          {showExtractPreview ? '收起题干核对' : '核对已识题干'}
+                        </Text>
+                      </Pressable>
+                    )}
+                {!activeHint && !showCorrection && (problem.hints_given?.length || 0) > 0 && (
+                  <Pressable onPress={handleReopenLastHint} style={styles.outlineChip}>
+                    <Text style={styles.outlineChipText}>回顾上次线索</Text>
+                  </Pressable>
+                )}
+                <Pressable onPress={() => setShowClock((v) => !v)} style={styles.outlineChip}>
+                  <Text style={styles.outlineChipText}>
+                    {showClock ? formatDuration(localElapsed) : '查看用时'}
+                  </Text>
+                </Pressable>
+                <Pressable onPress={() => void handleTogglePause()} style={styles.outlineChip}>
+                  <Text style={styles.outlineChipText}>{session?.paused ? '继续写' : '暂停'}</Text>
+                </Pressable>
+              </View>
+            </View>
+
+            {/* 无剧透题干核对抽屉 */}
+            {showExtractPreview && (
+              <View style={styles.extractDrawer}>
+                <View style={styles.calibHeader}>
+                  <Text style={styles.mutedSmall}>已识别原题（仅核对是否拍清，不含解答）</Text>
+                  {session?.camera_connected && (
+                    <Pressable
+                      disabled={remoteShutterBusy}
+                      onPress={() => {
+                        setShowExtractPreview(false)
+                        void handleRemoteCameraCapture('capture_clean')
+                      }}
+                      style={styles.outlineChip}
+                    >
+                      <Text style={styles.outlineChipText}>拍歪了，远程重拍原题</Text>
+                    </Pressable>
+                  )}
+                </View>
+                {problem.problem_extract?.problem_text ? (
+                  <MathText
+                    text={problem.problem_extract.problem_text}
+                    style={{ fontSize: 15, color: '#ecf4ee', lineHeight: 22 }}
+                  />
+                ) : null}
+                {problem.has_clean_frame && session?.session_id && (
+                  <Image
+                    source={deskImageSource(
+                      session.session_id,
+                      'clean-frame',
+                      problem.draft_revision,
+                      authToken
+                    )}
+                    style={styles.extractImg}
+                    resizeMode="contain"
+                  />
+                )}
+              </View>
+            )}
+
+            {/* 中央核心区 */}
+            <View style={styles.stageCenter}>
+              {session?.paused ? (
+                <View style={styles.centerStack}>
+                  <Text style={styles.eyebrow}>已暂停 · 待处理草稿图已清空</Text>
+                  <Text style={styles.bigHeadline}>回来时再继续。</Text>
+                </View>
+              ) : hintLoading ? (
+                <View style={styles.centerStack}>
+                  <ActivityIndicator size="large" color="#daf1ce" />
+                  <Text style={styles.bigHeadline}>
+                    {problem.draft_analysis_warm
+                      ? '已命中草稿缓存 · 快速拟一句提示…'
+                      : '正在轻声读你刚写的一步…'}
+                  </Text>
+                </View>
+              ) : showCorrection ? (
+                <View style={styles.correctionWrap}>
+                  <Text style={styles.amberText}>已撤回旧提示 · 轻点草稿对应行放大重读</Text>
+                  {problem.draft_frame_count > 0 && session?.session_id && (
+                    <Pressable
+                      onLayout={handleDraftLayout}
+                      onPress={handleTapDraft}
+                      style={styles.draftTapBox}
+                    >
+                      <Image
+                        source={deskImageSource(
+                          session.session_id,
+                          'draft-frame',
+                          problem.draft_revision,
+                          authToken
+                        )}
+                        style={styles.draftTapImg}
+                        resizeMode="contain"
+                      />
+                      {focusBox && (
+                        <View
+                          pointerEvents="none"
+                          style={[
+                            styles.focusOverlay,
+                            {
+                              left: `${focusBox.x1 * 100}%`,
+                              top: `${focusBox.y1 * 100}%`,
+                              width: `${(focusBox.x2 - focusBox.x1) * 100}%`,
+                              height: `${(focusBox.y2 - focusBox.y1) * 100}%`,
+                            },
+                          ]}
+                        />
+                      )}
+                    </Pressable>
+                  )}
+                  <TextInput
+                    value={correctionNote}
+                    onChangeText={setCorrectionNote}
+                    placeholder="可选补充：例如“这一行写的是 DB，不是 AB”"
+                    placeholderTextColor="#68897d"
+                    maxLength={80}
+                    style={styles.input}
+                  />
+                </View>
+              ) : activeHint ? (
+                <View style={styles.hintWrap}>
+                  <Text style={styles.eyebrow}>
+                    {activeHint.action === 'clarify_reading'
+                      ? '先确认一下笔迹（不计入提示次数）'
+                      : activeHint.action === 'hold'
+                        ? '快做出来啦'
+                        : `线索 ${activeHint.hint_level || hintsUsed} / ${maxHints}`}
+                  </Text>
+                  {activeHint.action === 'hold' ? (
+                    <Text style={styles.bigHeadline}>
+                      方向已经对了，最后一步留给你自己写完。
+                    </Text>
+                  ) : (
+                    <MathText
+                      text={activeHint.question || ''}
+                      style={{
+                        fontSize: isTablet ? 26 : 21,
+                        fontWeight: '600',
+                        color: '#f7f8f0',
+                        textAlign: 'center',
+                      }}
+                    />
+                  )}
+
+                  {activeHint.action === 'clarify_reading' && (
+                    <View style={styles.clarifyRow}>
+                      <TextInput
+                        value={clarifyReply}
+                        onChangeText={setClarifyReply}
+                        placeholder="比如：这里写的是 DB"
+                        placeholderTextColor="#68897d"
+                        maxLength={60}
+                        style={[styles.input, { flex: 1 }]}
+                      />
+                      <Pressable
+                        disabled={!clarifyReply.trim() || hintLoading}
+                        onPress={() => void handleRequestHint({ studentNote: clarifyReply.trim() })}
+                        style={[
+                          styles.primarySmallBtn,
+                          (!clarifyReply.trim() || hintLoading) && { opacity: 0.45 },
+                        ]}
+                      >
+                        <Text style={styles.primarySmallBtnText}>继续看</Text>
+                      </Pressable>
+                    </View>
+                  )}
+
+                  {(activeHint.show_clean_diagram || activeHint.region) &&
+                    problem.has_clean_frame &&
+                    session?.session_id && (
+                      <View style={{ alignItems: 'center', gap: 10 }}>
+                        <Pressable
+                          onPress={() => setShowCleanOverlay((v) => !v)}
+                          style={styles.outlineChip}
+                        >
+                          <Text style={styles.outlineChipText}>
+                            {showCleanOverlay ? '收起干净原图' : '对照干净原图看条件'}
+                          </Text>
+                        </Pressable>
+                        {showCleanOverlay && (
+                          <View style={styles.cleanOverlayBox}>
+                            <Image
+                              source={deskImageSource(
+                                session.session_id,
+                                'clean-frame',
+                                problem.draft_revision,
+                                authToken
+                              )}
+                              style={styles.cleanOverlayImg}
+                              resizeMode="contain"
+                            />
+                            {activeHint.region?.bbox && (
+                              <View
+                                pointerEvents="none"
+                                style={[
+                                  styles.amberHighlightBox,
+                                  {
+                                    left: `${activeHint.region.bbox[0] * 100}%`,
+                                    top: `${activeHint.region.bbox[1] * 100}%`,
+                                    width: `${(activeHint.region.bbox[2] - activeHint.region.bbox[0]) * 100}%`,
+                                    height: `${(activeHint.region.bbox[3] - activeHint.region.bbox[1]) * 100}%`,
+                                  },
+                                ]}
+                              />
+                            )}
+                          </View>
+                        )}
+                      </View>
+                    )}
+                </View>
+              ) : pendingInvite ? (
+                <View style={styles.centerStack}>
+                  <Text style={styles.amberText}>
+                    {pendingInvite.kind === 'time_check'
+                      ? '留一点时间给后面的题'
+                      : pendingInvite.kind === 'copy_slip'
+                        ? '前面有个小细节'
+                        : '给自己选一下'}
+                  </Text>
+                  <Text style={styles.bigHeadline}>{pendingInvite.message}</Text>
+                  <Text style={styles.mutedSmall}>正在有思路的话直接继续写，无需理会。</Text>
+                </View>
+              ) : (
+                <View style={styles.centerStack}>
+                  <Text style={{ fontSize: 36, opacity: 0.85 }}>🌿</Text>
+                  <Text style={styles.quietText}>
+                    {hintsUsed >= maxHints
+                      ? '两条线索都给过啦，试着写下最想问老师的那一步。'
+                      : session?.occluded
+                        ? '手挡住了纸面，已暂停停滞判断，移开后自动恢复。'
+                        : '安静陪练中，放心在纸上推演。'}
+                  </Text>
+                </View>
+              )}
+            </View>
+
+            {/* 压轴多问可选聚焦标签 */}
+            {!session?.paused &&
+              !activeHint &&
+              !showCorrection &&
+              !pendingInvite &&
+              hintsUsed < maxHints && (
+                <View style={styles.subQRow}>
+                  <Text style={styles.mutedSmall}>求助聚焦：</Text>
+                  {(['', '第(1)问', '第(2)问', '第(3)问'] as SubQuestionTag[]).map((tag) => (
+                    <Pressable
+                      key={tag || 'all'}
+                      onPress={() => setSubQuestionFocus(tag)}
+                      style={[
+                        styles.miniTab,
+                        subQuestionFocus === tag && styles.miniTabActive,
+                      ]}
+                    >
+                      <Text style={styles.miniTabText}>{tag || '整题'}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+              )}
+
+            {/* 主底栏按钮 */}
+            <View style={styles.footerBtns}>
+              {session?.paused ? (
+                <>
+                  <Pressable onPress={() => void handleTogglePause()} style={styles.primaryBtn}>
+                    <Text style={styles.primaryBtnText}>继续写</Text>
+                  </Pressable>
+                  <Pressable onPress={() => setShowParkModal(true)} style={styles.secondaryBtn}>
+                    <Text style={styles.secondaryBtnText}>先跳过</Text>
+                  </Pressable>
+                </>
+              ) : showCorrection ? (
+                <>
+                  <Pressable
+                    disabled={hintLoading}
+                    onPress={() =>
+                      void handleRequestHint({
+                        focusRegion: focusBox || undefined,
+                        studentNote: correctionNote.trim() || undefined,
+                      })
+                    }
+                    style={styles.primaryBtn}
+                  >
+                    <Text style={styles.primaryBtnText}>重新看这一行并给提示</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => setShowCorrection(false)}
+                    style={styles.secondaryBtn}
+                  >
+                    <Text style={styles.secondaryBtnText}>算了，我自己想想</Text>
+                  </Pressable>
+                </>
+              ) : activeHint ? (
+                <>
+                  <Pressable
+                    onPress={() => {
+                      setActiveHint(null)
+                      setShowCleanOverlay(false)
+                    }}
+                    style={styles.primaryBtn}
+                  >
+                    <Text style={styles.primaryBtnText}>我来试试</Text>
+                  </Pressable>
+                  {activeHint.action === 'ask_question' && (
+                    <Pressable onPress={() => void handleMisread()} style={styles.secondaryBtn}>
+                      <Text style={styles.secondaryBtnText}>看错了</Text>
+                    </Pressable>
+                  )}
+                  <Pressable onPress={() => setShowParkModal(true)} style={styles.ghostBtn}>
+                    <Text style={styles.ghostBtnText}>先跳过</Text>
+                  </Pressable>
+                </>
+              ) : pendingInvite ? (
+                <>
+                  {(pendingInvite.kind === 'hint_invite' || pendingInvite.kind === 'copy_slip') &&
+                    hintsUsed < maxHints && (
+                      <Pressable onPress={() => void handleRequestHint()} style={styles.primaryBtn}>
+                        <Text style={styles.primaryBtnText}>
+                          {pendingInvite.kind === 'copy_slip' ? '指一下哪一行' : '给我一点提示'}
+                        </Text>
+                      </Pressable>
+                    )}
+                  {pendingInvite.kind === 'time_check' && (
+                    <Pressable onPress={() => setShowParkModal(true)} style={styles.primaryBtn}>
+                      <Text style={styles.primaryBtnText}>留个记号，先往下做</Text>
+                    </Pressable>
+                  )}
+                  <Pressable
+                    onPress={() =>
+                      session?.session_id &&
+                      void api.dismissDeskInvite(session.session_id).then(setSession)
+                    }
+                    style={styles.secondaryBtn}
+                  >
+                    <Text style={styles.secondaryBtnText}>
+                      {pendingInvite.kind === 'time_check'
+                        ? '有思路，我想继续'
+                        : pendingInvite.kind === 'copy_slip'
+                          ? '我自己核对一下'
+                          : '我再想想'}
+                    </Text>
+                  </Pressable>
+                </>
+              ) : (
+                <>
+                  {hintsUsed < maxHints && (
+                    <Pressable
+                      disabled={hintLoading}
+                      onPress={() => void handleRequestHint()}
+                      style={styles.secondaryBtn}
+                    >
+                      <Text style={styles.secondaryBtnText}>
+                        {hintsUsed === 0 ? '我需要提示' : '试过了，再给一句'}
+                      </Text>
+                    </Pressable>
+                  )}
+                  <Pressable onPress={() => void handleFinish(false)} style={styles.outlineBtn}>
+                    <Text style={styles.outlineBtnText}>写完了</Text>
+                  </Pressable>
+                  <Pressable onPress={() => setShowParkModal(true)} style={styles.ghostBtn}>
+                    <Text style={styles.ghostBtnText}>先跳过</Text>
+                  </Pressable>
+                </>
+              )}
+            </View>
+
+            {/* 远程快门条（连上头顶 iPhone 时免起身） */}
+            {session?.camera_connected && !session?.paused && !showCorrection && (
+              <View style={styles.remoteBar}>
+                <Pressable
+                  disabled={remoteShutterBusy}
+                  onPress={() => void handleRemoteCameraCapture('capture_clean')}
+                  style={[
+                    !problem.has_clean_frame ? styles.secondaryBtn : styles.outlineChip,
+                    remoteShutterBusy && { opacity: 0.5 },
+                  ]}
+                >
+                  <Text style={styles.outlineChipText}>
+                    {problem.has_clean_frame ? '📸 远程重拍原题 (T0)' : '📸 远程拍原题 (T0)'}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  disabled={remoteShutterBusy}
+                  onPress={() => void handleRemoteCameraCapture('capture_draft')}
+                  style={[styles.outlineChip, remoteShutterBusy && { opacity: 0.5 }]}
+                >
+                  <Text style={styles.outlineChipText}>📝 远程同步草稿</Text>
+                </Pressable>
+                {!(isWideSplit && showSplitRail) && (
+                  <Pressable
+                    onPress={() => setShowMidCalibration((v) => !v)}
+                    style={styles.outlineChip}
+                  >
+                    <Text style={styles.outlineChipText}>
+                      {showMidCalibration ? '收起机位校准' : '📷 机位校准'}
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
+            )}
+
+            {/* 竖屏 / 手机题中折叠式远程机位校准 */}
+            {!(isWideSplit && showSplitRail) &&
+              showMidCalibration &&
+              session?.camera_connected &&
+              !session?.paused && (
+                <View style={styles.calibBox}>
+                  <View style={styles.calibHeader}>
+                    <Text style={styles.calibOkTitle}>题中远程机位校准（零 AI 费用）</Text>
+                    <Pressable
+                      disabled={remoteShutterBusy}
+                      onPress={() => void handleRemoteCameraCapture('capture_preview')}
+                      style={[styles.primarySmallBtn, remoteShutterBusy && { opacity: 0.5 }]}
+                    >
+                      <Text style={styles.primarySmallBtnText}>🔭 看一眼取景</Text>
+                    </Pressable>
+                  </View>
+                  {session.has_preview_frame && (
+                    <View style={styles.previewFrameBox}>
+                      <Image
+                        source={deskImageSource(
+                          session.session_id,
+                          'preview-frame',
+                          session.preview_revision || 0,
+                          authToken
+                        )}
+                        style={styles.previewImg}
+                        resizeMode="contain"
+                      />
+                    </View>
+                  )}
+                  <View style={styles.calibControls}>
+                    <View style={styles.zoomRow}>
+                      <Text style={styles.mutedSmall}>远程变焦:</Text>
+                      {([1, 1.5, 2] as const).map((z) => {
+                        const active = (session.camera_settings?.zoom ?? 1) === z
+                        return (
+                          <Pressable
+                            key={z}
+                            onPress={() => void handleUpdateCameraSettings({ zoom: z }, true)}
+                            style={[styles.zoomChip, active && styles.zoomChipActive]}
+                          >
+                            <Text style={[styles.zoomChipText, active && styles.zoomChipTextActive]}>
+                              {z}×
+                            </Text>
+                          </Pressable>
+                        )
+                      })}
+                      <Pressable
+                        onPress={() => {
+                          const cur = session.camera_settings?.rotation ?? 0
+                          const next = (((cur + 90) % 360) as 0 | 90 | 180 | 270)
+                          void handleUpdateCameraSettings({ rotation: next }, true)
+                        }}
+                        style={styles.outlineChip}
+                      >
+                        <Text style={styles.outlineChipText}>
+                          🔄 {session.camera_settings?.rotation ?? 0}°
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() =>
+                          void handleUpdateCameraSettings(
+                            { dim_screen: !session.camera_settings?.dim_screen },
+                            false
+                          )
+                        }
+                        style={styles.outlineChip}
+                      >
+                        <Text style={styles.outlineChipText}>
+                          {session.camera_settings?.dim_screen ? '☀️ 亮屏' : '🌙 熄暗手机屏'}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                </View>
+              )}
+
+            {/* 单机兜底入口（未连 iPhone 或相机失联时用 iPad 本机相机直接拍） */}
+            {(!session?.camera_connected || cameraStale) && !session?.paused && !showCorrection && (
+              <View style={styles.remoteBar}>
+                <Pressable onPress={() => void handleSingleDeviceCapture('clean')}>
+                  <Text style={styles.linkText}>
+                    {problem.has_clean_frame ? '重拍干净原题' : '单机拍原题 (T0 预解)'}
+                  </Text>
+                </Pressable>
+                {hintsUsed < maxHints && (
+                  <Pressable onPress={() => void handleSingleDeviceCapture('draft')}>
+                    <Text style={styles.linkText}>单机拍当前草稿求助</Text>
+                  </Pressable>
+                )}
+              </View>
+            )}
+          </View>
+
+            {/* 右侧常驻参考与远程机位栏（iPad Pro 横屏 / iPhone Duo 展开态专属） */}
+            {isWideSplit && showSplitRail && (
+              <View style={[styles.sidePanel, { flex: 2 }]}>
+                <View style={styles.calibHeader}>
+                  <Text style={styles.eyebrow}>对照图与机位侧栏</Text>
+                  <View style={styles.modeBtns}>
+                    {(
+                      [
+                        ['clean', '干净原题'],
+                        ['preview', '实时取景'],
+                        ['extract', '已识题干'],
+                      ] as const
+                    ).map(([tabKey, tabLabel]) => (
+                      <Pressable
+                        key={tabKey}
+                        onPress={() => setRailTab(tabKey)}
+                        style={[styles.miniTab, railTab === tabKey && styles.miniTabActive]}
+                      >
+                        <Text style={styles.miniTabText}>{tabLabel}</Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                </View>
+
+                {railTab === 'clean' && (
+                  <View style={{ gap: 10 }}>
+                    {problem.has_clean_frame && session?.session_id ? (
+                      <View style={styles.railImageBox}>
+                        <Image
+                          source={deskImageSource(
+                            session.session_id,
+                            'clean-frame',
+                            problem.draft_revision,
+                            authToken
+                          )}
+                          style={styles.railImage}
+                          resizeMode="contain"
+                        />
+                        {activeHint?.region?.bbox && (
+                          <View
+                            pointerEvents="none"
+                            style={[
+                              styles.amberHighlightBox,
+                              {
+                                left: `${activeHint.region.bbox[0] * 100}%`,
+                                top: `${activeHint.region.bbox[1] * 100}%`,
+                                width: `${(activeHint.region.bbox[2] - activeHint.region.bbox[0]) * 100}%`,
+                                height: `${(activeHint.region.bbox[3] - activeHint.region.bbox[1]) * 100}%`,
+                              },
+                            ]}
+                          />
+                        )}
+                      </View>
+                    ) : (
+                      <View style={styles.railEmptyBox}>
+                        <Text style={styles.mutedSmall}>
+                          尚未定格干净原题（T0），点击下方「远程拍原题」后将常驻在此并自动高亮线索区域。
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+                )}
+
+                {railTab === 'preview' && (
+                  <View style={{ gap: 10 }}>
+                    {session?.has_preview_frame && session?.session_id ? (
+                      <View style={styles.railImageBox}>
+                        <Image
+                          source={deskImageSource(
+                            session.session_id,
+                            'preview-frame',
+                            session.preview_revision || 0,
+                            authToken
+                          )}
+                          style={styles.railImage}
+                          resizeMode="contain"
+                        />
+                      </View>
+                    ) : (
+                      <View style={styles.railEmptyBox}>
+                        <Text style={styles.mutedSmall}>
+                          点下方「🔭 看一眼取景」实时检查头顶 iPhone 画面构图（零 AI 费用）。
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+                )}
+
+                {railTab === 'extract' && (
+                  <View style={styles.extractDrawer}>
+                    {problem.problem_extract?.problem_text ? (
+                      <MathText
+                        text={problem.problem_extract.problem_text}
+                        style={{ fontSize: 15, color: '#ecf4ee', lineHeight: 22 }}
+                      />
+                    ) : (
+                      <Text style={styles.mutedSmall}>定格原题后，此处将显示不剧透的已识别题干供核对。</Text>
+                    )}
+                  </View>
+                )}
+
+                {session?.camera_connected && !session?.paused && (
+                  <View style={styles.calibControls}>
+                    <View style={styles.zoomRow}>
+                      <Pressable
+                        disabled={remoteShutterBusy}
+                        onPress={() => {
+                          setRailTab('preview')
+                          void handleRemoteCameraCapture('capture_preview')
+                        }}
+                        style={[styles.primarySmallBtn, remoteShutterBusy && { opacity: 0.5 }]}
+                      >
+                        <Text style={styles.primarySmallBtnText}>🔭 看一眼取景</Text>
+                      </Pressable>
+                      {([1, 1.5, 2] as const).map((z) => {
+                        const active = (session.camera_settings?.zoom ?? 1) === z
+                        return (
+                          <Pressable
+                            key={z}
+                            onPress={() => void handleUpdateCameraSettings({ zoom: z }, true)}
+                            style={[styles.zoomChip, active && styles.zoomChipActive]}
+                          >
+                            <Text style={[styles.zoomChipText, active && styles.zoomChipTextActive]}>
+                              {z}×
+                            </Text>
+                          </Pressable>
+                        )
+                      })}
+                    </View>
+                    <View style={styles.zoomRow}>
+                      <Pressable
+                        onPress={() => {
+                          const cur = session.camera_settings?.rotation ?? 0
+                          const next = (((cur + 90) % 360) as 0 | 90 | 180 | 270)
+                          void handleUpdateCameraSettings({ rotation: next }, true)
+                        }}
+                        style={styles.outlineChip}
+                      >
+                        <Text style={styles.outlineChipText}>
+                          🔄 旋转 90° ({session.camera_settings?.rotation ?? 0}°)
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() =>
+                          void handleUpdateCameraSettings(
+                            { dim_screen: !session.camera_settings?.dim_screen },
+                            false
+                          )
+                        }
+                        style={styles.outlineChip}
+                      >
+                        <Text style={styles.outlineChipText}>
+                          {session.camera_settings?.dim_screen ? '☀️ 亮起手机屏' : '🌙 熄暗手机屏'}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                )}
+              </View>
+            )}
+          </View>
+        )}
+
+        {/* 近 14 天陪练、A/B 对照与次日迁移复查 */}
+        {!problem && logs.length > 0 && (
+          <View style={styles.historyPanel}>
+            <View style={styles.calibHeader}>
+              <View>
+                <Text style={styles.historyTitle}>近 14 天陪练与次日复查</Text>
+                <Text style={styles.mutedSmall}>次日盖住旧稿，检验能否独立写出第一步</Text>
+              </View>
+              {stats && stats.overall.count > 0 && (
+                <Pressable onPress={() => setShowStats((v) => !v)} style={styles.outlineChip}>
+                  <Text style={styles.outlineChipText}>
+                    {showStats ? '收起 A/B 对照' : '查看两周 A/B 对照'}
+                  </Text>
+                </Pressable>
+              )}
+            </View>
+
+            {showStats && stats && (
+              <View style={[styles.statsGrid, isTablet && { flexDirection: 'row' }]}>
+                {[
+                  { title: 'A 组 · 固定时间轻提醒', bucket: stats.A_timer },
+                  { title: 'B 组 · 纸面进度感知', bucket: stats.B_vision },
+                ].map(({ title, bucket }) => (
+                  <View key={title} style={styles.statCard}>
+                    <Text style={styles.statTitle}>{title}</Text>
+                    {bucket.count === 0 ? (
+                      <Text style={styles.mutedSmall}>暂无记录</Text>
+                    ) : (
+                      <Text style={styles.statLine}>
+                        题数 {bucket.count} · 均耗 {formatDuration(bucket.avg_duration_sec)} · 最长{' '}
+                        {formatDuration(bucket.max_duration_sec)} · 均提示 {bucket.avg_hints} ·
+                        次日通过{' '}
+                        {bucket.transfer_pass_rate !== null
+                          ? `${Math.round(bucket.transfer_pass_rate * 100)}%`
+                          : '待测'}
+                      </Text>
+                    )}
+                  </View>
+                ))}
+              </View>
+            )}
+
+            {logs.slice(0, 10).map((item) => (
+              <View key={item.id} style={styles.logItem}>
+                <View style={{ flex: 1, gap: 3 }}>
+                  <Text style={styles.logTitle}>
+                    {item.problem_label}
+                    {item.topic_tag ? ` · ${item.topic_tag}` : ''}
+                  </Text>
+                  <Text style={styles.mutedSmall}>
+                    {item.study_date} · {item.experiment_mode === 'B_vision' ? 'B 纸面' : 'A 计时'} ·{' '}
+                    {formatDuration(item.duration_sec)} · {item.hints_count} 条提示
+                  </Text>
+                  {item.park_note ? <Text style={styles.logNote}>{item.park_note}</Text> : null}
+                  {item.transfer_prompt ? (
+                    <Text style={styles.amberSmall}>{item.transfer_prompt}</Text>
+                  ) : null}
+                </View>
+
+                <View style={styles.logActions}>
+                  {item.transfer_status === 'pending' ? (
+                    <>
+                      <Pressable
+                        onPress={() => void handleTransferUpdate(item.id, 'step1_ok')}
+                        style={styles.outlineChip}
+                      >
+                        <Text style={styles.outlineChipText}>第一步独立 ✓</Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() => void handleTransferUpdate(item.id, 'full_ok')}
+                        style={styles.primarySmallBtn}
+                      >
+                        <Text style={styles.primarySmallBtnText}>整题做对 ✓</Text>
+                      </Pressable>
+                    </>
+                  ) : (
+                    <Text style={styles.emeraldText}>
+                      {item.transfer_status === 'full_ok'
+                        ? '次日整题通过 ✓'
+                        : item.transfer_status === 'step1_ok'
+                          ? '次日第一步通过 ✓'
+                          : '已跳过'}
+                    </Text>
+                  )}
+                </View>
+              </View>
+            ))}
+          </View>
+        )}
+      </ScrollView>
+
+      {/* 体面止损弹窗 */}
+      <Modal
+        visible={showParkModal}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowParkModal(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <Text style={styles.eyebrow}>体面收笔 · 留到回看</Text>
+            <Text style={styles.modalTitle}>在纸上或这里留一句</Text>
+            <Text style={styles.mutedSmall}>
+              记录下卡在哪一步，明天盖住旧稿独立写第一步，或带着这句话直接问老师。
+            </Text>
+            <Text style={styles.label}>我已知道…</Text>
+            <TextInput
+              value={parkKnown}
+              onChangeText={setParkKnown}
+              placeholder="例如：两个三角形相似 / 已经配完方"
+              placeholderTextColor="#628679"
+              style={styles.input}
+            />
+            <Text style={styles.label}>还没弄懂…</Text>
+            <TextInput
+              value={parkStuck}
+              onChangeText={setParkStuck}
+              placeholder="例如：怎样用上梯形面积 / 取值范围"
+              placeholderTextColor="#628679"
+              style={styles.input}
+            />
+            <View style={styles.switchRow}>
+              <Text style={styles.outlineChipText}>同时收入错题本（不写答案）</Text>
+              <Switch
+                value={saveToMistakes}
+                onValueChange={setSaveToMistakes}
+                trackColor={{ false: '#23453d', true: '#3f8c73' }}
+                thumbColor="#daf1ce"
+              />
+            </View>
+            <View style={styles.modalBtns}>
+              <Pressable onPress={() => setShowParkModal(false)} style={styles.outlineChip}>
+                <Text style={styles.outlineChipText}>返回继续</Text>
+              </Pressable>
+              <Pressable onPress={() => void handleFinish(true)} style={styles.primaryBtn}>
+                <Text style={styles.primaryBtnText}>留好记号，做下一题</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+    </SafeAreaView>
+  )
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1, backgroundColor: '#0c1f1b' },
+  guardBox: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 32,
+    gap: 14,
+  },
+  guardTitle: { color: '#f3f5ec', fontSize: 20, fontWeight: '700', textAlign: 'center' },
+  guardDesc: { color: '#a8c5b8', fontSize: 14, textAlign: 'center', lineHeight: 22, maxWidth: 420 },
+  header: {
+    borderBottomWidth: 1,
+    borderBottomColor: '#1d3e37',
+    paddingVertical: 12,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  headerLeft: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  headerRight: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+  brandTitle: { color: '#f3f5ec', fontSize: 18, fontWeight: '700' },
+  brandSub: { color: '#8cb0a1', fontSize: 12 },
+  outlineChip: {
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#2a544b',
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+  },
+  outlineChipText: { color: '#cde2d7', fontSize: 12 },
+  statusPill: { borderRadius: 99, borderWidth: 1, paddingHorizontal: 10, paddingVertical: 5 },
+  statusPillOk: { backgroundColor: '#174237', borderColor: '#2c6b5a' },
+  statusPillWarn: { backgroundColor: 'rgba(120,53,15,0.55)', borderColor: '#b45309' },
+  statusPillMuted: { backgroundColor: '#142d28', borderColor: '#244740' },
+  statusPillText: { color: '#dceee4', fontSize: 11, fontWeight: '600' },
+  body: { paddingVertical: 18, gap: 16, paddingBottom: 40 },
+  errorBanner: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(244,63,94,0.45)',
+    backgroundColor: 'rgba(76,5,25,0.65)',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  errorBannerText: { color: '#fecdd3', fontSize: 13, flex: 1 },
+  errorDismiss: { color: '#fda4af', fontSize: 12, textDecorationLine: 'underline', marginLeft: 12 },
+  noticeBanner: {
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(16,185,129,0.35)',
+    backgroundColor: 'rgba(6,78,59,0.45)',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  noticeBannerText: { color: '#a7f3d0', fontSize: 13, textAlign: 'center' },
+  sceneGrid: { gap: 16 },
+  sceneGridRow: { flexDirection: 'row', alignItems: 'flex-start' },
+  activeSplitGrid: { gap: 16 },
+  activeSplitGridRow: { flexDirection: 'row', alignItems: 'stretch' },
+  railImageBox: {
+    width: '100%',
+    height: 260,
+    borderRadius: 14,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: '#2c5d51',
+    backgroundColor: 'rgba(0,0,0,0.45)',
+  },
+  railImage: { width: '100%', height: '100%' },
+  railEmptyBox: {
+    minHeight: 160,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    borderColor: '#29564b',
+    backgroundColor: '#0e231f',
+    padding: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  panel: {
+    borderRadius: 24,
+    borderWidth: 1,
+    borderColor: '#21473f',
+    backgroundColor: '#122d27',
+    padding: 20,
+    gap: 14,
+  },
+  sidePanel: {
+    borderRadius: 24,
+    borderWidth: 1,
+    borderColor: '#21473f',
+    backgroundColor: '#102823',
+    padding: 20,
+    gap: 14,
+  },
+  eyebrow: { color: '#89b5a2', fontSize: 11, letterSpacing: 1.4, fontWeight: '600' },
+  heroTitle: { color: '#f5f6ee', fontSize: 22, fontWeight: '700' },
+  heroDesc: { color: '#9dbab0', fontSize: 13, lineHeight: 20 },
+  formRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
+  label: { color: '#a8c5b8', fontSize: 13 },
+  input: {
+    minHeight: 44,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#2a544b',
+    backgroundColor: '#0e231f',
+    paddingHorizontal: 12,
+    color: '#f3f5ec',
+    fontSize: 14,
+  },
+  segmentRow: { flexDirection: 'row', gap: 8 },
+  segmentBtn: {
+    flex: 1,
+    minHeight: 44,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#2a544b',
+    backgroundColor: '#0e231f',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 6,
+  },
+  segmentBtnActive: { backgroundColor: '#daf1ce', borderColor: '#b9e6b2' },
+  segmentText: { color: '#b9d3c7', fontSize: 12, fontWeight: '600' },
+  segmentTextActive: { color: '#11392e' },
+  modeBar: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#1f413a',
+    backgroundColor: '#0f2521',
+    padding: 10,
+  },
+  modeBtns: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  miniTab: {
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#254a41',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  miniTabActive: { backgroundColor: '#225849', borderColor: '#4c8f7b' },
+  miniTabText: { color: '#e6f3ec', fontSize: 12 },
+  switchRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  mutedSmall: { color: '#8db2a2', fontSize: 12 },
+  primaryBtnLarge: {
+    minHeight: 52,
+    borderRadius: 16,
+    backgroundColor: '#daf1ce',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  primaryBtn: {
+    minHeight: 46,
+    borderRadius: 16,
+    backgroundColor: '#daf1ce',
+    paddingHorizontal: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  primaryBtnText: { color: '#11392e', fontSize: 15, fontWeight: '700' },
+  primarySmallBtn: {
+    borderRadius: 10,
+    backgroundColor: '#daf1ce',
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  primarySmallBtnText: { color: '#11392e', fontSize: 12, fontWeight: '700' },
+  secondaryBtn: {
+    minHeight: 46,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#3c7465',
+    backgroundColor: '#18443a',
+    paddingHorizontal: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  secondaryBtnText: { color: '#eaf5ed', fontSize: 14, fontWeight: '600' },
+  outlineBtn: {
+    minHeight: 46,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#2d584d',
+    paddingHorizontal: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  outlineBtnText: { color: '#d6eae0', fontSize: 14 },
+  ghostBtn: {
+    minHeight: 46,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  ghostBtnText: { color: '#a5c5b8', fontSize: 14 },
+  calibBox: {
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(16,185,129,0.32)',
+    backgroundColor: 'rgba(6,78,59,0.28)',
+    padding: 14,
+    gap: 10,
+  },
+  calibHeader: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  calibOkTitle: { color: '#a7f3d0', fontSize: 14, fontWeight: '700' },
+  previewFrameBox: {
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#2c5d51',
+    backgroundColor: 'rgba(0,0,0,0.45)',
+    overflow: 'hidden',
+  },
+  previewImg: { width: '100%', height: 170 },
+  calibControls: {
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(16,185,129,0.2)',
+    paddingTop: 10,
+    gap: 8,
+  },
+  zoomRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
+  zoomChip: {
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#2b584d',
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+  },
+  zoomChipActive: { backgroundColor: '#daf1ce', borderColor: '#daf1ce' },
+  zoomChipText: { color: '#c0ddd0', fontSize: 12, fontWeight: '600' },
+  zoomChipTextActive: { color: '#11392e' },
+  qrBlock: { alignItems: 'center', gap: 12 },
+  codeCard: {
+    width: '100%',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#2c5e52',
+    backgroundColor: '#0b1d19',
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+  },
+  bigPairCode: { color: '#daf1ce', fontSize: 26, fontWeight: '800', letterSpacing: 6, marginTop: 4 },
+  privacyFoot: {
+    borderTopWidth: 1,
+    borderTopColor: '#1d3e37',
+    paddingTop: 10,
+    color: '#7fa395',
+    fontSize: 11,
+    lineHeight: 17,
+  },
+  linkText: { color: '#8fd4b6', fontSize: 12, textDecorationLine: 'underline' },
+  stageCard: {
+    minHeight: 460,
+    borderRadius: 28,
+    borderWidth: 1,
+    borderColor: '#21473f',
+    backgroundColor: '#12302a',
+    padding: 20,
+    justifyContent: 'space-between',
+    gap: 16,
+  },
+  stageCardInvite: {
+    borderColor: 'rgba(251,191,36,0.75)',
+    backgroundColor: '#14352f',
+  },
+  stageHeader: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  stageMeta: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+  stageTools: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8 },
+  problemTitle: { color: '#eaf3eb', fontSize: 16, fontWeight: '700' },
+  topicChip: {
+    borderRadius: 99,
+    backgroundColor: '#1a433a',
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+  },
+  topicChipText: { color: '#c7e6d5', fontSize: 12 },
+  amberText: { color: '#fde68a', fontSize: 12, fontWeight: '600' },
+  amberSmall: { color: '#fcd34d', fontSize: 12 },
+  emeraldText: { color: '#6ee7b7', fontSize: 12, fontWeight: '600' },
+  extractDrawer: {
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#285449',
+    backgroundColor: '#0e231f',
+    padding: 14,
+    gap: 10,
+  },
+  extractImg: { width: '100%', height: 165, borderRadius: 10, backgroundColor: 'rgba(0,0,0,0.4)' },
+  stageCenter: {
+    minHeight: 200,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 16,
+  },
+  centerStack: { alignItems: 'center', gap: 12, maxWidth: 520 },
+  bigHeadline: {
+    color: '#f7f8f0',
+    fontSize: 22,
+    fontWeight: '700',
+    textAlign: 'center',
+    lineHeight: 32,
+  },
+  quietText: { color: '#a6c4b7', fontSize: 14, textAlign: 'center' },
+  hintWrap: { width: '100%', maxWidth: 560, alignItems: 'center', gap: 14 },
+  clarifyRow: { flexDirection: 'row', width: '100%', gap: 8, alignItems: 'center' },
+  cleanOverlayBox: {
+    width: '100%',
+    maxWidth: 420,
+    height: 210,
+    borderRadius: 14,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: '#316356',
+    backgroundColor: 'rgba(0,0,0,0.45)',
+  },
+  cleanOverlayImg: { width: '100%', height: '100%' },
+  amberHighlightBox: {
+    position: 'absolute',
+    borderRadius: 8,
+    borderWidth: 2,
+    borderColor: '#fcd34d',
+    backgroundColor: 'rgba(252,211,77,0.18)',
+  },
+  correctionWrap: { width: '100%', maxWidth: 480, gap: 10 },
+  draftTapBox: {
+    width: '100%',
+    height: 210,
+    borderRadius: 14,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: '#316356',
+    backgroundColor: 'rgba(0,0,0,0.45)',
+  },
+  draftTapImg: { width: '100%', height: '100%' },
+  focusOverlay: {
+    position: 'absolute',
+    borderRadius: 8,
+    borderWidth: 2,
+    borderColor: '#6ee7b7',
+    backgroundColor: 'rgba(110,231,183,0.18)',
+  },
+  subQRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  footerBtns: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 10,
+  },
+  remoteBar: {
+    borderTopWidth: 1,
+    borderTopColor: '#1c4038',
+    paddingTop: 12,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+  },
+  historyPanel: {
+    borderRadius: 24,
+    borderWidth: 1,
+    borderColor: '#1d3e37',
+    backgroundColor: '#102621',
+    padding: 18,
+    gap: 12,
+  },
+  historyTitle: { color: '#e6f0e9', fontSize: 16, fontWeight: '700' },
+  statsGrid: { gap: 10 },
+  statCard: {
+    flex: 1,
+    borderRadius: 14,
+    backgroundColor: '#122b26',
+    borderWidth: 1,
+    borderColor: '#1f443c',
+    padding: 12,
+    gap: 4,
+  },
+  statTitle: { color: '#dceee3', fontSize: 13, fontWeight: '700' },
+  statLine: { color: '#a5c5b8', fontSize: 12, lineHeight: 18 },
+  logItem: {
+    borderTopWidth: 1,
+    borderTopColor: '#1b3a33',
+    paddingTop: 10,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  logTitle: { color: '#eef4ec', fontSize: 14, fontWeight: '600' },
+  logNote: { color: '#b5d0c4', fontSize: 12 },
+  logActions: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.72)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  modalCard: {
+    width: '100%',
+    maxWidth: 460,
+    borderRadius: 24,
+    borderWidth: 1,
+    borderColor: '#2c5e52',
+    backgroundColor: '#122e28',
+    padding: 22,
+    gap: 10,
+  },
+  modalTitle: { color: '#f5f6ee', fontSize: 19, fontWeight: '700' },
+  modalBtns: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    alignItems: 'center',
+    gap: 10,
+    marginTop: 8,
+  },
+})

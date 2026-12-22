@@ -40,6 +40,8 @@ import FeynmanHistoryScreen from './src/screens/FeynmanHistoryScreen'
 import FeynmanNewScreen from './src/screens/FeynmanNewScreen'
 import CoachScreen from './src/screens/CoachScreen'
 import ScheduleScreen from './src/screens/ScheduleScreen'
+import DeskScreen from './src/screens/DeskScreen'
+import DeskCameraScreen from './src/screens/DeskCameraScreen'
 import { colors } from './src/lib/theme'
 
 const Stack = createNativeStackNavigator()
@@ -191,11 +193,26 @@ function Router() {
             component={ScheduleScreen}
             options={{ headerShown: true, title: '课程日历' }}
           />
+          <Stack.Screen
+            name="Desk"
+            component={DeskScreen}
+            options={{ headerShown: false }}
+          />
+          <Stack.Screen
+            name="DeskCamera"
+            component={DeskCameraScreen}
+            options={{ headerShown: false }}
+          />
         </>
       ) : (
         <>
           <Stack.Screen name="Login" component={LoginScreen} />
           <Stack.Screen name="Register" component={RegisterScreen} />
+          <Stack.Screen
+            name="DeskCamera"
+            component={DeskCameraScreen}
+            options={{ headerShown: false }}
+          />
         </>
       )}
     </Stack.Navigator>

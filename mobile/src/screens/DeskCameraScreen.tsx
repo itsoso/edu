@@ -1,0 +1,857 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  ActivityIndicator,
+  AppState,
+  AppStateStatus,
+  Pressable,
+  StatusBar,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native'
+import AsyncStorage from '@react-native-async-storage/async-storage'
+import { SafeAreaView } from 'react-native-safe-area-context'
+import { api } from '../lib/api'
+import {
+  deskCameraNative,
+  DeskNativeCameraEvent,
+  NativeDeskCameraView,
+} from '../lib/deskCameraNative'
+
+type PairedInfo = {
+  sessionId: string
+  cameraToken: string
+  experimentMode: 'A_timer' | 'B_vision'
+}
+
+type ZoomPreset = 1 | 1.5 | 2
+type RotationDeg = 0 | 90 | 180 | 270
+
+const CAM_SESSION_KEY = 'edu.desk.nativeCamSession.v1'
+const CAM_PREFS_KEY = 'edu.desk.nativeCamPrefs.v1'
+
+export default function DeskCameraScreen({ navigation }: any) {
+  const [paired, setPaired] = useState<PairedInfo | null>(null)
+  const [scanMode, setScanMode] = useState(deskCameraNative.isSupported)
+  const [codeInput, setCodeInput] = useState('')
+  const [cameraReady, setCameraReady] = useState(false)
+  const [zoom, setZoom] = useState<ZoomPreset>(1)
+  const [rotation, setRotation] = useState<RotationDeg>(0)
+  const [dimScreen, setDimScreen] = useState(false)
+  const [remotePaused, setRemotePaused] = useState(false)
+  const [remoteEnded, setRemoteEnded] = useState(false)
+  const [problemLabel, setProblemLabel] = useState('')
+  const [cleanLocked, setCleanLocked] = useState(false)
+  const [draftCount, setDraftCount] = useState(0)
+  const [statusText, setStatusText] = useState('对准 iPad 上的二维码自动配对，或输入 6 位码')
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const mountedRef = useRef(true)
+  const pairingRef = useRef(false)
+  const pairedRef = useRef<PairedInfo | null>(null)
+  const remotePausedRef = useRef(false)
+  const remoteEndedRef = useRef(false)
+  const remoteProblemIdRef = useRef<string | null>(null)
+  const handledCmdIdsRef = useRef<Set<string>>(new Set())
+  const lastRemoteSettingsKeyRef = useRef<string>('1:0:false')
+  const captureInFlightRef = useRef(false)
+  const idleTickCounterRef = useRef(0)
+
+  useEffect(() => {
+    pairedRef.current = paired
+  }, [paired])
+
+  useEffect(() => {
+    remotePausedRef.current = remotePaused
+    deskCameraNative.setPaused(remotePaused)
+  }, [remotePaused])
+
+  useEffect(() => {
+    remoteEndedRef.current = remoteEnded
+  }, [remoteEnded])
+
+  const savePrefs = useCallback((nextZoom: ZoomPreset, nextRot: RotationDeg) => {
+    void AsyncStorage.setItem(
+      CAM_PREFS_KEY,
+      JSON.stringify({ zoom: nextZoom, rotation: nextRot })
+    ).catch(() => {})
+  }, [])
+
+  const applyLocalCameraConfig = useCallback(
+    (nextZoom: ZoomPreset, nextRot: RotationDeg) => {
+      setZoom(nextZoom)
+      setRotation(nextRot)
+      deskCameraNative.setCameraConfig(nextZoom, nextRot)
+      savePrefs(nextZoom, nextRot)
+    },
+    [savePrefs]
+  )
+
+  const startNativeCamera = useCallback(async (withQrScan: boolean) => {
+    if (!deskCameraNative.isSupported) return
+    setError(null)
+    try {
+      await deskCameraNative.startCamera(withQrScan)
+      if (!mountedRef.current) {
+        deskCameraNative.stopCamera()
+        return
+      }
+      setCameraReady(true)
+      deskCameraNative.setIdleTimerDisabled(true)
+    } catch (e: any) {
+      if (!mountedRef.current) return
+      const code = String(e?.code || e?.message || '')
+      setError(
+        code.includes('permission')
+          ? '请在 iPhone 系统设置中允许 EduMobile 使用后置摄像头'
+          : `相机启动失败：${code || '请重试'}`
+      )
+    }
+  }, [])
+
+  const doPair = useCallback(
+    async (rawCode: string) => {
+      const clean = rawCode.trim().toUpperCase()
+      if (clean.length < 4 || pairingRef.current) return
+      pairingRef.current = true
+      setBusy(true)
+      setError(null)
+      try {
+        const res = await api.pairDeskCamera(clean, 'ios-app')
+        if (!mountedRef.current) return
+        const info: PairedInfo = {
+          sessionId: res.session_id,
+          cameraToken: res.camera_token,
+          experimentMode: res.experiment_mode,
+        }
+        await AsyncStorage.setItem(CAM_SESSION_KEY, JSON.stringify(info)).catch(() => {})
+        pairedRef.current = info
+        setPaired(info)
+        setScanMode(false)
+        setRemoteEnded(false)
+        setRemotePaused(false)
+        remoteProblemIdRef.current = res.problem?.problem_id || null
+        setProblemLabel(res.problem?.label || '')
+        setCleanLocked(Boolean(res.problem?.has_clean_frame))
+        setDraftCount(res.problem?.draft_frame_count || 0)
+        deskCameraNative.setQrScanEnabled(false)
+        await startNativeCamera(false)
+        setStatusText('✓ 原生视觉管道已就绪（10fps 防发热 + Neural Engine 手部防误判）')
+      } catch (e: any) {
+        if (!mountedRef.current) return
+        const msg = String(e?.message || '')
+        setError(
+          msg === 'invalid_or_expired_pair_code'
+            ? '配对码无效或已过期，请在 iPad 刷新'
+            : msg === 'too_many_pair_attempts'
+              ? '尝试次数过多，请稍后再试'
+              : msg || '配对失败'
+        )
+      } finally {
+        pairingRef.current = false
+        if (mountedRef.current) setBusy(false)
+      }
+    },
+    [startNativeCamera]
+  )
+
+  const stopAndEndSession = useCallback((message: string) => {
+    void AsyncStorage.removeItem(CAM_SESSION_KEY).catch(() => {})
+    setRemoteEnded(true)
+    setDimScreen(false)
+    deskCameraNative.setIdleTimerDisabled(false)
+    deskCameraNative.stopCamera()
+    setStatusText(message)
+  }, [])
+
+  const handleCaptureClean = useCallback(async () => {
+    const info = pairedRef.current
+    if (!info || remotePausedRef.current || remoteEndedRef.current || captureInFlightRef.current) {
+      return
+    }
+    captureInFlightRef.current = true
+    setBusy(true)
+    setError(null)
+    setStatusText('正在拍摄高清干净原题（自动四点拉直）…')
+    try {
+      const b64 = await deskCameraNative.captureStillJpeg({
+        deskew: true,
+        maxEdge: 1800,
+        quality: 0.88,
+      })
+      const res = await api.uploadDeskCleanFrame(info.sessionId, b64, info.cameraToken)
+      if (!mountedRef.current) return
+      remoteProblemIdRef.current = res.problem_id
+      setCleanLocked(true)
+      setDraftCount(0)
+      deskCameraNative.resetDiffState()
+      setStatusText('✓ 干净原题已定格 (T0)，正在后台识题并预解蓝图')
+    } catch (e: any) {
+      if (!mountedRef.current) return
+      if (e?.status === 401) {
+        stopAndEndSession('伴学会话已结束，摄像头已自动关闭')
+      } else {
+        setError(`原题拍摄失败：${e?.message || '请确认镜头无遮挡'}`)
+      }
+    } finally {
+      captureInFlightRef.current = false
+      if (mountedRef.current) setBusy(false)
+    }
+  }, [stopAndEndSession])
+
+  const handleCaptureDraft = useCallback(
+    async (hasNewStroke = true) => {
+      const info = pairedRef.current
+      if (!info || remotePausedRef.current || remoteEndedRef.current || captureInFlightRef.current) {
+        return
+      }
+      captureInFlightRef.current = true
+      try {
+        const b64 = await deskCameraNative.captureStillJpeg({
+          deskew: true,
+          maxEdge: 1400,
+          quality: 0.82,
+        })
+        await api.uploadDeskDraftFrame(info.sessionId, b64, hasNewStroke, info.cameraToken)
+        if (!mountedRef.current) return
+        setError(null)
+        setDraftCount((c) => c + 1)
+        setStatusText(`草稿已同步 (${new Date().toLocaleTimeString()})`)
+      } catch (e: any) {
+        if (!mountedRef.current) return
+        const code = String(e?.code || e?.message || '')
+        if (e?.status === 401) {
+          stopAndEndSession('伴学会话已结束，摄像头已自动关闭')
+        } else if (!code.includes('camera_busy') && !code.includes('camera_stopped')) {
+          setStatusText('草稿同步失败，将在下次落笔或点击后重试')
+          setError(`草稿同步失败：${e?.message || '网络或相机暂不可用'}`)
+        }
+      } finally {
+        captureInFlightRef.current = false
+      }
+    },
+    [stopAndEndSession]
+  )
+
+  const handleCapturePreview = useCallback(async () => {
+    const info = pairedRef.current
+    if (!info || remotePausedRef.current || remoteEndedRef.current || captureInFlightRef.current) {
+      return
+    }
+    captureInFlightRef.current = true
+    try {
+      const b64 = await deskCameraNative.captureStillJpeg({
+        deskew: false,
+        maxEdge: 1200,
+        quality: 0.78,
+      })
+      await api.uploadDeskPreviewFrame(info.sessionId, b64, info.cameraToken)
+      if (mountedRef.current) {
+        setError(null)
+        setStatusText('✓ 实时取景校准图已回传 iPad')
+      }
+    } catch (e: any) {
+      if (!mountedRef.current) return
+      const code = String(e?.code || e?.message || '')
+      if (e?.status === 401) {
+        stopAndEndSession('伴学会话已结束，摄像头已自动关闭')
+      } else if (!code.includes('camera_busy') && !code.includes('camera_stopped')) {
+        setError(`取景图回传失败：${e?.message || '请稍后重试'}`)
+      }
+    } finally {
+      captureInFlightRef.current = false
+    }
+  }, [stopAndEndSession])
+
+  // 初始化：读取上次机位偏好 + 尝试续接活跃会话，否则启动原生 QR 扫码
+  useEffect(() => {
+    mountedRef.current = true
+    void (async () => {
+      try {
+        const rawPrefs = await AsyncStorage.getItem(CAM_PREFS_KEY)
+        if (rawPrefs) {
+          const p = JSON.parse(rawPrefs)
+          const z: ZoomPreset = p.zoom === 1.5 || p.zoom === 2 ? p.zoom : 1
+          const r: RotationDeg =
+            p.rotation === 90 || p.rotation === 180 || p.rotation === 270 ? p.rotation : 0
+          setZoom(z)
+          setRotation(r)
+          deskCameraNative.setCameraConfig(z, r)
+        }
+      } catch {
+        /* ignore */
+      }
+
+      try {
+        const rawSess = await AsyncStorage.getItem(CAM_SESSION_KEY)
+        if (rawSess) {
+          const saved = JSON.parse(rawSess) as PairedInfo
+          if (saved?.sessionId && saved?.cameraToken) {
+            const st = await api.getDeskCameraStatus(saved.sessionId, saved.cameraToken)
+            if (mountedRef.current && !st.ended) {
+              pairedRef.current = saved
+              setPaired(saved)
+              setScanMode(false)
+              setRemotePaused(st.paused)
+              if (st.camera_settings) {
+                const cs = st.camera_settings
+                const nz: ZoomPreset = cs.zoom === 1.5 || cs.zoom === 2 ? cs.zoom : 1
+                const nr: RotationDeg =
+                  cs.rotation === 90 || cs.rotation === 180 || cs.rotation === 270 ? cs.rotation : 0
+                lastRemoteSettingsKeyRef.current = `${nz}:${nr}:${Boolean(cs.dim_screen)}`
+                applyLocalCameraConfig(nz, nr)
+                setDimScreen(Boolean(cs.dim_screen))
+              }
+              remoteProblemIdRef.current = st.problem?.problem_id || null
+              setProblemLabel(st.problem?.label || '')
+              setCleanLocked(Boolean(st.problem?.has_clean_frame))
+              setDraftCount(st.problem?.draft_frame_count || 0)
+              await startNativeCamera(false)
+              setStatusText('已自动续接 iPad 会话 · 原生观察中')
+              return
+            }
+            await AsyncStorage.removeItem(CAM_SESSION_KEY).catch(() => {})
+          }
+        }
+      } catch {
+        await AsyncStorage.removeItem(CAM_SESSION_KEY).catch(() => {})
+      }
+
+      if (mountedRef.current && deskCameraNative.isSupported) {
+        await startNativeCamera(true)
+      }
+    })()
+
+    return () => {
+      mountedRef.current = false
+      deskCameraNative.setIdleTimerDisabled(false)
+      deskCameraNative.stopCamera()
+    }
+  }, [startNativeCamera, applyLocalCameraConfig])
+
+  // 订阅原生 Vision / QR / 中断事件
+  useEffect(() => {
+    const unsub = deskCameraNative.subscribe((ev: DeskNativeCameraEvent) => {
+      if (!mountedRef.current) return
+      if (ev.type === 'qr_detected') {
+        if (!pairedRef.current && ev.code) {
+          setCodeInput(ev.code)
+          setStatusText(`已扫到配对码 ${ev.code}，正在连接 iPad…`)
+          void doPair(ev.code)
+        }
+        return
+      }
+      const info = pairedRef.current
+      if (!info || remotePausedRef.current || remoteEndedRef.current) return
+
+      if (ev.type === 'hand_occluded') {
+        setStatusText('Neural Engine 检测到手部遮挡 · 已冻结判断')
+        void api.postDeskObservation(info.sessionId, 'hand_occluded', info.cameraToken).catch(() => {})
+      } else if (ev.type === 'interrupted') {
+        setStatusText('相机被来电或后台中断 · 已冻结判断')
+        void api.postDeskObservation(info.sessionId, 'paper_moved', info.cameraToken).catch(() => {})
+      } else if (ev.type === 'visible') {
+        setStatusText('纸面清晰 · 原生观察中')
+        void api.postDeskObservation(info.sessionId, 'visible', info.cameraToken).catch(() => {})
+      } else if (ev.type === 'repeated_erase') {
+        setStatusText('检测到局部反复擦改 · 同步草稿中')
+        void api
+          .postDeskObservation(info.sessionId, 'repeated_erase', info.cameraToken)
+          .catch(() => {})
+        void handleCaptureDraft(false)
+      } else if (ev.type === 'settled_stroke') {
+        void handleCaptureDraft(true)
+      }
+    })
+    return unsub
+  }, [doPair, handleCaptureDraft])
+
+  // App 切后台暂停原生采集并通知冻结；切回前台恢复采集与防息屏常亮
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (next: AppStateStatus) => {
+      const info = pairedRef.current
+      if (!info || remoteEndedRef.current) return
+      if (next !== 'active') {
+        deskCameraNative.setPaused(true)
+        void api.postDeskObservation(info.sessionId, 'paper_moved', info.cameraToken).catch(() => {})
+      } else {
+        deskCameraNative.setPaused(remotePausedRef.current)
+        deskCameraNative.setIdleTimerDisabled(true)
+      }
+    })
+    return () => sub.remove()
+  }, [])
+
+  // 每 2.5 秒同步 iPad 会话生命周期、远程机位设置、远程快门指令与 idle_tick 心跳
+  useEffect(() => {
+    if (!paired || remoteEnded) return
+    const timer = setInterval(() => {
+      const info = pairedRef.current
+      if (!info) return
+      idleTickCounterRef.current += 1
+      if (idleTickCounterRef.current % 6 === 0 && !remotePausedRef.current) {
+        void api.postDeskObservation(info.sessionId, 'idle_tick', info.cameraToken).catch(() => {})
+      }
+      void api
+        .getDeskCameraStatus(info.sessionId, info.cameraToken)
+        .then((st) => {
+          if (!mountedRef.current) return
+          if (st.ended) {
+            stopAndEndSession('今晚伴学已结束，摄像头已自动关闭')
+            return
+          }
+          setRemotePaused(st.paused)
+          if (st.camera_settings) {
+            const cs = st.camera_settings
+            const nextKey = `${cs.zoom}:${cs.rotation}:${Boolean(cs.dim_screen)}`
+            if (nextKey !== lastRemoteSettingsKeyRef.current) {
+              lastRemoteSettingsKeyRef.current = nextKey
+              const nz: ZoomPreset = cs.zoom === 1.5 || cs.zoom === 2 ? cs.zoom : 1
+              const nr: RotationDeg =
+                cs.rotation === 90 || cs.rotation === 180 || cs.rotation === 270 ? cs.rotation : 0
+              applyLocalCameraConfig(nz, nr)
+              setDimScreen(Boolean(cs.dim_screen))
+            }
+          }
+          const pid = st.problem?.problem_id || null
+          setProblemLabel(st.problem?.label || '')
+          if (pid && pid !== remoteProblemIdRef.current) {
+            remoteProblemIdRef.current = pid
+            setCleanLocked(Boolean(st.problem?.has_clean_frame))
+            setDraftCount(st.problem?.draft_frame_count || 0)
+            deskCameraNative.resetDiffState()
+            setStatusText(`已切换到 ${st.problem?.label || '新题'} · 可在 iPad 远程拍原题`)
+          }
+          const cmd = st.pending_command
+          if (!st.paused && cmd && !handledCmdIdsRef.current.has(cmd.id) && !captureInFlightRef.current) {
+            handledCmdIdsRef.current.add(cmd.id)
+            if (handledCmdIdsRef.current.size > 50) {
+              const oldest = handledCmdIdsRef.current.values().next().value
+              if (oldest) handledCmdIdsRef.current.delete(oldest)
+            }
+            void api.getDeskCameraStatus(info.sessionId, info.cameraToken, cmd.id).catch(() => {})
+            if (cmd.action === 'capture_clean') {
+              void handleCaptureClean()
+            } else if (cmd.action === 'capture_draft') {
+              void handleCaptureDraft(false)
+            } else if (cmd.action === 'capture_preview') {
+              void handleCapturePreview()
+            }
+          }
+        })
+        .catch((err: any) => {
+          if (err?.status === 401 && mountedRef.current) {
+            stopAndEndSession('伴学会话已结束，摄像头已自动关闭')
+          }
+        })
+    }, 2500)
+    return () => clearInterval(timer)
+  }, [
+    paired,
+    remoteEnded,
+    applyLocalCameraConfig,
+    handleCaptureClean,
+    handleCaptureDraft,
+    handleCapturePreview,
+    stopAndEndSession,
+  ])
+
+  const cycleRotation = () => {
+    const next = (((rotation + 90) % 360) as RotationDeg)
+    applyLocalCameraConfig(zoom, next)
+  }
+
+  return (
+    <SafeAreaView style={styles.container} edges={['top', 'bottom', 'left', 'right']}>
+      <StatusBar barStyle="light-content" backgroundColor="#000" />
+
+      {/* 纯黑 OLED 省电防发热罩（保持原生长亮与远程快门常驻） */}
+      {dimScreen && paired && !remoteEnded && (
+        <Pressable style={styles.dimOverlay} onPress={() => setDimScreen(false)}>
+          <Text style={styles.dimTitle}>🌙 低亮省电观察中（轻点任意处唤醒）</Text>
+          <Text style={styles.dimSub}>
+            {statusText} · {zoom}× · {rotation}°
+          </Text>
+        </Pressable>
+      )}
+
+      {!paired ? (
+        <View style={styles.pairWrap}>
+          <View style={styles.topBar}>
+            <Pressable onPress={() => navigation.goBack()} style={styles.backBtn}>
+              <Text style={styles.backText}>← 返回</Text>
+            </Pressable>
+            <Text style={styles.topTitle}>📷 下一笔 · 原生观察眼</Text>
+            <View style={{ width: 56 }} />
+          </View>
+
+          {NativeDeskCameraView && scanMode ? (
+            <View style={styles.scannerBox}>
+              <NativeDeskCameraView style={StyleSheet.absoluteFill} />
+              <View pointerEvents="none" style={styles.scanFrame}>
+                <Text style={styles.scanHint}>对准 iPad 上的配对二维码</Text>
+              </View>
+            </View>
+          ) : (
+            <View style={styles.noCamBanner}>
+              <Text style={styles.noCamText}>
+                {deskCameraNative.isSupported
+                  ? '输入 iPad 上的 6 位配对码即可连接'
+                  : '当前环境无原生相机预览，支持手动输入配对码'}
+              </Text>
+            </View>
+          )}
+
+          <View style={styles.pairForm}>
+            <Text style={styles.privacyNote}>
+              仅开后置主摄拍纸面，不请求麦克风，不录视频文件，免登录接入。
+            </Text>
+            {error && <Text style={styles.errText}>{error}</Text>}
+            <View style={styles.codeRow}>
+              <TextInput
+                value={codeInput}
+                onChangeText={(t) => setCodeInput(t.toUpperCase())}
+                placeholder="输入 6 位配对码"
+                placeholderTextColor="#5c8274"
+                autoCapitalize="characters"
+                autoCorrect={false}
+                maxLength={8}
+                style={styles.codeInput}
+              />
+              <Pressable
+                disabled={busy || codeInput.trim().length < 4}
+                onPress={() => void doPair(codeInput)}
+                style={[
+                  styles.pairBtn,
+                  (busy || codeInput.trim().length < 4) && { opacity: 0.45 },
+                ]}
+              >
+                {busy ? (
+                  <ActivityIndicator color="#11392e" />
+                ) : (
+                  <Text style={styles.pairBtnText}>配对</Text>
+                )}
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      ) : remoteEnded ? (
+        <View style={styles.endedWrap}>
+          <Text style={{ fontSize: 44 }}>🌙</Text>
+          <Text style={styles.endedTitle}>今晚伴学已结束</Text>
+          <Text style={styles.endedSub}>
+            原生后置摄像头已自动关闭，所有内存纸面帧已清空。
+          </Text>
+          <View style={styles.endedBtns}>
+            <Pressable
+              onPress={() => {
+                setPaired(null)
+                pairedRef.current = null
+                setRemoteEnded(false)
+                setCodeInput('')
+                setScanMode(deskCameraNative.isSupported)
+                void startNativeCamera(true)
+              }}
+              style={styles.secondaryBtn}
+            >
+              <Text style={styles.secondaryBtnText}>重新扫码配对</Text>
+            </Pressable>
+            <Pressable onPress={() => navigation.goBack()} style={styles.backBtn}>
+              <Text style={styles.backText}>返回首页</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : (
+        <View style={styles.liveWrap}>
+          <View style={styles.previewArea}>
+            {NativeDeskCameraView ? (
+              <NativeDeskCameraView style={StyleSheet.absoluteFill} />
+            ) : (
+              <View style={styles.previewFallback}>
+                <Text style={styles.dimSub}>原生相机预览不可用</Text>
+              </View>
+            )}
+            <View pointerEvents="none" style={styles.guideFrame}>
+              <View style={styles.guideTop}>
+                <Text style={styles.guideBadge}>
+                  上方：题干区 ({zoom}× · {rotation}°)
+                </Text>
+                {problemLabel ? <Text style={styles.guideBadge}>{problemLabel}</Text> : null}
+              </View>
+              <View style={styles.guideBottom}>
+                <Text style={styles.guideBadge}>
+                  下方：草稿区 · 已同步 {draftCount} 帧{remotePaused ? ' · 已暂停' : ''}
+                </Text>
+              </View>
+            </View>
+          </View>
+
+          <View style={styles.controls}>
+            <View style={styles.statusRow}>
+              <Text style={styles.statusText} numberOfLines={1}>
+                {remotePaused ? '⏸ iPad 已暂停，停止采集' : statusText}
+              </Text>
+              <Pressable onPress={() => setDimScreen(true)} style={styles.smallChip}>
+                <Text style={styles.smallChipText}>🌙 低亮省电</Text>
+              </Pressable>
+            </View>
+
+            <View style={styles.tuneRow}>
+              <View style={styles.zoomGroup}>
+                <Text style={styles.tuneLabel}>硬件变焦:</Text>
+                {([1, 1.5, 2] as ZoomPreset[]).map((z) => (
+                  <Pressable
+                    key={z}
+                    onPress={() => applyLocalCameraConfig(z, rotation)}
+                    style={[styles.zoomBtn, zoom === z && styles.zoomBtnActive]}
+                  >
+                    <Text style={[styles.zoomBtnText, zoom === z && styles.zoomBtnTextActive]}>
+                      {z}×
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+              <Pressable onPress={cycleRotation} style={styles.smallChip}>
+                <Text style={styles.smallChipText}>🔄 {rotation}°</Text>
+              </Pressable>
+            </View>
+
+            {error && <Text style={styles.errText}>{error}</Text>}
+
+            {!cameraReady && deskCameraNative.isSupported && (
+              <Pressable
+                onPress={() => void startNativeCamera(false)}
+                style={styles.retryCamBtn}
+              >
+                <Text style={styles.retryCamBtnText}>🔄 重新启动原生相机</Text>
+              </Pressable>
+            )}
+
+            <View style={styles.actionRow}>
+              <Pressable
+                disabled={busy || !cameraReady || remotePaused}
+                onPress={() => void handleCaptureClean()}
+                style={[
+                  styles.primaryAction,
+                  (busy || !cameraReady || remotePaused) && { opacity: 0.45 },
+                ]}
+              >
+                <Text style={styles.primaryActionText}>
+                  {cleanLocked ? '📸 重拍原题' : '📸 定格原题 (T0)'}
+                </Text>
+              </Pressable>
+              <Pressable
+                disabled={!cameraReady || remotePaused}
+                onPress={() => void handleCaptureDraft(true)}
+                style={[styles.secondaryAction, (!cameraReady || remotePaused) && { opacity: 0.45 }]}
+              >
+                <Text style={styles.secondaryActionText}>📝 同步草稿</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      )}
+    </SafeAreaView>
+  )
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, backgroundColor: '#000' },
+  dimOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 50,
+    backgroundColor: 'rgba(0,0,0,0.97)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+    gap: 10,
+  },
+  dimTitle: { color: '#7fa897', fontSize: 15, fontWeight: '600' },
+  dimSub: { color: '#56786b', fontSize: 12, textAlign: 'center' },
+  pairWrap: { flex: 1, backgroundColor: '#0c1f1b' },
+  topBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+  },
+  backBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#29564b',
+  },
+  backText: { color: '#cbe4d8', fontSize: 13 },
+  topTitle: { color: '#eef4ec', fontSize: 16, fontWeight: '700' },
+  scannerBox: {
+    flex: 1,
+    marginHorizontal: 16,
+    borderRadius: 24,
+    overflow: 'hidden',
+    backgroundColor: '#000',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  scanFrame: {
+    width: 220,
+    height: 220,
+    borderRadius: 24,
+    borderWidth: 2,
+    borderColor: '#a7e8b8',
+    justifyContent: 'flex-end',
+    alignItems: 'center',
+    paddingBottom: 14,
+  },
+  scanHint: {
+    color: '#e5f7ea',
+    fontSize: 12,
+    backgroundColor: 'rgba(0,0,0,0.55)',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  noCamBanner: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 24,
+  },
+  noCamText: { color: '#9ab9ac', fontSize: 14, textAlign: 'center' },
+  pairForm: { padding: 18, gap: 12 },
+  privacyNote: { color: '#92b4a6', fontSize: 12, textAlign: 'center', lineHeight: 18 },
+  errText: { color: '#fda4af', fontSize: 12, textAlign: 'center' },
+  codeRow: { flexDirection: 'row', gap: 10 },
+  codeInput: {
+    flex: 1,
+    height: 50,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#2d5b50',
+    backgroundColor: '#0e2520',
+    color: '#daf1ce',
+    fontSize: 20,
+    fontWeight: '700',
+    letterSpacing: 4,
+    textAlign: 'center',
+  },
+  pairBtn: {
+    width: 92,
+    height: 50,
+    borderRadius: 16,
+    backgroundColor: '#daf1ce',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pairBtnText: { color: '#11392e', fontSize: 15, fontWeight: '700' },
+  endedWrap: {
+    flex: 1,
+    backgroundColor: '#0c1f1b',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 28,
+    gap: 14,
+  },
+  endedTitle: { color: '#eef4ec', fontSize: 20, fontWeight: '700' },
+  endedSub: { color: '#95b5a7', fontSize: 13, textAlign: 'center', lineHeight: 20 },
+  endedBtns: { flexDirection: 'row', gap: 12, marginTop: 8 },
+  secondaryBtn: {
+    paddingHorizontal: 18,
+    paddingVertical: 11,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#2f6155',
+    backgroundColor: '#153730',
+  },
+  secondaryBtnText: { color: '#d8eee3', fontSize: 13, fontWeight: '600' },
+  liveWrap: { flex: 1 },
+  previewArea: { flex: 1, backgroundColor: '#000', overflow: 'hidden' },
+  previewFallback: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  guideFrame: {
+    ...StyleSheet.absoluteFillObject,
+    margin: 14,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: 'rgba(134,239,172,0.4)',
+    justifyContent: 'space-between',
+    padding: 10,
+  },
+  guideTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  guideBottom: { flexDirection: 'row', justifyContent: 'flex-start' },
+  guideBadge: {
+    color: '#e6f9ec',
+    fontSize: 11,
+    backgroundColor: 'rgba(0,0,0,0.55)',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+    overflow: 'hidden',
+  },
+  controls: {
+    backgroundColor: '#0e201c',
+    borderTopWidth: 1,
+    borderTopColor: '#1f423a',
+    padding: 14,
+    gap: 10,
+  },
+  statusRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  statusText: { flex: 1, color: '#a8c5b8', fontSize: 12 },
+  tuneRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  zoomGroup: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  tuneLabel: { color: '#88ab9c', fontSize: 12 },
+  zoomBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#285046',
+    backgroundColor: '#132f29',
+  },
+  zoomBtnActive: { backgroundColor: '#daf1ce', borderColor: '#daf1ce' },
+  zoomBtnText: { color: '#bfd9cd', fontSize: 12, fontWeight: '600' },
+  zoomBtnTextActive: { color: '#11392e' },
+  smallChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#2c5a4f',
+    backgroundColor: '#132f29',
+  },
+  smallChipText: { color: '#cfe7da', fontSize: 12 },
+  actionRow: { flexDirection: 'row', gap: 10 },
+  primaryAction: {
+    flex: 1,
+    height: 48,
+    borderRadius: 16,
+    backgroundColor: '#daf1ce',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  primaryActionText: { color: '#11392e', fontSize: 14, fontWeight: '700' },
+  secondaryAction: {
+    flex: 1,
+    height: 48,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#32685b',
+    backgroundColor: '#163b33',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  secondaryActionText: { color: '#e7f3ec', fontSize: 14, fontWeight: '600' },
+  retryCamBtn: {
+    minHeight: 42,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#b45309',
+    backgroundColor: 'rgba(120,53,15,0.45)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 14,
+  },
+  retryCamBtnText: { color: '#fde68a', fontSize: 13, fontWeight: '700' },
+})

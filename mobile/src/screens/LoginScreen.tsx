@@ -96,6 +96,15 @@ export default function LoginScreen({ navigation }: any) {
             <Pressable onPress={() => navigation.navigate('Register')}>
               <Text style={styles.secondaryLink}>还没有账号? 去注册 →</Text>
             </Pressable>
+
+            <Pressable
+              onPress={() => navigation.navigate('DeskCamera')}
+              style={styles.deskCamBtn}
+            >
+              <Text style={styles.deskCamBtnText}>
+                📷 仅开启「下一笔」iPhone 俯拍观察眼（免登录）
+              </Text>
+            </Pressable>
           </View>
         </ScrollView>
       </KeyboardAvoidingView>
@@ -166,5 +175,20 @@ const styles = StyleSheet.create({
     color: colors.brand,
     marginTop: 16,
     fontSize: 14,
+  },
+  deskCamBtn: {
+    marginTop: 20,
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    borderRadius: 10,
+    paddingVertical: 11,
+    paddingHorizontal: 12,
+    backgroundColor: '#f8fafc',
+    alignItems: 'center',
+  },
+  deskCamBtnText: {
+    color: '#0f5132',
+    fontSize: 13,
+    fontWeight: '600',
   },
 })

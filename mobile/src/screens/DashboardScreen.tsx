@@ -504,6 +504,22 @@ export default function DashboardScreen() {
         {/* 次要入口 */}
         <View style={styles.quickGrid}>
           <QuickLink
+            icon="🖋️"
+            title="下一笔"
+            desc="纸笔双屏数学陪练"
+            onPress={() => navigation.navigate('Desk')}
+            isTablet={isTablet}
+            gridCols={gridCols}
+          />
+          <QuickLink
+            icon="📷"
+            title="观察眼"
+            desc="iPhone 俯拍扫码接入"
+            onPress={() => navigation.navigate('DeskCamera')}
+            isTablet={isTablet}
+            gridCols={gridCols}
+          />
+          <QuickLink
             icon="🕊️"
             title="日记"
             desc="写给自己 · 不会被分析"
