@@ -516,7 +516,7 @@ class DeskVisionClient:
             self._http_client = None
 
     def configured(self) -> bool:
-        return bool(self.api_key) or self.fallback_configured()
+        return bool(self.api_key)
 
     def _headers(self) -> dict[str, str]:
         return {
