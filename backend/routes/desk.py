@@ -1080,17 +1080,52 @@ def request_desk_hint():
 # 结束本题 / 显式转存错题本 / 两周实验与次日迁移日志
 # ---------------------------------------------------------------------------
 
+def _save_mistake_clean_image(raw: bytes | None) -> str | None:
+    """仅当学生主动勾选「同时收入错题本」时，将干净原题图去 EXIF 压缩后落盘（绝不存草稿/人脸）."""
+    if not raw:
+        return None
+    try:
+        from io import BytesIO
+        import uuid as _uuid
+        from PIL import Image, ImageOps
+        from constants import UPLOAD_DIR
+
+        with Image.open(BytesIO(raw)) as probe:
+            w, h = probe.size
+            if w * h > 40_000_000 or w < 16 or h < 16:
+                return None
+            img = ImageOps.exif_transpose(probe)
+            if img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            iw, ih = img.size
+            long_edge = max(iw, ih)
+            if long_edge > 1400:
+                scale = 1400 / float(long_edge)
+                img = img.resize((max(1, int(iw * scale)), max(1, int(ih * scale))), Image.Resampling.LANCZOS)
+            out_dir = UPLOAD_DIR / "mistakes"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            fname = f"desk_{_uuid.uuid4().hex}.jpg"
+            dest = out_dir / fname
+            img.save(dest, format="JPEG", quality=82, optimize=True)
+            return f"mistakes/{fname}"
+    except Exception as e:
+        logger.warning("save mistake clean image skipped: %s", e)
+        return None
+
+
 @bp.post("/api/desk/sessions/<session_id>/finish-problem")
 @student_only
 def finish_desk_problem(session_id: str):
-    """结束当前题并记录轻量日志; 仅当 save_to_mistakes=true 时才写入错题本 (沉淀卡壳类型与线索, 绝不塞入答案)."""
+    """结束当前题并记录轻量日志; 仅当 save_to_mistakes=true 时才写入错题本 (沉淀卡壳类型、线索与原题图, 绝不塞入答案或草稿)."""
     payload = request.get_json(silent=True) or {}
     parked = bool(payload.get("parked", False))
     park_note = str(payload.get("park_note") or "").strip()[:240]
     save_to_mistakes = bool(payload.get("save_to_mistakes", False))
     explicit_reason = str(payload.get("stuck_reason") or "").strip()
 
-    snap = desk_store.finish_problem_snapshot(session_id, g.owner_id)
+    snap = desk_store.finish_problem_snapshot(
+        session_id, g.owner_id, include_clean_frame=save_to_mistakes
+    )
     if not snap:
         return jsonify({"error": "no_active_problem"}), 404
 
@@ -1108,64 +1143,86 @@ def finish_desk_problem(session_id: str):
 
     today_str = dt.date.today().isoformat()
     saved_mistake_id: int | None = None
+    raw_clean_bytes = snap.pop("clean_frame_bytes", None)
+    saved_image_path: str | None = (
+        _save_mistake_clean_image(raw_clean_bytes)
+        if save_to_mistakes
+        else None
+    )
+    del raw_clean_bytes
 
-    with db() as conn:
-        if save_to_mistakes:
-            q_text = (snap["problem_text"] or snap["problem_label"] or "")[:4000]
-            clue_line = ""
-            hints_list = snap.get("hints_given") or []
-            if hints_list:
-                clue_line = f"\n[启发线索(非答案)] {hints_list[-1][:120]}"
-            wrong_note = (park_note or "（留待次日独立重写第一步）") + clue_line
-            reason_text = f"{stuck_label} · 待复盘" if stuck_label else ("卡壳待复盘" if parked else "需要巩固")
-            cur_m = conn.execute(
-                """INSERT INTO mistakes
-                   (owner_user_id, subject, exam_name, question_text, wrong_answer,
-                    correct_answer, reason, knowledge_point, solution_steps)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+    try:
+        with db() as conn:
+            if save_to_mistakes:
+                q_text = (snap["problem_text"] or snap["problem_label"] or "")[:4000]
+                clue_line = ""
+                hints_list = snap.get("hints_given") or []
+                if hints_list:
+                    clue_line = f"\n[启发线索(非答案)] {hints_list[-1][:120]}"
+                wrong_note = (park_note or "（留待次日独立重写第一步）") + clue_line
+                reason_text = f"{stuck_label} · 待复盘" if stuck_label else ("卡壳待复盘" if parked else "需要巩固")
+                cur_m = conn.execute(
+                    """INSERT INTO mistakes
+                       (owner_user_id, subject, exam_name, question_text, wrong_answer,
+                        correct_answer, reason, knowledge_point, solution_steps, image_path)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        g.owner_id,
+                        "数学",
+                        f"下一笔陪练 · {today_str}",
+                        q_text,
+                        wrong_note[:1000],
+                        "",  # 不自动泄露答案, 次日独立做完后再核对
+                        reason_text,
+                        snap["topic_tag"] or "初三数学",
+                        "",
+                        saved_image_path,
+                    ),
+                )
+                saved_mistake_id = cur_m.lastrowid
+
+            cur_l = conn.execute(
+                """INSERT INTO desk_problem_logs
+                   (owner_user_id, study_date, experiment_mode, problem_label, topic_tag,
+                    duration_sec, hints_count, misread_count, parked, park_note,
+                    stuck_reason, transfer_prompt, saved_mistake_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     g.owner_id,
-                    "数学",
-                    f"下一笔陪练 · {today_str}",
-                    q_text,
-                    wrong_note[:1000],
-                    "",  # 不自动泄露答案, 次日独立做完后再核对
-                    reason_text,
-                    snap["topic_tag"] or "初三数学",
-                    "",
+                    today_str,
+                    snap["experiment_mode"],
+                    snap["problem_label"],
+                    snap["topic_tag"],
+                    snap["duration_sec"],
+                    snap["hints_count"],
+                    snap["misread_count"],
+                    1 if parked else 0,
+                    park_note,
+                    stuck_reason,
+                    snap["transfer_prompt"],
+                    saved_mistake_id,
                 ),
             )
-            saved_mistake_id = cur_m.lastrowid
-
-        cur_l = conn.execute(
-            """INSERT INTO desk_problem_logs
-               (owner_user_id, study_date, experiment_mode, problem_label, topic_tag,
-                duration_sec, hints_count, misread_count, parked, park_note,
-                stuck_reason, transfer_prompt, saved_mistake_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                g.owner_id,
-                today_str,
-                snap["experiment_mode"],
-                snap["problem_label"],
-                snap["topic_tag"],
-                snap["duration_sec"],
-                snap["hints_count"],
-                snap["misread_count"],
-                1 if parked else 0,
-                park_note,
-                stuck_reason,
-                snap["transfer_prompt"],
-                saved_mistake_id,
-            ),
-        )
-        log_id = cur_l.lastrowid
+            log_id = cur_l.lastrowid
+    except Exception:
+        if saved_image_path:
+            try:
+                from constants import UPLOAD_DIR
+                (UPLOAD_DIR / saved_image_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
     return jsonify(
         {
             "ok": True,
             "log_id": log_id,
             "saved_mistake_id": saved_mistake_id,
+            "clean_image_url": (
+                f"/api/mistakes/{saved_mistake_id}/image"
+                if (saved_mistake_id and saved_image_path)
+                else None
+            ),
             "summary": {
                 "problem_label": snap["problem_label"],
                 "topic_tag": snap["topic_tag"],
@@ -1190,15 +1247,21 @@ def list_desk_logs():
     cutoff = (dt.date.today() - dt.timedelta(days=days - 1)).isoformat()
     with db() as conn:
         rows = conn.execute(
-            """SELECT * FROM desk_problem_logs
-               WHERE owner_user_id = ? AND study_date >= ?
-               ORDER BY id DESC LIMIT 100""",
+            """SELECT l.*, m.image_path AS _mistake_image_path
+               FROM desk_problem_logs l
+               LEFT JOIN mistakes m
+                 ON m.id = l.saved_mistake_id AND m.owner_user_id = l.owner_user_id
+               WHERE l.owner_user_id = ? AND l.study_date >= ?
+               ORDER BY l.id DESC LIMIT 100""",
             (g.owner_id, cutoff),
         ).fetchall()
     items = rows_to_dicts(rows)
     for it in items:
         r = str(it.get("stuck_reason") or "")
         it["stuck_reason_label"] = STUCK_REASON_LABELS.get(r, "")
+        img_p = it.pop("_mistake_image_path", None)
+        mid = it.get("saved_mistake_id")
+        it["clean_image_url"] = f"/api/mistakes/{mid}/image" if (mid and img_p) else None
     return jsonify(items)
 
 
@@ -1354,16 +1417,18 @@ def desk_yesterday_review():
             (g.owner_id, cutoff, today_str),
         ).fetchone()
         rows = conn.execute(
-            """SELECT id, study_date, problem_label, topic_tag, duration_sec,
-                      hints_count, parked, park_note, stuck_reason, transfer_prompt,
-                      transfer_status
-               FROM desk_problem_logs
-               WHERE owner_user_id = ?
-                 AND study_date >= ?
-                 AND study_date < ?
-                 AND transfer_status = 'pending'
-                 AND (parked = 1 OR hints_count > 0)
-               ORDER BY study_date DESC, parked DESC, id DESC
+            """SELECT l.id, l.study_date, l.problem_label, l.topic_tag, l.duration_sec,
+                      l.hints_count, l.parked, l.park_note, l.stuck_reason, l.transfer_prompt,
+                      l.transfer_status, l.saved_mistake_id, m.image_path AS _mistake_image_path
+               FROM desk_problem_logs l
+               LEFT JOIN mistakes m
+                 ON m.id = l.saved_mistake_id AND m.owner_user_id = l.owner_user_id
+               WHERE l.owner_user_id = ?
+                 AND l.study_date >= ?
+                 AND l.study_date < ?
+                 AND l.transfer_status = 'pending'
+                 AND (l.parked = 1 OR l.hints_count > 0)
+               ORDER BY l.study_date DESC, l.parked DESC, l.id DESC
                LIMIT ?""",
             (g.owner_id, cutoff, today_str, limit),
         ).fetchall()
@@ -1371,6 +1436,9 @@ def desk_yesterday_review():
     for it in items:
         r = str(it.get("stuck_reason") or "")
         it["stuck_reason_label"] = STUCK_REASON_LABELS.get(r, "")
+        img_p = it.pop("_mistake_image_path", None)
+        mid = it.get("saved_mistake_id")
+        it["clean_image_url"] = f"/api/mistakes/{mid}/image" if (mid and img_p) else None
         if not (it.get("transfer_prompt") or "").strip():
             it["transfer_prompt"] = "盖住旧稿，试着独立写出这道题的第一步关系式或辅助线。"
     return jsonify(

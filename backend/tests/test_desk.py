@@ -1510,6 +1510,87 @@ def test_session_and_camera_status_json_etag_304_conditional_polling(client, hel
     assert c_ack.get_json()["pending_command"] is None
 
 
+def test_mistake_clean_problem_image_persistence_auth_etag_and_cleanup(client, helpers, monkeypatch, tmp_path):
+    """学生主动勾选收入错题本时仅持久化干净原题图（绝不存草稿），鉴权/ETag/删除清理闭环完整."""
+    import constants as const_mod
+    import routes.desk as desk_routes
+    import routes.mistakes as mistakes_routes
+
+    monkeypatch.setattr(const_mod, "UPLOAD_DIR", tmp_path)
+    monkeypatch.setattr(mistakes_routes, "UPLOAD_DIR", tmp_path)
+    monkeypatch.setattr(desk_routes, "_run_t0_presolve_bg", lambda *a, **k: None)
+    monkeypatch.setattr(desk_routes, "_run_draft_analyze_bg", lambda *a, **k: None)
+
+    helpers.register_student(client, username="img_mistake_kid")
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 22 题 几何"})
+
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (320, 240), color=(245, 240, 230)).save(buf, format="JPEG")
+    clean_jpg = buf.getvalue()
+
+    assert (
+        client.post(
+            f"/api/desk/sessions/{sid}/clean-frame",
+            data={"file": (BytesIO(clean_jpg), "clean.jpg")},
+            content_type="multipart/form-data",
+        ).status_code
+        == 202
+    )
+    assert (
+        client.post(
+            f"/api/desk/sessions/{sid}/draft-frame",
+            data={"file": (BytesIO(clean_jpg), "draft.jpg"), "has_new_stroke": "1"},
+            content_type="multipart/form-data",
+        ).status_code
+        == 200
+    )
+
+    fin = client.post(
+        f"/api/desk/sessions/{sid}/finish-problem",
+        json={"parked": True, "park_note": "辅助线没想到", "stuck_reason": "aux_line", "save_to_mistakes": True},
+    )
+    assert fin.status_code == 200
+    body = fin.get_json()
+    mid = body["saved_mistake_id"]
+    img_url = body["clean_image_url"]
+    assert mid and img_url == f"/api/mistakes/{mid}/image"
+
+    # 错题本与陪练日志均返回 clean/image_url 且不泄露服务器内部 image_path
+    mistakes_list = client.get("/api/mistakes").get_json()
+    assert len(mistakes_list) == 1
+    assert mistakes_list[0]["image_url"] == img_url
+    assert "image_path" not in mistakes_list[0]
+
+    logs = client.get("/api/desk/logs?days=14").get_json()
+    assert logs[0]["clean_image_url"] == img_url
+
+    # 本人拉取原题图 200 + ETag/304 复用
+    r_img = client.get(img_url)
+    assert r_img.status_code == 200
+    assert r_img.mimetype == "image/jpeg"
+    etag = r_img.headers.get("ETag")
+    assert etag
+    assert client.get(img_url, headers={"If-None-Match": etag}).status_code == 304
+
+    # 其他账号访问 403 越权拦截
+    helpers.logout(client)
+    helpers.register_student(client, username="other_kid")
+    assert client.get(img_url).status_code == 403
+
+    # 原学生删除错题后磁盘文件同步清理
+    helpers.logout(client)
+    helpers.login(client, "img_mistake_kid", "alice1234")
+    files_before = list((tmp_path / "mistakes").glob("desk_*.jpg"))
+    assert len(files_before) == 1
+    assert client.delete(f"/api/mistakes/{mid}").status_code == 200
+    assert list((tmp_path / "mistakes").glob("desk_*.jpg")) == []
+
+
 
 
 

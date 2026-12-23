@@ -14,10 +14,11 @@ import {
   type DeskRhythmKey,
 } from '../src/lib/deskPacing'
 import DeskYesterdayReviewCard from '../src/components/DeskYesterdayReviewCard'
+import DeskLiveStatusStrip from '../src/components/DeskLiveStatusStrip'
 import DeskStartCard from '../src/components/DeskStartCard'
 import DeskParkModal from '../src/components/DeskParkModal'
 import QrCodeSvg, { buildQrPathData } from '../src/components/QrCodeSvg'
-import type { DeskSessionState, DeskYesterdayReviewItem } from '../src/lib/api'
+import { authedImageSource, type DeskSessionState, type DeskYesterdayReviewItem } from '../src/lib/api'
 
 function findByText(root: renderer.ReactTestInstance, text: string) {
   return root.findAll((node) => {
@@ -423,5 +424,102 @@ describe('DeskStartCard 与 DeskParkModal 局部状态隔离', () => {
     act(() => {
       tree.unmount()
     })
+  })
+
+  it('DeskLiveStatusStrip 展示 4 步实时答题态势与关键双图缩略图并支持点击放大', () => {
+    const onOpenImage = jest.fn()
+    const cleanSrc = { uri: 'https://edu.executor.life/api/desk/sessions/s1/clean-frame?rev=1' }
+    const draftSrc = { uri: 'https://edu.executor.life/api/desk/sessions/s1/draft-frame?rev=2' }
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskLiveStatusStrip
+          hasCleanFrame
+          blueprintStatus="ready"
+          legible
+          draftFrameCount={2}
+          draftAnalysisWarm
+          hintsUsed={1}
+          maxHints={2}
+          paused={false}
+          occluded={false}
+          cameraConnected
+          showThumbnails
+          cleanImgSource={cleanSrc}
+          draftImgSource={draftSrc}
+          onOpenImage={onOpenImage}
+        />
+      )
+    })
+    expect(findByText(tree.root, '● 蓝图就绪').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '已同步2帧·热缓存').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '干净原题 (T0)').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '最新草稿').length).toBeGreaterThan(0)
+    act(() => {
+      findPressableWithText(tree.root, '干净原题 (T0)').props.onPress()
+    })
+    expect(onOpenImage).toHaveBeenCalledWith(cleanSrc, '干净原题 (T0)', expect.any(String))
+    act(() => {
+      tree.unmount()
+    })
+  })
+
+  it('DeskYesterdayReviewCard 有 clean_image_url 时展示错题原图缩略图并可点击放大', () => {
+    const onOpenImage = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskYesterdayReviewCard
+          items={[makeItem({ clean_image_url: '/api/mistakes/9/image' })]}
+          totalPending={1}
+          authToken="tok_test"
+          onMarkTransfer={jest.fn()}
+          onOpenImage={onOpenImage}
+        />
+      )
+    })
+    expect(findByText(tree.root, '🔍 原题图').length).toBeGreaterThan(0)
+    act(() => {
+      findPressableWithText(tree.root, '🔍 原题图').props.onPress()
+    })
+    expect(onOpenImage).toHaveBeenCalledWith(
+      '/api/mistakes/9/image',
+      expect.stringContaining('第 18 题'),
+      expect.any(String)
+    )
+    act(() => {
+      tree.unmount()
+    })
+  })
+
+  it('DeskLiveStatusStrip 区分识题异常与偏糊状态，authedImageSource 仅对同源路径附加 Bearer', () => {
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskLiveStatusStrip
+          hasCleanFrame
+          blueprintStatus="failed"
+          legible
+          draftFrameCount={0}
+          draftAnalysisWarm={false}
+          hintsUsed={0}
+          maxHints={2}
+          paused={false}
+          occluded={false}
+          cameraConnected
+          showThumbnails={false}
+          onOpenImage={jest.fn()}
+        />
+      )
+    })
+    expect(findByText(tree.root, '识题异常·可重拍').length).toBeGreaterThan(0)
+    act(() => {
+      tree.unmount()
+    })
+
+    const sameOrigin = authedImageSource('/api/mistakes/9/image', 'secret_tok')
+    expect(sameOrigin.headers).toEqual({ Authorization: 'Bearer secret_tok' })
+    const thirdParty = authedImageSource('https://evil.example/a.jpg', 'secret_tok')
+    expect(thirdParty.headers).toBeUndefined()
   })
 })

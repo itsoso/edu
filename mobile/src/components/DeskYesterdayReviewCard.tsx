@@ -1,19 +1,23 @@
 import React, { useState } from 'react'
-import { Pressable, StyleSheet, Text, View } from 'react-native'
-import type { DeskYesterdayReviewItem } from '../lib/api'
+import { Image, Pressable, StyleSheet, Text, View } from 'react-native'
+import { authedImageSource, DeskYesterdayReviewItem } from '../lib/api'
 
 type Props = {
   items: DeskYesterdayReviewItem[]
   totalPending: number
   busyId?: number | null
+  authToken?: string | null
   onMarkTransfer: (logId: number, status: 'step1_ok' | 'full_ok' | 'skipped') => void
+  onOpenImage?: (url: string, title: string, subtitle?: string) => void
 }
 
 const DeskYesterdayReviewCard = React.memo(function DeskYesterdayReviewCard({
   items,
   totalPending,
   busyId = null,
+  authToken = null,
   onMarkTransfer,
+  onOpenImage,
 }: Props) {
   const [collapsed, setCollapsed] = useState(false)
 
@@ -60,12 +64,42 @@ const DeskYesterdayReviewCard = React.memo(function DeskYesterdayReviewCard({
                   <Text style={styles.dateText}>{item.study_date}</Text>
                 </View>
 
-                <Text style={styles.promptText}>{item.transfer_prompt}</Text>
-                {item.park_note ? (
-                  <Text style={styles.noteText} numberOfLines={2}>
-                    昨晚记号：{item.park_note}
-                  </Text>
-                ) : null}
+                <View style={styles.contentRow}>
+                  {item.clean_image_url ? (
+                    <Pressable
+                      onPress={() => {
+                        if (!authToken) return
+                        onOpenImage?.(
+                          item.clean_image_url!,
+                          `${item.problem_label}${item.topic_tag ? ` · ${item.topic_tag}` : ''}`,
+                          '昨晚错题原图 · 盖住旧稿独立写出第一步'
+                        )
+                      }}
+                      style={({ pressed }) => [styles.thumbWrap, pressed && styles.pressed]}
+                    >
+                      {authToken ? (
+                        <Image
+                          source={authedImageSource(item.clean_image_url, authToken)}
+                          style={styles.thumbImg}
+                          resizeMode="cover"
+                        />
+                      ) : (
+                        <View style={styles.thumbImg} />
+                      )}
+                      <View style={styles.thumbBadge}>
+                        <Text style={styles.thumbBadgeText}>🔍 原题图</Text>
+                      </View>
+                    </Pressable>
+                  ) : null}
+                  <View style={{ flex: 1, gap: 6 }}>
+                    <Text style={styles.promptText}>{item.transfer_prompt}</Text>
+                    {item.park_note ? (
+                      <Text style={styles.noteText} numberOfLines={2}>
+                        昨晚记号：{item.park_note}
+                      </Text>
+                    ) : null}
+                  </View>
+                </View>
 
                 <View style={styles.actions}>
                   <Pressable
@@ -198,6 +232,38 @@ const styles = StyleSheet.create({
     color: '#6b8e80',
     fontSize: 11,
     marginLeft: 'auto',
+  },
+  contentRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  thumbWrap: {
+    width: 96,
+    height: 72,
+    borderRadius: 10,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: '#2d5c4d',
+    backgroundColor: '#071411',
+  },
+  thumbImg: {
+    width: '100%',
+    height: '100%',
+  },
+  thumbBadge: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    right: 0,
+    backgroundColor: 'rgba(8, 22, 18, 0.78)',
+    paddingVertical: 2,
+    alignItems: 'center',
+  },
+  thumbBadgeText: {
+    color: '#c9f0db',
+    fontSize: 10,
+    fontWeight: '600',
   },
   promptText: {
     color: '#d9ece2',

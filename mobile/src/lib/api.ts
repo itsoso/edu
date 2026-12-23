@@ -10,6 +10,10 @@ const TOKEN_SERVICE = 'life.executor.edu'
 
 let memoryToken: string | null = null
 
+export function getCachedToken(): string | null {
+  return memoryToken
+}
+
 export async function saveToken(token: string): Promise<void> {
   memoryToken = token
   try {
@@ -512,6 +516,7 @@ export type Mistake = {
   wrong_answer: string | null
   correct_answer: string | null
   solution_steps: string | null
+  image_url?: string | null
   reason: string
   knowledge_point: string | null
   mastered: number
@@ -1582,6 +1587,20 @@ export const api = {
     ),
 }
 
+export function authedImageSource(path: string, authToken: string | null) {
+  const isRelative = path.startsWith('/')
+  const uri = isRelative ? `${API_BASE_URL}${path}` : path
+  const isSameOrigin =
+    isRelative ||
+    uri === API_BASE_URL ||
+    uri.startsWith(`${API_BASE_URL}/`) ||
+    uri.startsWith(`${API_BASE_URL}?`)
+  return {
+    uri,
+    headers: authToken && isSameOrigin ? { Authorization: `Bearer ${authToken}` } : undefined,
+  }
+}
+
 export function deskImageSource(
   sessionId: string,
   kind: 'clean-frame' | 'draft-frame' | 'preview-frame',
@@ -1854,6 +1873,8 @@ export type DeskYesterdayReviewItem = {
   stuck_reason_label?: string
   transfer_prompt: string
   transfer_status: 'pending' | 'step1_ok' | 'full_ok' | 'skipped'
+  saved_mistake_id?: number | null
+  clean_image_url?: string | null
 }
 
 export type DeskYesterdayReviewResponse = {
@@ -2050,6 +2071,7 @@ export type DeskFinishResponse = {
   ok: boolean
   log_id: number
   saved_mistake_id: number | null
+  clean_image_url?: string | null
   summary: {
     problem_label: string
     topic_tag: string
@@ -2080,5 +2102,6 @@ export type DeskLogItem = {
   transfer_prompt: string | null
   transfer_status: 'pending' | 'step1_ok' | 'full_ok' | 'skipped'
   saved_mistake_id: number | null
+  clean_image_url?: string | null
   created_at: string
 }

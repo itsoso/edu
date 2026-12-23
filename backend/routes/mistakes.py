@@ -1,9 +1,10 @@
 """Mistakes (错题本)."""
+import hashlib
 import json
 import logging
 import uuid
 
-from flask import Blueprint, jsonify, request, abort, g
+from flask import Blueprint, Response, jsonify, request, abort, g
 from werkzeug.utils import secure_filename
 
 from db import db, rows_to_dicts
@@ -58,10 +59,48 @@ def list_mistakes():
             args + [limit, offset],
         ).fetchall()
 
-    resp = jsonify(rows_to_dicts(rows))
+    items = rows_to_dicts(rows)
+    for it in items:
+        img_p = it.pop("image_path", None)
+        it["image_url"] = f"/api/mistakes/{it['id']}/image" if img_p else None
+    resp = jsonify(items)
     resp.headers["X-Total-Count"] = str(total)
     resp.headers["Access-Control-Expose-Headers"] = "X-Total-Count"
     return resp
+
+
+@bp.get("/api/mistakes/<int:mid>/image")
+@login_required
+def get_mistake_image(mid: int):
+    """返回学生主动收入错题本的原题图（严格按 owner_user_id 鉴权 + ETag/304 省流）."""
+    with db() as conn:
+        row = conn.execute(
+            "SELECT owner_user_id, image_path FROM mistakes WHERE id = ?", (mid,)
+        ).fetchone()
+    if not row:
+        abort(404)
+    if row["owner_user_id"] != g.owner_id:
+        abort(403)
+    rel_path = (row["image_path"] or "").strip()
+    if not rel_path:
+        abort(404)
+    base_dir = (UPLOAD_DIR / "mistakes").resolve()
+    full_path = (UPLOAD_DIR / rel_path).resolve()
+    if base_dir not in full_path.parents or not full_path.is_file():
+        abort(404)
+    raw = full_path.read_bytes()
+    etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+    headers = {
+        "Cache-Control": "private, max-age=86400",
+        "ETag": etag,
+        "Vary": "Authorization, Cookie",
+    }
+    inm = (request.headers.get("If-None-Match") or "").strip()
+    if inm:
+        tokens = [t.strip() for t in inm.split(",")]
+        if inm == "*" or any(t == "*" or t == etag or t == f"W/{etag}" for t in tokens):
+            return Response(status=304, headers=headers)
+    return Response(raw, mimetype="image/jpeg", headers=headers)
 
 
 @bp.post("/api/mistakes")
@@ -127,15 +166,25 @@ def update_mistake(mid):
 @bp.delete("/api/mistakes/<int:mid>")
 @login_required
 def delete_mistake(mid):
+    rel_path = ""
     with db() as conn:
         row = conn.execute(
-            "SELECT owner_user_id FROM mistakes WHERE id = ?", (mid,)
+            "SELECT owner_user_id, image_path FROM mistakes WHERE id = ?", (mid,)
         ).fetchone()
         if not row:
             abort(404)
         if row["owner_user_id"] != g.owner_id:
             abort(403)
+        rel_path = (row["image_path"] or "").strip()
         conn.execute("DELETE FROM mistakes WHERE id = ?", (mid,))
+    if rel_path:
+        try:
+            base_dir = (UPLOAD_DIR / "mistakes").resolve()
+            full_path = (UPLOAD_DIR / rel_path).resolve()
+            if base_dir in full_path.parents and full_path.is_file():
+                full_path.unlink(missing_ok=True)
+        except OSError:
+            pass
     return {"ok": True}
 
 

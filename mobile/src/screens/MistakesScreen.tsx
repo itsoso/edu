@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react'
 import {
   View,
   Text,
+  Image,
   Pressable,
   StyleSheet,
   FlatList,
@@ -13,11 +14,12 @@ import {
 } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { useNavigation } from '@react-navigation/native'
-import { api, Mistake } from '../lib/api'
+import { api, authedImageSource, getCachedToken, loadToken, Mistake } from '../lib/api'
 import { signals } from '../lib/signals'
 import { colors } from '../lib/theme'
 import { useResponsive } from '../lib/responsive'
 import { cachedFetch } from '../lib/offlineCache'
+import ImageLightboxModal from '../components/ImageLightboxModal'
 import MathText from '../components/MathText'
 import SplitView from '../components/SplitView'
 import ReflectionPrompt from '../components/ReflectionPrompt'
@@ -67,6 +69,22 @@ export default function MistakesScreen() {
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [generatingId, setGeneratingId] = useState<number | null>(null)
   const [offlineHint, setOfflineHint] = useState(false)
+  const [authToken, setAuthToken] = useState<string | null>(() => getCachedToken())
+  const [lightbox, setLightbox] = useState<{ url: string; title: string; subtitle?: string } | null>(null)
+
+  useEffect(() => {
+    let active = true
+    void loadToken()
+      .then((tok) => {
+        if (active && tok) setAuthToken(tok)
+      })
+      .catch((e) => {
+        console.warn('[MistakesScreen] loadToken failed:', e)
+      })
+    return () => {
+      active = false
+    }
+  }, [])
 
   const reload = useCallback(async () => {
     setLoading(true)
@@ -232,15 +250,47 @@ export default function MistakesScreen() {
           {m.exam_name ? (
             <Text style={styles.metaText}>来自: {m.exam_name}</Text>
           ) : null}
+          {m.image_url ? (
+            <View style={styles.photoTag}>
+              <Text style={styles.photoTagText}>📷 原题图</Text>
+            </View>
+          ) : null}
           {m.mastered ? <Text style={styles.masteredTag}>✓ 已掌握</Text> : null}
         </View>
 
-        {m.question_text ? (
-          <MathText text={m.question_text} style={styles.questionText} />
-        ) : null}
-        {m.knowledge_point ? (
-          <Text style={styles.kpText}>知识点: {m.knowledge_point}</Text>
-        ) : null}
+        <View style={styles.questionRow}>
+          {m.image_url ? (
+            <Pressable
+              onPress={() => {
+                if (!authToken) return
+                setLightbox({
+                  url: m.image_url!,
+                  title: `${m.subject}${m.knowledge_point ? ` · ${m.knowledge_point}` : ''}`,
+                  subtitle: m.exam_name || '错题原图',
+                })
+              }}
+              style={styles.listThumbWrap}
+            >
+              {authToken ? (
+                <Image
+                  source={authedImageSource(m.image_url, authToken)}
+                  style={styles.listThumbImg}
+                  resizeMode="cover"
+                />
+              ) : (
+                <View style={styles.listThumbImg} />
+              )}
+            </Pressable>
+          ) : null}
+          <View style={{ flex: 1 }}>
+            {m.question_text ? (
+              <MathText text={m.question_text} style={styles.questionText} />
+            ) : null}
+            {m.knowledge_point ? (
+              <Text style={styles.kpText}>知识点: {m.knowledge_point}</Text>
+            ) : null}
+          </View>
+        </View>
 
         {(m.wrong_answer || m.correct_answer) && (
           <View style={styles.answerBlock}>
@@ -267,6 +317,8 @@ export default function MistakesScreen() {
         {expanded && (
           <ExpandedDetail
             mistake={m}
+            authToken={authToken}
+            onOpenImage={(url, title, subtitle) => setLightbox({ url, title, subtitle })}
             generating={generatingId === m.id}
             onGenerate={() => generatePractice(m.id)}
             onToggleMastered={() => toggleMastered(m)}
@@ -397,6 +449,34 @@ export default function MistakesScreen() {
           ) : null}
         </View>
 
+        {selectedMistake.image_url ? (
+          <Pressable
+            onPress={() => {
+              if (!authToken) return
+              setLightbox({
+                url: selectedMistake.image_url!,
+                title: `${selectedMistake.subject}${selectedMistake.knowledge_point ? ` · ${selectedMistake.knowledge_point}` : ''}`,
+                subtitle: selectedMistake.exam_name || '错题原图',
+              })
+            }}
+            style={styles.detailImageBox}
+          >
+            <View style={styles.detailImageHeader}>
+              <Text style={styles.detailImageTitle}>📷 错题原图（含几何/函数配图）</Text>
+              <Text style={styles.detailImageZoom}>🔍 全屏放大</Text>
+            </View>
+            {authToken ? (
+              <Image
+                source={authedImageSource(selectedMistake.image_url, authToken)}
+                style={styles.detailImage}
+                resizeMode="contain"
+              />
+            ) : (
+              <View style={styles.detailImage} />
+            )}
+          </Pressable>
+        ) : null}
+
         {selectedMistake.question_text ? (
           <MathText
             text={selectedMistake.question_text}
@@ -439,6 +519,9 @@ export default function MistakesScreen() {
         <ExpandedDetail
           key={selectedMistake.id}
           mistake={selectedMistake}
+          authToken={authToken}
+          hideInlineImage
+          onOpenImage={(url, title, subtitle) => setLightbox({ url, title, subtitle })}
           generating={generatingId === selectedMistake.id}
           onGenerate={() => generatePractice(selectedMistake.id)}
           onToggleMastered={() => toggleMastered(selectedMistake)}
@@ -587,6 +670,13 @@ export default function MistakesScreen() {
           </ScrollView>
         </SafeAreaView>
       </Modal>
+      <ImageLightboxModal
+        visible={Boolean(lightbox && authToken)}
+        source={lightbox && authToken ? authedImageSource(lightbox.url, authToken) : undefined}
+        title={lightbox?.title}
+        subtitle={lightbox?.subtitle}
+        onClose={() => setLightbox(null)}
+      />
     </SafeAreaView>
   )
 }
@@ -614,12 +704,18 @@ function FilterPill({
 
 function ExpandedDetail({
   mistake,
+  authToken,
+  hideInlineImage = false,
+  onOpenImage,
   generating,
   onGenerate,
   onToggleMastered,
   onDelete,
 }: {
   mistake: Mistake
+  authToken: string | null
+  hideInlineImage?: boolean
+  onOpenImage?: (url: string, title: string, subtitle?: string) => void
   generating: boolean
   onGenerate: () => void
   onToggleMastered: () => void
@@ -629,6 +725,33 @@ function ExpandedDetail({
 
   return (
     <View style={styles.detailBlock}>
+      {!hideInlineImage && mistake.image_url ? (
+        <Pressable
+          onPress={() => {
+            if (!authToken) return
+            onOpenImage?.(
+              mistake.image_url!,
+              `${mistake.subject}${mistake.knowledge_point ? ` · ${mistake.knowledge_point}` : ''}`,
+              mistake.exam_name || '错题原图'
+            )
+          }}
+          style={styles.detailImageBox}
+        >
+          <View style={styles.detailImageHeader}>
+            <Text style={styles.detailImageTitle}>📷 错题原图</Text>
+            <Text style={styles.detailImageZoom}>🔍 全屏放大</Text>
+          </View>
+          {authToken ? (
+            <Image
+              source={authedImageSource(mistake.image_url, authToken)}
+              style={styles.detailImage}
+              resizeMode="contain"
+            />
+          ) : (
+            <View style={styles.detailImage} />
+          )}
+        </Pressable>
+      ) : null}
       {mistake.solution_steps ? (
         <View style={styles.solutionBox}>
           <Text style={styles.solutionLabel}>参考思路</Text>
@@ -904,4 +1027,45 @@ const styles = StyleSheet.create({
   modalCancel: { fontSize: 14, color: colors.slate500 },
   modalSave: { fontSize: 14, color: colors.brand, fontWeight: '600' },
   modalBody: { padding: 16, paddingBottom: 48, gap: 4 },
+  photoTag: {
+    backgroundColor: '#ecfdf5',
+    borderWidth: 1,
+    borderColor: '#a7f3d0',
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  photoTagText: { fontSize: 11, color: '#047857', fontWeight: '600' },
+  questionRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 10 },
+  listThumbWrap: {
+    width: 78,
+    height: 58,
+    borderRadius: 8,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: '#f1f5f9',
+  },
+  listThumbImg: { width: '100%', height: '100%' },
+  detailImageBox: {
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: '#f8fafc',
+    overflow: 'hidden',
+    marginBottom: 10,
+  },
+  detailImageHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.divider,
+    backgroundColor: '#f1f5f9',
+  },
+  detailImageTitle: { fontSize: 12, fontWeight: '600', color: colors.slate700 },
+  detailImageZoom: { fontSize: 11, fontWeight: '600', color: colors.brand },
+  detailImage: { width: '100%', height: 190, backgroundColor: '#0f172a' },
 })

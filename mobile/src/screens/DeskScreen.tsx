@@ -4,6 +4,7 @@ import {
   AppState,
   AppStateStatus,
   Image,
+  ImageSourcePropType,
   LayoutChangeEvent,
   Pressable,
   ScrollView,
@@ -17,6 +18,7 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 import { launchCamera } from 'react-native-image-picker'
 import {
   api,
+  authedImageSource,
   DeskConfig,
   DeskExperimentStats,
   DeskHintResponse,
@@ -27,6 +29,7 @@ import {
   DeskTrustedCameraItem,
   DeskWeekendDrillResponse,
   DeskYesterdayReviewItem,
+  getCachedToken,
   loadToken,
 } from '../lib/api'
 import {
@@ -43,9 +46,11 @@ import { API_BASE_URL } from '../lib/config'
 import { useAuth } from '../lib/auth'
 import { useResponsive } from '../lib/responsive'
 import { deskCameraNative } from '../lib/deskCameraNative'
+import DeskLiveStatusStrip from '../components/DeskLiveStatusStrip'
 import DeskParkModal, { DeskParkSubmitPayload } from '../components/DeskParkModal'
 import DeskStartCard from '../components/DeskStartCard'
 import DeskYesterdayReviewCard from '../components/DeskYesterdayReviewCard'
+import ImageLightboxModal from '../components/ImageLightboxModal'
 import MathText from '../components/MathText'
 import QrCodeSvg from '../components/QrCodeSvg'
 
@@ -68,7 +73,7 @@ export default function DeskScreen({ navigation }: any) {
   const deskMaxWidth = isWideSplit ? 1160 : isTablet ? 780 : undefined
   const deskHPadding = deskMaxWidth ? Math.max(20, (width - deskMaxWidth) / 2) : 16
 
-  const [authToken, setAuthToken] = useState<string | null>(null)
+  const [authToken, setAuthToken] = useState<string | null>(() => getCachedToken())
   const [config, setConfig] = useState<DeskConfig | null>(null)
   const [session, setSession] = useState<DeskSessionState | null>(null)
   const [logs, setLogs] = useState<DeskLogItem[]>([])
@@ -123,6 +128,11 @@ export default function DeskScreen({ navigation }: any) {
   // 体面止损弹窗（输入状态由 DeskParkModal 独立持有，避免打字触发整页重绘）
   const [showParkModal, setShowParkModal] = useState(false)
   const [parkBusy, setParkBusy] = useState(false)
+  const [lightbox, setLightbox] = useState<{
+    source: ImageSourcePropType
+    title: string
+    subtitle?: string
+  } | null>(null)
 
   const reqSeqRef = useRef(0)
   const hintShownAtRef = useRef(0)
@@ -140,6 +150,7 @@ export default function DeskScreen({ navigation }: any) {
   const pauseSeqRef = useRef(0)
   const startingProblemRef = useRef(false)
   const parkBusyRef = useRef(false)
+  const remoteShutterBusyRef = useRef(false)
   const transferInFlightRef = useRef<Set<number>>(new Set())
   const sessionRef = useRef<DeskSessionState | null>(null)
   sessionRef.current = session
@@ -465,7 +476,7 @@ export default function DeskScreen({ navigation }: any) {
   }, [session?.pair_code])
 
   const previewImgSource = useMemo(() => {
-    if (!session?.session_id || !session?.has_preview_frame) return undefined
+    if (!authToken || !session?.session_id || !session?.has_preview_frame) return undefined
     return deskImageSource(
       session.session_id,
       'preview-frame',
@@ -476,7 +487,7 @@ export default function DeskScreen({ navigation }: any) {
 
   // 仅在 clean_revision 变化时更新原题图 URL（写草稿递增 draft_revision 时绝不重复下载原题大图）
   const cleanImgSource = useMemo(() => {
-    if (!session?.session_id || !session?.problem?.has_clean_frame) return undefined
+    if (!authToken || !session?.session_id || !session?.problem?.has_clean_frame) return undefined
     return deskImageSource(
       session.session_id,
       'clean-frame',
@@ -491,7 +502,8 @@ export default function DeskScreen({ navigation }: any) {
   ])
 
   const draftImgSource = useMemo(() => {
-    if (!session?.session_id || !(session?.problem?.draft_frame_count || 0)) return undefined
+    if (!authToken || !session?.session_id || !(session?.problem?.draft_frame_count || 0))
+      return undefined
     return deskImageSource(
       session.session_id,
       'draft-frame',
@@ -622,31 +634,37 @@ export default function DeskScreen({ navigation }: any) {
     }
   }, [])
 
-  const handleRemoteCameraCapture = async (
-    action: 'capture_clean' | 'capture_draft' | 'capture_preview'
-  ) => {
-    if (!session?.session_id || remoteShutterBusy) return
-    setError(null)
-    setRemoteShutterBusy(true)
-    try {
-      await api.sendDeskCameraCommand(session.session_id, action)
-      // 触发 6 秒 700ms 快刷突发期，缩短头顶相机出图回显延迟
-      fastPollUntilRef.current = Date.now() + 6000
-      triggerPollNowRef.current?.()
-      showToastNotice(
-        action === 'capture_clean'
-          ? '已通知头顶 iPhone 拍摄干净原题，请移开手静止约 2 秒…'
-          : action === 'capture_preview'
-            ? '正在让头顶 iPhone 回传一张取景校准图（约 2 秒）…'
-            : '已通知头顶 iPhone 同步最新草稿…',
-        3500
-      )
-    } catch (e: any) {
-      setError(e?.message || '远程快门指令发送失败')
-    } finally {
-      setTimeout(() => setRemoteShutterBusy(false), 2000)
-    }
-  }
+  const handleRemoteCameraCapture = useCallback(
+    async (action: 'capture_clean' | 'capture_draft' | 'capture_preview') => {
+      const sid = sessionRef.current?.session_id
+      if (!sid || remoteShutterBusyRef.current) return
+      setError(null)
+      remoteShutterBusyRef.current = true
+      setRemoteShutterBusy(true)
+      try {
+        await api.sendDeskCameraCommand(sid, action)
+        // 触发 6 秒 700ms 快刷突发期，缩短头顶相机出图回显延迟
+        fastPollUntilRef.current = Date.now() + 6000
+        triggerPollNowRef.current?.()
+        showToastNotice(
+          action === 'capture_clean'
+            ? '已通知头顶 iPhone 拍摄干净原题，请移开手静止约 2 秒…'
+            : action === 'capture_preview'
+              ? '正在让头顶 iPhone 回传一张取景校准图（约 2 秒）…'
+              : '已通知头顶 iPhone 同步最新草稿…',
+          3500
+        )
+      } catch (e: any) {
+        setError(e?.message || '远程快门指令发送失败')
+      } finally {
+        setTimeout(() => {
+          remoteShutterBusyRef.current = false
+          setRemoteShutterBusy(false)
+        }, 2000)
+      }
+    },
+    [showToastNotice]
+  )
 
   const handleUpdateCameraSettings = async (
     patch: { zoom?: 1 | 1.5 | 2; rotation?: 0 | 90 | 180 | 270; dim_screen?: boolean },
@@ -983,6 +1001,26 @@ export default function DeskScreen({ navigation }: any) {
     },
     [handleFinish]
   )
+  const openLightboxSource = useCallback(
+    (source: ImageSourcePropType, title: string, subtitle?: string) => {
+      setLightbox({ source, title, subtitle })
+    },
+    []
+  )
+  const openLightboxUrl = useCallback(
+    (url: string, title: string, subtitle?: string) => {
+      if (!authToken) return
+      setLightbox({ source: authedImageSource(url, authToken), title, subtitle })
+    },
+    [authToken]
+  )
+  const closeLightbox = useCallback(() => setLightbox(null), [])
+  const triggerCaptureCleanFromStrip = useCallback(() => {
+    void handleRemoteCameraCapture('capture_clean')
+  }, [handleRemoteCameraCapture])
+  const triggerCaptureDraftFromStrip = useCallback(() => {
+    void handleRemoteCameraCapture('capture_draft')
+  }, [handleRemoteCameraCapture])
 
   const handleSingleDeviceCapture = async (kind: 'clean' | 'draft') => {
     if (!session?.session_id) return
@@ -1268,7 +1306,9 @@ export default function DeskScreen({ navigation }: any) {
               items={yesterdayReview}
               totalPending={yesterdayPendingTotal}
               busyId={reviewBusyId}
+              authToken={authToken}
               onMarkTransfer={handleReviewCardMark}
+              onOpenImage={openLightboxUrl}
             />
             <View style={[styles.sceneGrid, isTablet && styles.sceneGridRow]}>
               <DeskStartCard
@@ -1490,6 +1530,28 @@ export default function DeskScreen({ navigation }: any) {
                 </Pressable>
               </View>
             </View>
+
+            {/* 实时答题管道态势条 + 关键画面缩略图（竖屏/单栏时常驻显示原题与最新草稿，轻点全屏放大） */}
+            <DeskLiveStatusStrip
+              hasCleanFrame={problem.has_clean_frame}
+              blueprintStatus={problem.blueprint_status}
+              legible={problem.problem_extract?.legible !== false}
+              draftFrameCount={problem.draft_frame_count}
+              draftAnalysisWarm={Boolean(problem.draft_analysis_warm)}
+              hintsUsed={hintsUsed}
+              maxHints={maxHints}
+              paused={Boolean(session?.paused)}
+              occluded={Boolean(session?.occluded)}
+              cameraConnected={Boolean(session?.camera_connected)}
+              showThumbnails={!(isWideSplit && showSplitRail)}
+              cleanImgSource={cleanImgSource}
+              draftImgSource={draftImgSource}
+              previewImgSource={previewImgSource}
+              onOpenImage={openLightboxSource}
+              onTriggerCaptureClean={triggerCaptureCleanFromStrip}
+              onTriggerCaptureDraft={triggerCaptureDraftFromStrip}
+              remoteBusy={remoteShutterBusy}
+            />
 
             {/* 无剧透题干核对抽屉 */}
             {showExtractPreview && (
@@ -1983,6 +2045,24 @@ export default function DeskScreen({ navigation }: any) {
                         <Text style={styles.miniTabText}>{tabLabel}</Text>
                       </Pressable>
                     ))}
+                    {((railTab === 'clean' && cleanImgSource) ||
+                      (railTab === 'draft' && draftImgSource) ||
+                      (railTab === 'preview' && previewImgSource)) && (
+                      <Pressable
+                        onPress={() => {
+                          if (railTab === 'clean' && cleanImgSource) {
+                            openLightboxSource(cleanImgSource, '干净原题 (T0)', '仅核对题干与几何配图')
+                          } else if (railTab === 'draft' && draftImgSource) {
+                            openLightboxSource(draftImgSource, '最新纸面草稿 (Tn)', '当前已同步的纸面推演')
+                          } else if (railTab === 'preview' && previewImgSource) {
+                            openLightboxSource(previewImgSource, '头顶 iPhone 实时取景', '远程机位构图校准图')
+                          }
+                        }}
+                        style={({ pressed }) => [styles.miniTab, pressed && styles.btnPressed]}
+                      >
+                        <Text style={styles.miniTabText}>🔍 放大</Text>
+                      </Pressable>
+                    )}
                   </View>
                 </View>
 
@@ -2339,6 +2419,31 @@ export default function DeskScreen({ navigation }: any) {
 
             {logs.slice(0, 10).map((item) => (
               <View key={item.id} style={styles.logItem}>
+                {item.clean_image_url ? (
+                  <Pressable
+                    onPress={() =>
+                      openLightboxUrl(
+                        item.clean_image_url!,
+                        `${item.problem_label}${item.topic_tag ? ` · ${item.topic_tag}` : ''}`,
+                        `${item.study_date} 收入错题本的原题图`
+                      )
+                    }
+                    style={({ pressed }) => [styles.logThumbWrap, pressed && styles.btnPressed]}
+                  >
+                    {authToken ? (
+                      <Image
+                        source={authedImageSource(item.clean_image_url, authToken)}
+                        style={styles.logThumbImg}
+                        resizeMode="cover"
+                      />
+                    ) : (
+                      <View style={styles.logThumbImg} />
+                    )}
+                    <View style={styles.logThumbBadge}>
+                      <Text style={styles.logThumbBadgeText}>原图</Text>
+                    </View>
+                  </Pressable>
+                ) : null}
                 <View style={{ flex: 1, gap: 3 }}>
                   <Text style={styles.logTitle}>
                     {item.problem_label}
@@ -2393,6 +2498,15 @@ export default function DeskScreen({ navigation }: any) {
         busy={parkBusy}
         onClose={handleCloseParkModal}
         onSubmit={handleSubmitParkModal}
+      />
+
+      {/* 全屏暗色原图/草稿/错题放大查看器 */}
+      <ImageLightboxModal
+        visible={Boolean(lightbox)}
+        source={lightbox?.source}
+        title={lightbox?.title}
+        subtitle={lightbox?.subtitle}
+        onClose={closeLightbox}
       />
     </SafeAreaView>
   )
@@ -2823,6 +2937,26 @@ const styles = StyleSheet.create({
   logTitle: { color: '#eef4ec', fontSize: 14, fontWeight: '600' },
   logNote: { color: '#b5d0c4', fontSize: 12 },
   logActions: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  logThumbWrap: {
+    width: 72,
+    height: 54,
+    borderRadius: 10,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: '#2a5649',
+    backgroundColor: '#071411',
+  },
+  logThumbImg: { width: '100%', height: '100%' },
+  logThumbBadge: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    right: 0,
+    backgroundColor: 'rgba(6, 18, 15, 0.76)',
+    alignItems: 'center',
+    paddingVertical: 1,
+  },
+  logThumbBadgeText: { color: '#bdebd4', fontSize: 9, fontWeight: '600' },
   modalBackdrop: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.72)',

@@ -1445,7 +1445,12 @@ class DeskSessionStore:
             self._save(conn, s, event_name)
             return True, result
 
-    def finish_problem_snapshot(self, session_id: str, owner_user_id: int) -> dict[str, Any] | None:
+    def finish_problem_snapshot(
+        self,
+        session_id: str,
+        owner_user_id: int,
+        include_clean_frame: bool = False,
+    ) -> dict[str, Any] | None:
         now_ts = _now()
         with self._tx(write=True) as conn:
             s = self._load(conn, session_id)
@@ -1455,6 +1460,16 @@ class DeskSessionStore:
             p = s.problem
             extract = p.problem_extract or {}
             blueprint = p.blueprint or {}
+            clean_bytes: bytes | None = None
+            if include_clean_frame and p.has_clean_frame:
+                row = conn.execute(
+                    """SELECT data FROM desk_frames
+                       WHERE session_id = ? AND problem_id = ? AND kind = 'clean'
+                       ORDER BY seq DESC LIMIT 1""",
+                    (session_id, p.problem_id),
+                ).fetchone()
+                if row and row["data"]:
+                    clean_bytes = bytes(row["data"])
             snap = {
                 "experiment_mode": s.experiment_mode,
                 "problem_label": p.label,
@@ -1466,6 +1481,7 @@ class DeskSessionStore:
                 "hint_reason_tags": [str(h.get("reason_tag") or "") for h in p.hints_given if h.get("reason_tag")],
                 "misread_count": p.misread_count,
                 "transfer_prompt": blueprint.get("transfer_prompt", ""),
+                "clean_frame_bytes": clean_bytes,
             }
             conn.execute("DELETE FROM desk_frames WHERE session_id = ?", (session_id,))
             p.wipe_ephemeral()
