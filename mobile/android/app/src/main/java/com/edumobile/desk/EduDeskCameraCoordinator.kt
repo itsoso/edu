@@ -487,6 +487,7 @@ object EduDeskCameraCoordinator {
     val rawFile = File(appContext.cacheDir, "edu_desk_raw_${UUID.randomUUID().toString().take(8)}.jpg")
     val outOpts = ImageCapture.OutputFileOptions.Builder(rawFile).build()
     capture.takePicture(
+      outOpts,
       processingExecutor,
       object : ImageCapture.OnImageSavedCallback {
         override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
