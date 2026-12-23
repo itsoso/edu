@@ -1,0 +1,279 @@
+import AsyncStorage from '@react-native-async-storage/async-storage'
+import { NativeEventEmitter, NativeModules, Platform } from 'react-native'
+
+export type DeskVoiceCapabilities = {
+  ttsSupported: boolean
+  speechAvailable: boolean
+  onDeviceSupported: boolean
+}
+
+export type DeskVoiceEvent =
+  | { type: 'tts_start' }
+  | { type: 'tts_finish'; cancelled?: boolean }
+  | { type: 'listening_start'; mode: 'oneshot' | 'wake' }
+  | { type: 'partial'; text: string; mode: 'oneshot' | 'wake' }
+  | { type: 'final'; text: string; mode: 'oneshot' | 'wake'; reason?: string }
+  | { type: 'listening_stop'; reason?: string }
+  | { type: 'error'; code?: string; message?: string }
+
+export type DeskVoicePrefs = {
+  ttsEnabled: boolean
+  wakeListeningEnabled: boolean
+}
+
+export const DEFAULT_DESK_VOICE_PREFS: DeskVoicePrefs = {
+  ttsEnabled: false,
+  wakeListeningEnabled: false,
+}
+
+const VOICE_PREFS_KEY = 'edu.desk.voicePrefs.v1'
+
+type NativeVoiceModuleType = {
+  getCapabilities: () => Promise<DeskVoiceCapabilities>
+  speak: (text: string, options: { rate?: number; volume?: number }) => void
+  stopSpeaking: () => void
+  startListening: (options: {
+    mode: 'oneshot' | 'wake'
+    silenceTimeoutMs?: number
+    maxDurationMs?: number
+    onDeviceOnly?: boolean
+  }) => Promise<boolean>
+  stopListening: () => void
+}
+
+const rawVoiceModule: NativeVoiceModuleType | undefined =
+  Platform.OS === 'ios' ? NativeModules.EduDeskVoiceModule : undefined
+
+const voiceEmitter = rawVoiceModule ? new NativeEventEmitter(rawVoiceModule as any) : null
+
+/**
+ * 将含 LaTeX / 常见数学符号的启发问句转为适合轻声朗读的自然中文口语.
+ */
+export function mathTextToSpeech(raw: string): string {
+  if (!raw) return ''
+  let s = String(raw)
+  // 去掉 LaTeX 行内/块级分隔符与常见格式命令（加非字母边界防误伤 \leftarrow / \rightarrow）
+  s = s.replace(/\$\$?/g, '')
+  s = s.replace(/\\(?:left|right|cdot)(?![a-zA-Z])|\\,/g, ' ')
+  // 分式 \frac{a}{b} -> b分之a
+  s = s.replace(/\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}/g, '$2分之$1')
+  // 立方根与平方根
+  s = s.replace(/\\sqrt\s*\[3\]\s*\{([^{}]+)\}/g, '三次根号$1')
+  s = s.replace(/\\sqrt\s*\{([^{}]+)\}/g, '根号$1')
+  s = s.replace(/\\sqrt\s*([a-zA-Z0-9])/g, '根号$1')
+  // 常见几何与代数符号
+  const replacements: [RegExp, string][] = [
+    [/\\triangle(?![a-zA-Z])/g, '三角形'],
+    [/△/g, '三角形'],
+    [/\\angle(?![a-zA-Z])/g, '角'],
+    [/∠/g, '角'],
+    [/\\perp(?![a-zA-Z])/g, '垂直于'],
+    [/⊥/g, '垂直于'],
+    [/\\parallel(?![a-zA-Z])/g, '平行于'],
+    [/∥/g, '平行于'],
+    [/\\cong(?![a-zA-Z])/g, '全等于'],
+    [/≌/g, '全等于'],
+    [/\\sim(?![a-zA-Z])/g, '相似于'],
+    [/∽/g, '相似于'],
+    [/\\odot(?![a-zA-Z])/g, '圆'],
+    [/⊙/g, '圆'],
+    [/\\(?:leqslant|leq|le)(?![a-zA-Z])/g, '小于等于'],
+    [/≤/g, '小于等于'],
+    [/\\(?:geqslant|geq|ge)(?![a-zA-Z])/g, '大于等于'],
+    [/≥/g, '大于等于'],
+    [/\\neq(?![a-zA-Z])/g, '不等于'],
+    [/≠/g, '不等于'],
+    [/\\times(?![a-zA-Z])/g, '乘以'],
+    [/×/g, '乘以'],
+    [/\\div(?![a-zA-Z])/g, '除以'],
+    [/÷/g, '除以'],
+    [/\\pm(?![a-zA-Z])/g, '正负'],
+    [/±/g, '正负'],
+    [/\\pi(?![a-zA-Z])/g, '派'],
+    [/π/g, '派'],
+    [/\\(?:Rightarrow|rightarrow)(?![a-zA-Z])/g, '推出'],
+    [/\\(?:Leftarrow|leftarrow)(?![a-zA-Z])/g, '反推'],
+    [/\^\s*\{?2\}?/g, '的平方'],
+    [/\^\s*\{?3\}?/g, '的立方'],
+    [/²/g, '的平方'],
+    [/³/g, '的立方'],
+    [/°/g, '度'],
+    [/\\circ(?![a-zA-Z])/g, '度'],
+  ]
+  for (const [pat, rep] of replacements) {
+    s = s.replace(pat, rep)
+  }
+  // 清理残留花括号与多余反斜杠/空白
+  s = s.replace(/[{}]/g, '').replace(/\\[a-zA-Z]+/g, ' ').replace(/\s+/g, ' ').trim()
+  return s
+}
+
+export type ParsedVoiceCommand = {
+  matched: boolean
+  intent: 'hint' | 'misread' | 'pause' | 'none'
+  studentNote: string
+}
+
+const WAKE_PHRASES = [
+  '下一笔',
+  '下1笔',
+  '帮我看一下',
+  '帮我看下',
+  '帮我看看',
+  '给一点提示',
+  '给点提示',
+  '给个提示',
+  '提示一下',
+  '推不动了',
+  '推不动',
+  '卡住了',
+  '核对一下',
+] as const
+
+const MISREAD_PATTERNS = [/看错了/, /识别错了/, /认错了/, /读错了/]
+const PAUSE_PATTERNS = [/暂停一下/, /先暂停/, /停一下/]
+
+/**
+ * 解析孩子的轻声口述：
+ * - wake 模式（requireWakeWord=true）：必须命中唤醒词才触发，避免平时自言自语误触；
+ * - oneshot 模式（requireWakeWord=false）：用户主动轻点了麦克风按钮，直接识别意图与补充说明。
+ */
+export function parseVoiceCommand(
+  rawTranscript: string,
+  requireWakeWord: boolean
+): ParsedVoiceCommand {
+  const cleaned = String(rawTranscript || '')
+    .replace(/\s+/g, '')
+    .replace(/^[，。、！？,.\!?]+|[，。、！？,.\!?]+$/g, '')
+  if (cleaned.length < 2) {
+    return { matched: false, intent: 'none', studentNote: '' }
+  }
+
+  let body = cleaned
+  let woke = !requireWakeWord
+
+  for (const phrase of WAKE_PHRASES) {
+    const idx = cleaned.indexOf(phrase)
+    if (idx !== -1) {
+      woke = true
+      const after = cleaned.slice(idx + phrase.length).replace(/^[，。、！？,.\!?：:]+/, '')
+      // 保留有语义的唤醒表达（例如“推不动了”“核对一下最后一行”），剥掉纯称呼“下一笔”
+      if (phrase === '下一笔' || phrase === '下1笔') {
+        body = after
+      } else {
+        body = after ? `${phrase}，${after}` : phrase
+      }
+      break
+    }
+  }
+
+  if (!woke) {
+    return { matched: false, intent: 'none', studentNote: '' }
+  }
+
+  if (MISREAD_PATTERNS.some((p) => p.test(body) || p.test(cleaned))) {
+    return { matched: true, intent: 'misread', studentNote: '' }
+  }
+  if (PAUSE_PATTERNS.some((p) => p.test(body) || p.test(cleaned))) {
+    return { matched: true, intent: 'pause', studentNote: '' }
+  }
+
+  return {
+    matched: true,
+    intent: 'hint',
+    studentNote: body.slice(0, 80),
+  }
+}
+
+export async function loadDeskVoicePrefs(): Promise<DeskVoicePrefs> {
+  try {
+    const raw = await AsyncStorage.getItem(VOICE_PREFS_KEY)
+    if (!raw) return DEFAULT_DESK_VOICE_PREFS
+    const parsed = JSON.parse(raw)
+    return {
+      ttsEnabled:
+        typeof parsed?.ttsEnabled === 'boolean'
+          ? parsed.ttsEnabled
+          : DEFAULT_DESK_VOICE_PREFS.ttsEnabled,
+      wakeListeningEnabled:
+        typeof parsed?.wakeListeningEnabled === 'boolean'
+          ? parsed.wakeListeningEnabled
+          : DEFAULT_DESK_VOICE_PREFS.wakeListeningEnabled,
+    }
+  } catch {
+    return DEFAULT_DESK_VOICE_PREFS
+  }
+}
+
+export async function saveDeskVoicePrefs(prefs: DeskVoicePrefs): Promise<void> {
+  try {
+    await AsyncStorage.setItem(VOICE_PREFS_KEY, JSON.stringify(prefs))
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+export const deskVoiceNative = {
+  isSupported: Boolean(rawVoiceModule),
+
+  async getCapabilities(): Promise<DeskVoiceCapabilities> {
+    if (!rawVoiceModule) {
+      return { ttsSupported: false, speechAvailable: false, onDeviceSupported: false }
+    }
+    try {
+      return await rawVoiceModule.getCapabilities()
+    } catch {
+      return { ttsSupported: false, speechAvailable: false, onDeviceSupported: false }
+    }
+  },
+
+  speak(text: string, opts?: { rate?: number; volume?: number }): void {
+    const spoken = mathTextToSpeech(text)
+    if (!spoken || !rawVoiceModule) return
+    try {
+      rawVoiceModule.speak(spoken, {
+        rate: opts?.rate ?? 0.48,
+        volume: opts?.volume ?? 0.85,
+      })
+    } catch {
+      /* ignore */
+    }
+  },
+
+  stopSpeaking(): void {
+    try {
+      rawVoiceModule?.stopSpeaking()
+    } catch {
+      /* ignore */
+    }
+  },
+
+  async startListening(opts: {
+    mode: 'oneshot' | 'wake'
+    silenceTimeoutMs?: number
+    maxDurationMs?: number
+    onDeviceOnly?: boolean
+  }): Promise<boolean> {
+    if (!rawVoiceModule) throw new Error('native_voice_unavailable')
+    return rawVoiceModule.startListening({
+      mode: opts.mode,
+      silenceTimeoutMs: opts.silenceTimeoutMs ?? 1600,
+      maxDurationMs: opts.maxDurationMs ?? 12000,
+      onDeviceOnly: opts.onDeviceOnly ?? false,
+    })
+  },
+
+  stopListening(): void {
+    try {
+      rawVoiceModule?.stopListening()
+    } catch {
+      /* ignore */
+    }
+  },
+
+  subscribe(listener: (ev: DeskVoiceEvent) => void): () => void {
+    if (!voiceEmitter) return () => {}
+    const sub = voiceEmitter.addListener('EduDeskVoiceEvent', listener)
+    return () => sub.remove()
+  },
+}

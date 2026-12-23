@@ -7,3 +7,6 @@
 
 @interface EduDeskCameraViewManager : RCTViewManager
 @end
+
+@interface EduDeskVoiceModule : RCTEventEmitter <RCTBridgeModule>
+@end

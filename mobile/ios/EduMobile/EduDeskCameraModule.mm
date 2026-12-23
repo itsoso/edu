@@ -3,6 +3,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <ImageIO/ImageIO.h>
+#import <Speech/Speech.h>
 #import <UIKit/UIKit.h>
 #import <Vision/Vision.h>
 #include <atomic>
@@ -1308,6 +1309,651 @@ RCT_EXPORT_MODULE(EduDeskCameraView)
   EduDeskCameraPreviewUIView *view = [[EduDeskCameraPreviewUIView alloc] initWithFrame:CGRectZero];
   [[EduDeskCameraCoordinator shared] registerPreviewView:view];
   return view;
+}
+
+@end
+
+#pragma mark - Native Low-Friction Voice Tutor (AVSpeechSynthesizer + On-Device SFSpeechRecognizer)
+
+static NSString *const kDeskVoiceEventName = @"EduDeskVoiceEvent";
+
+@interface EduDeskVoiceCoordinator : NSObject <AVSpeechSynthesizerDelegate>
++ (instancetype)shared;
+@property (atomic, copy, nullable) void (^eventSink)(NSDictionary *payload);
+@property (atomic, strong, nullable) SFSpeechAudioBufferRecognitionRequest *activeRequest;
+- (void)speakText:(NSString *)text rate:(float)rate volume:(float)volume;
+- (void)stopSpeaking;
+- (void)startListeningWithMode:(NSString *)mode
+              silenceTimeoutMs:(NSInteger)silenceTimeoutMs
+                 maxDurationMs:(NSInteger)maxDurationMs
+                  onDeviceOnly:(BOOL)onDeviceOnly
+                       resolve:(RCTPromiseResolveBlock)resolve
+                        reject:(RCTPromiseRejectBlock)reject;
+- (void)stopListeningWithReason:(NSString *)reason;
+- (NSDictionary *)capabilities;
+@end
+
+@implementation EduDeskVoiceCoordinator {
+  dispatch_queue_t _voiceQueue;
+  AVSpeechSynthesizer *_synthesizer;
+  AVAudioEngine *_audioEngine;
+  SFSpeechRecognizer *_recognizer;
+  SFSpeechRecognitionTask *_recognitionTask;
+  dispatch_source_t _silenceTimer;
+  dispatch_source_t _maxTimer;
+  BOOL _tapInstalled;
+  BOOL _listening;
+  std::atomic<bool> _speaking;
+  BOOL _finalEmitted;
+  NSString *_activeMode;
+  NSInteger _silenceTimeoutMs;
+  NSInteger _maxDurationMs;
+  BOOL _onDeviceOnly;
+  NSString *_latestTranscript;
+  uint64_t _listenGen;
+  std::atomic<uint64_t> _ttsGen;
+}
+
++ (instancetype)shared {
+  static EduDeskVoiceCoordinator *instance = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    instance = [[EduDeskVoiceCoordinator alloc] init];
+  });
+  return instance;
+}
+
+- (instancetype)init {
+  if (self = [super init]) {
+    _voiceQueue = dispatch_queue_create("life.executor.edu.desk.voice", DISPATCH_QUEUE_SERIAL);
+    _recognizer = [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:@"zh-CN"]];
+    _ttsGen.store(0);
+    _speaking.store(false);
+    _listenGen = 0;
+    _activeMode = @"oneshot";
+    _latestTranscript = @"";
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleAudioInterruption:)
+                                                 name:AVAudioSessionInterruptionNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(handleDidEnterBackground:)
+                                                 name:UIApplicationDidEnterBackgroundNotification
+                                               object:nil];
+  }
+  return self;
+}
+
+- (void)dealloc {
+  [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)emitEvent:(NSDictionary *)payload {
+  void (^sink)(NSDictionary *) = self.eventSink;
+  if (sink) {
+    sink(payload);
+  }
+}
+
+- (NSDictionary *)capabilities {
+  BOOL speechAvail = (_recognizer != nil && _recognizer.isAvailable);
+  BOOL onDevice = NO;
+  if (@available(iOS 13.0, *)) {
+    onDevice = (_recognizer != nil && _recognizer.supportsOnDeviceRecognition);
+  }
+  return @{
+    @"ttsSupported": @YES,
+    @"speechAvailable": @(speechAvail),
+    @"onDeviceSupported": @(onDevice),
+  };
+}
+
+- (void)handleAudioInterruption:(NSNotification *)note {
+  NSNumber *typeVal = note.userInfo[AVAudioSessionInterruptionTypeKey];
+  if (typeVal && typeVal.unsignedIntegerValue == AVAudioSessionInterruptionTypeBegan) {
+    [self stopSpeaking];
+    [self stopListeningWithReason:@"interrupted"];
+  }
+}
+
+- (void)handleDidEnterBackground:(NSNotification *)note {
+  [self stopSpeaking];
+  [self stopListeningWithReason:@"background"];
+}
+
+- (AVSpeechSynthesisVoice *)preferredChineseVoice {
+  NSArray<AVSpeechSynthesisVoice *> *voices = [AVSpeechSynthesisVoice speechVoices];
+  AVSpeechSynthesisVoice *enhanced = nil;
+  AVSpeechSynthesisVoice *fallback = nil;
+  for (AVSpeechSynthesisVoice *v in voices) {
+    if (![v.language hasPrefix:@"zh-CN"] && ![v.language hasPrefix:@"zh_CN"]) {
+      continue;
+    }
+    if (!fallback) {
+      fallback = v;
+    }
+    if (@available(iOS 16.0, *)) {
+      if (v.quality == AVSpeechSynthesisVoiceQualityPremium) {
+        return v;
+      }
+    }
+    if (v.quality == AVSpeechSynthesisVoiceQualityEnhanced && !enhanced) {
+      enhanced = v;
+    }
+  }
+  return enhanced ?: (fallback ?: [AVSpeechSynthesisVoice voiceWithLanguage:@"zh-CN"]);
+}
+
+- (void)speakText:(NSString *)text rate:(float)rate volume:(float)volume {
+  NSString *trimmed = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  if (trimmed.length == 0) {
+    return;
+  }
+  // 先置 _speaking=true 再停麦克风，防止 _voiceQueue 异步 setActive:NO 打断即将开始的朗读
+  _speaking.store(true);
+  [self stopListeningWithReason:@"tts_barge_in"];
+
+  uint64_t gen = _ttsGen.fetch_add(1) + 1;
+  float safeRate = fmaxf(AVSpeechUtteranceMinimumSpeechRate,
+                         fminf(AVSpeechUtteranceMaximumSpeechRate, rate > 0 ? rate : 0.48f));
+  float safeVol = fmaxf(0.1f, fminf(1.0f, volume > 0 ? volume : 0.85f));
+
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (self->_ttsGen.load() != gen) {
+      return;
+    }
+    NSError *sessErr = nil;
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    [session setCategory:AVAudioSessionCategoryPlayback
+             withOptions:AVAudioSessionCategoryOptionDuckOthers | AVAudioSessionCategoryOptionMixWithOthers
+                   error:&sessErr];
+    [session setActive:YES error:&sessErr];
+
+    if (!self->_synthesizer) {
+      self->_synthesizer = [[AVSpeechSynthesizer alloc] init];
+      self->_synthesizer.delegate = self;
+    }
+    if (self->_synthesizer.isSpeaking) {
+      [self->_synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+    }
+
+    AVSpeechUtterance *utt = [AVSpeechUtterance speechUtteranceWithString:trimmed];
+    utt.voice = [self preferredChineseVoice];
+    utt.rate = safeRate;
+    utt.volume = safeVol;
+    utt.pitchMultiplier = 1.02f;
+    self->_speaking.store(true);
+    [self emitEvent:@{ @"type": @"tts_start" }];
+    [self->_synthesizer speakUtterance:utt];
+  });
+}
+
+- (void)stopSpeaking {
+  _ttsGen.fetch_add(1);
+  _speaking.store(false);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    BOOL wasSpeaking = (self->_synthesizer && self->_synthesizer.isSpeaking);
+    if (wasSpeaking) {
+      [self->_synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+    }
+    self->_speaking.store(false);
+    if (wasSpeaking) {
+      [self emitEvent:@{ @"type": @"tts_finish", @"cancelled": @YES }];
+    }
+  });
+}
+
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer
+    didFinishSpeechUtterance:(AVSpeechUtterance *)utterance {
+  _speaking.store(false);
+  [self emitEvent:@{ @"type": @"tts_finish", @"cancelled": @NO }];
+}
+
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer
+    didCancelSpeechUtterance:(AVSpeechUtterance *)utterance {
+  _speaking.store(false);
+  [self emitEvent:@{ @"type": @"tts_finish", @"cancelled": @YES }];
+}
+
+- (void)cancelTimersLocked {
+  if (_silenceTimer) {
+    dispatch_source_cancel(_silenceTimer);
+    _silenceTimer = nil;
+  }
+  if (_maxTimer) {
+    dispatch_source_cancel(_maxTimer);
+    _maxTimer = nil;
+  }
+}
+
+- (void)teardownAudioLockedShouldDeactivate:(BOOL)deactivate {
+  [self cancelTimersLocked];
+  SFSpeechAudioBufferRecognitionRequest *prevReq = self.activeRequest;
+  self.activeRequest = nil;
+  if (prevReq) {
+    [prevReq endAudio];
+  }
+  if (_recognitionTask) {
+    [_recognitionTask cancel];
+    _recognitionTask = nil;
+  }
+  if (_audioEngine) {
+    if (_tapInstalled) {
+      @try {
+        [_audioEngine.inputNode removeTapOnBus:0];
+      } @catch (NSException *ignored) {
+      }
+      _tapInstalled = NO;
+    }
+    if (_audioEngine.isRunning) {
+      [_audioEngine stop];
+    }
+    _audioEngine = nil;
+  }
+  _listening = NO;
+  if (deactivate && !_speaking.load()) {
+    NSError *err = nil;
+    [[AVAudioSession sharedInstance] setActive:NO
+                                   withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                                         error:&err];
+  }
+}
+
+- (void)armSilenceTimerLockedForGen:(uint64_t)gen {
+  if (_silenceTimer) {
+    dispatch_source_cancel(_silenceTimer);
+    _silenceTimer = nil;
+  }
+  NSInteger delayMs = MAX(800, MIN(4000, _silenceTimeoutMs));
+  dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _voiceQueue);
+  dispatch_source_set_timer(timer,
+                            dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayMs * NSEC_PER_MSEC),
+                            DISPATCH_TIME_FOREVER,
+                            80 * NSEC_PER_MSEC);
+  __weak typeof(self) weakSelf = self;
+  dispatch_source_set_event_handler(timer, ^{
+    __strong typeof(self) strongSelf = weakSelf;
+    if (!strongSelf || !strongSelf->_listening || strongSelf->_listenGen != gen) {
+      return;
+    }
+    NSString *text = [strongSelf->_latestTranscript
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (text.length > 0 && !strongSelf->_finalEmitted) {
+      strongSelf->_finalEmitted = YES;
+      NSString *mode = strongSelf->_activeMode ?: @"oneshot";
+      [strongSelf emitEvent:@{
+        @"type": @"final",
+        @"text": text,
+        @"mode": mode,
+        @"reason": @"silence",
+      }];
+      if ([mode isEqualToString:@"wake"]) {
+        // 唤醒模式收到完整短句后自动重启新一轮识别任务，清空旧上下文且避开 60 秒时长上限
+        [strongSelf restartRecognitionTaskLockedForGen:gen];
+      } else {
+        [strongSelf teardownAudioLockedShouldDeactivate:YES];
+        [strongSelf emitEvent:@{ @"type": @"listening_stop", @"reason": @"silence" }];
+      }
+    }
+  });
+  _silenceTimer = timer;
+  dispatch_resume(timer);
+}
+
+- (void)armMaxTimerLockedForGen:(uint64_t)gen {
+  if (_maxTimer) {
+    dispatch_source_cancel(_maxTimer);
+    _maxTimer = nil;
+  }
+  NSInteger limitMs = [_activeMode isEqualToString:@"wake"]
+                          ? 48000
+                          : MAX(3000, MIN(20000, _maxDurationMs));
+  dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _voiceQueue);
+  dispatch_source_set_timer(timer,
+                            dispatch_time(DISPATCH_TIME_NOW, (int64_t)limitMs * NSEC_PER_MSEC),
+                            DISPATCH_TIME_FOREVER,
+                            200 * NSEC_PER_MSEC);
+  __weak typeof(self) weakSelf = self;
+  dispatch_source_set_event_handler(timer, ^{
+    __strong typeof(self) strongSelf = weakSelf;
+    if (!strongSelf || !strongSelf->_listening || strongSelf->_listenGen != gen) {
+      return;
+    }
+    NSString *mode = strongSelf->_activeMode ?: @"oneshot";
+    if ([mode isEqualToString:@"wake"]) {
+      [strongSelf restartRecognitionTaskLockedForGen:gen];
+      return;
+    }
+    NSString *text = [strongSelf->_latestTranscript
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (text.length > 0 && !strongSelf->_finalEmitted) {
+      strongSelf->_finalEmitted = YES;
+      [strongSelf emitEvent:@{
+        @"type": @"final",
+        @"text": text,
+        @"mode": mode,
+        @"reason": @"max_duration",
+      }];
+    }
+    [strongSelf teardownAudioLockedShouldDeactivate:YES];
+    [strongSelf emitEvent:@{ @"type": @"listening_stop", @"reason": @"max_duration" }];
+  });
+  _maxTimer = timer;
+  dispatch_resume(timer);
+}
+
+- (BOOL)beginRecognitionTaskLockedForGen:(uint64_t)gen errorCode:(NSString **)outErrCode {
+  if (!_recognizer || !_recognizer.isAvailable) {
+    if (outErrCode) *outErrCode = @"speech_unavailable";
+    return NO;
+  }
+  BOOL supportsOnDevice = NO;
+  if (@available(iOS 13.0, *)) {
+    supportsOnDevice = _recognizer.supportsOnDeviceRecognition;
+  }
+  if (_onDeviceOnly && !supportsOnDevice) {
+    if (outErrCode) *outErrCode = @"on_device_speech_unavailable";
+    return NO;
+  }
+
+  _latestTranscript = @"";
+  _finalEmitted = NO;
+
+  SFSpeechAudioBufferRecognitionRequest *req = [[SFSpeechAudioBufferRecognitionRequest alloc] init];
+  req.shouldReportPartialResults = YES;
+  if (@available(iOS 13.0, *)) {
+    if (supportsOnDevice) {
+      req.requiresOnDeviceRecognition = YES;
+    }
+  }
+  self.activeRequest = req;
+
+  __weak typeof(self) weakSelf = self;
+  _recognitionTask = [_recognizer
+      recognitionTaskWithRequest:req
+                   resultHandler:^(SFSpeechRecognitionResult *_Nullable result,
+                                   NSError *_Nullable error) {
+                     __strong typeof(self) strongSelf = weakSelf;
+                     if (!strongSelf) return;
+                     dispatch_async(strongSelf->_voiceQueue, ^{
+                       if (!strongSelf->_listening || strongSelf->_listenGen != gen) {
+                         return;
+                       }
+                       if (result) {
+                         NSString *text = [result.bestTranscription.formattedString
+                             stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                         if (text.length > 0 && ![text isEqualToString:strongSelf->_latestTranscript]) {
+                           strongSelf->_latestTranscript = text;
+                           [strongSelf emitEvent:@{
+                             @"type": @"partial",
+                             @"text": text,
+                             @"mode": strongSelf->_activeMode ?: @"oneshot",
+                           }];
+                           [strongSelf armSilenceTimerLockedForGen:gen];
+                         }
+                         if (result.isFinal && text.length > 0 && !strongSelf->_finalEmitted) {
+                           strongSelf->_finalEmitted = YES;
+                           NSString *mode = strongSelf->_activeMode ?: @"oneshot";
+                           [strongSelf emitEvent:@{
+                             @"type": @"final",
+                             @"text": text,
+                             @"mode": mode,
+                             @"reason": @"final",
+                           }];
+                           if ([mode isEqualToString:@"wake"]) {
+                             [strongSelf restartRecognitionTaskLockedForGen:gen];
+                           } else {
+                             [strongSelf teardownAudioLockedShouldDeactivate:YES];
+                             [strongSelf emitEvent:@{
+                               @"type": @"listening_stop",
+                               @"reason": @"final",
+                             }];
+                           }
+                           return;
+                         }
+                       }
+                       if (error) {
+                         NSString *mode = strongSelf->_activeMode ?: @"oneshot";
+                         if ([mode isEqualToString:@"wake"] && error.code == 1110) {
+                           // 1110 = 无语音超时，在唤醒模式静默续跑
+                           [strongSelf restartRecognitionTaskLockedForGen:gen];
+                           return;
+                         }
+                         NSString *fallbackText = [strongSelf->_latestTranscript
+                             stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                         if (fallbackText.length > 0 && !strongSelf->_finalEmitted) {
+                           strongSelf->_finalEmitted = YES;
+                           [strongSelf emitEvent:@{
+                             @"type": @"final",
+                             @"text": fallbackText,
+                             @"mode": mode,
+                             @"reason": @"final",
+                           }];
+                         } else if (![mode isEqualToString:@"wake"]) {
+                           [strongSelf emitEvent:@{
+                             @"type": @"error",
+                             @"code": @"speech_recognition_error",
+                             @"message": error.localizedDescription ?: @"语音识别中断",
+                           }];
+                         }
+                         [strongSelf teardownAudioLockedShouldDeactivate:YES];
+                         [strongSelf emitEvent:@{
+                           @"type": @"listening_stop",
+                           @"reason": @"error",
+                         }];
+                       }
+                     });
+                   }];
+
+  [self armMaxTimerLockedForGen:gen];
+  return YES;
+}
+
+- (void)restartRecognitionTaskLockedForGen:(uint64_t)gen {
+  if (!_listening || _listenGen != gen) return;
+  [self cancelTimersLocked];
+  SFSpeechAudioBufferRecognitionRequest *prevReq = self.activeRequest;
+  self.activeRequest = nil;
+  if (prevReq) {
+    [prevReq endAudio];
+  }
+  if (_recognitionTask) {
+    [_recognitionTask cancel];
+    _recognitionTask = nil;
+  }
+  NSString *errCode = nil;
+  if (![self beginRecognitionTaskLockedForGen:gen errorCode:&errCode]) {
+    [self teardownAudioLockedShouldDeactivate:YES];
+    [self emitEvent:@{ @"type": @"listening_stop", @"reason": errCode ?: @"restart_failed" }];
+  }
+}
+
+- (void)startListeningWithMode:(NSString *)mode
+              silenceTimeoutMs:(NSInteger)silenceTimeoutMs
+                 maxDurationMs:(NSInteger)maxDurationMs
+                  onDeviceOnly:(BOOL)onDeviceOnly
+                       resolve:(RCTPromiseResolveBlock)resolve
+                        reject:(RCTPromiseRejectBlock)reject {
+  [self stopSpeaking];
+
+  void (^afterSpeechAuth)(SFSpeechRecognizerAuthorizationStatus) = ^(SFSpeechRecognizerAuthorizationStatus status) {
+    if (status != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+      reject(@"speech_permission_denied", @"请在系统设置中开启语音识别权限", nil);
+      return;
+    }
+    [[AVAudioSession sharedInstance] requestRecordPermission:^(BOOL granted) {
+      if (!granted) {
+        reject(@"mic_permission_denied", @"请在系统设置中开启麦克风权限", nil);
+        return;
+      }
+      dispatch_async(self->_voiceQueue, ^{
+        [self teardownAudioLockedShouldDeactivate:NO];
+        self->_listenGen += 1;
+        uint64_t gen = self->_listenGen;
+        self->_activeMode = [mode isEqualToString:@"wake"] ? @"wake" : @"oneshot";
+        self->_silenceTimeoutMs = silenceTimeoutMs > 0 ? silenceTimeoutMs : 1600;
+        self->_maxDurationMs = maxDurationMs > 0 ? maxDurationMs : 12000;
+        self->_onDeviceOnly = onDeviceOnly;
+
+        NSError *sessErr = nil;
+        AVAudioSession *session = [AVAudioSession sharedInstance];
+        [session setCategory:AVAudioSessionCategoryPlayAndRecord
+                        mode:AVAudioSessionModeMeasurement
+                     options:AVAudioSessionCategoryOptionDefaultToSpeaker |
+                             AVAudioSessionCategoryOptionAllowBluetooth |
+                             AVAudioSessionCategoryOptionDuckOthers
+                       error:&sessErr];
+        [session setActive:YES
+               withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                     error:&sessErr];
+        if (sessErr) {
+          reject(@"audio_session_failed", sessErr.localizedDescription ?: @"音频会话启动失败", nil);
+          return;
+        }
+
+        self->_audioEngine = [[AVAudioEngine alloc] init];
+        AVAudioInputNode *inputNode = self->_audioEngine.inputNode;
+        AVAudioFormat *format = [inputNode outputFormatForBus:0];
+        if (!format || format.sampleRate <= 0 || format.channelCount == 0) {
+          [self teardownAudioLockedShouldDeactivate:YES];
+          reject(@"audio_input_unavailable", @"当前设备无可用麦克风输入", nil);
+          return;
+        }
+
+        NSString *recErrCode = nil;
+        self->_listening = YES;
+        if (![self beginRecognitionTaskLockedForGen:gen errorCode:&recErrCode]) {
+          [self teardownAudioLockedShouldDeactivate:YES];
+          reject(recErrCode ?: @"speech_unavailable", @"端侧中文语音识别暂不可用", nil);
+          return;
+        }
+
+        __weak typeof(self) weakSelf = self;
+        [inputNode installTapOnBus:0
+                        bufferSize:1024
+                            format:format
+                             block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
+                               __strong typeof(self) strongSelf = weakSelf;
+                               if (!strongSelf) return;
+                               SFSpeechAudioBufferRecognitionRequest *req = strongSelf.activeRequest;
+                               if (req) {
+                                 [req appendAudioPCMBuffer:buffer];
+                               }
+                             }];
+        self->_tapInstalled = YES;
+
+        [self->_audioEngine prepare];
+        NSError *startErr = nil;
+        BOOL ok = [self->_audioEngine startAndReturnError:&startErr];
+        if (!ok || startErr) {
+          [self teardownAudioLockedShouldDeactivate:YES];
+          reject(@"audio_engine_start_failed", startErr.localizedDescription ?: @"麦克风启动失败", nil);
+          return;
+        }
+
+        [self emitEvent:@{
+          @"type": @"listening_start",
+          @"mode": self->_activeMode,
+        }];
+        resolve(@YES);
+      });
+    }];
+  };
+
+  SFSpeechRecognizerAuthorizationStatus cur = [SFSpeechRecognizer authorizationStatus];
+  if (cur == SFSpeechRecognizerAuthorizationStatusNotDetermined) {
+    [SFSpeechRecognizer requestAuthorization:afterSpeechAuth];
+  } else {
+    afterSpeechAuth(cur);
+  }
+}
+
+- (void)stopListeningWithReason:(NSString *)reason {
+  dispatch_async(_voiceQueue, ^{
+    BOOL wasListening = self->_listening;
+    self->_listenGen += 1;
+    [self teardownAudioLockedShouldDeactivate:YES];
+    if (wasListening) {
+      [self emitEvent:@{
+        @"type": @"listening_stop",
+        @"reason": reason ?: @"manual",
+      }];
+    }
+  });
+}
+
+@end
+
+@implementation EduDeskVoiceModule {
+  BOOL _hasListeners;
+}
+
+RCT_EXPORT_MODULE(EduDeskVoiceModule)
+
++ (BOOL)requiresMainQueueSetup {
+  return NO;
+}
+
+- (NSArray<NSString *> *)supportedEvents {
+  return @[ kDeskVoiceEventName ];
+}
+
+- (void)startObserving {
+  _hasListeners = YES;
+  __weak typeof(self) weakSelf = self;
+  [EduDeskVoiceCoordinator shared].eventSink = ^(NSDictionary *payload) {
+    __strong typeof(self) strongSelf = weakSelf;
+    if (strongSelf && strongSelf->_hasListeners) {
+      [strongSelf sendEventWithName:kDeskVoiceEventName body:payload];
+    }
+  };
+}
+
+- (void)stopObserving {
+  _hasListeners = NO;
+  [EduDeskVoiceCoordinator shared].eventSink = nil;
+}
+
+- (void)invalidate {
+  _hasListeners = NO;
+  [EduDeskVoiceCoordinator shared].eventSink = nil;
+  [[EduDeskVoiceCoordinator shared] stopSpeaking];
+  [[EduDeskVoiceCoordinator shared] stopListeningWithReason:@"invalidate"];
+  [super invalidate];
+}
+
+RCT_EXPORT_METHOD(getCapabilities:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+  resolve([[EduDeskVoiceCoordinator shared] capabilities]);
+}
+
+RCT_EXPORT_METHOD(speak:(NSString *)text options:(NSDictionary *)options) {
+  float rate = options[@"rate"] ? [options[@"rate"] floatValue] : 0.48f;
+  float volume = options[@"volume"] ? [options[@"volume"] floatValue] : 0.85f;
+  [[EduDeskVoiceCoordinator shared] speakText:text rate:rate volume:volume];
+}
+
+RCT_EXPORT_METHOD(stopSpeaking) {
+  [[EduDeskVoiceCoordinator shared] stopSpeaking];
+}
+
+RCT_EXPORT_METHOD(startListening:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+  NSString *mode = [options[@"mode"] isKindOfClass:[NSString class]] ? options[@"mode"] : @"oneshot";
+  NSInteger silenceMs = options[@"silenceTimeoutMs"] ? [options[@"silenceTimeoutMs"] integerValue] : 1600;
+  NSInteger maxMs = options[@"maxDurationMs"] ? [options[@"maxDurationMs"] integerValue] : 12000;
+  BOOL onDeviceOnly = options[@"onDeviceOnly"] != nil ? [options[@"onDeviceOnly"] boolValue] : NO;
+  [[EduDeskVoiceCoordinator shared] startListeningWithMode:mode
+                                          silenceTimeoutMs:silenceMs
+                                             maxDurationMs:maxMs
+                                              onDeviceOnly:onDeviceOnly
+                                                   resolve:resolve
+                                                    reject:reject];
+}
+
+RCT_EXPORT_METHOD(stopListening) {
+  [[EduDeskVoiceCoordinator shared] stopListeningWithReason:@"manual"];
 }
 
 @end

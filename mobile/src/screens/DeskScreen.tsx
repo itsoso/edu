@@ -52,6 +52,16 @@ import { API_BASE_URL } from '../lib/config'
 import { useAuth } from '../lib/auth'
 import { useResponsive } from '../lib/responsive'
 import { deskCameraNative } from '../lib/deskCameraNative'
+import {
+  DEFAULT_DESK_VOICE_PREFS,
+  DeskVoiceCapabilities,
+  deskVoiceNative,
+  DeskVoicePrefs,
+  loadDeskVoicePrefs,
+  ParsedVoiceCommand,
+  parseVoiceCommand,
+  saveDeskVoicePrefs,
+} from '../lib/deskVoice'
 import DeskEveningPlanCard from '../components/DeskEveningPlanCard'
 import DeskLiveStatusStrip from '../components/DeskLiveStatusStrip'
 import DeskParkModal, { DeskParkSubmitPayload } from '../components/DeskParkModal'
@@ -94,6 +104,16 @@ export default function DeskScreen({ navigation, route }: any) {
   const [eveningPlanBusy, setEveningPlanBusy] = useState(false)
   const [eveningPhotoBusy, setEveningPhotoBusy] = useState(false)
   const [eveningPlanLoadError, setEveningPlanLoadError] = useState<string | null>(null)
+  // 轻语音伴学（默认静默，按需开启，绝不保存录音）
+  const [voicePrefs, setVoicePrefs] = useState<DeskVoicePrefs>(DEFAULT_DESK_VOICE_PREFS)
+  const [voiceCaps, setVoiceCaps] = useState<DeskVoiceCapabilities>({
+    ttsSupported: deskVoiceNative.isSupported,
+    speechAvailable: false,
+    onDeviceSupported: false,
+  })
+  const [voiceSpeaking, setVoiceSpeaking] = useState(false)
+  const [voiceListeningMode, setVoiceListeningMode] = useState<'oneshot' | 'wake' | null>(null)
+  const [voicePartialText, setVoicePartialText] = useState('')
   const [weekendDrill, setWeekendDrill] = useState<DeskWeekendDrillResponse | null>(null)
   const [drillLoading, setDrillLoading] = useState(false)
   const [revealedDrillIdx, setRevealedDrillIdx] = useState<Record<number, boolean>>({})
@@ -180,6 +200,19 @@ export default function DeskScreen({ navigation, route }: any) {
   const eveningPlanBusyRef = useRef(false)
   const eveningPhotoBusyRef = useRef(false)
   const eveningPlanSeqRef = useRef(0)
+  const voicePrefsRef = useRef<DeskVoicePrefs>(DEFAULT_DESK_VOICE_PREFS)
+  voicePrefsRef.current = voicePrefs
+  const voiceSpeakingRef = useRef(false)
+  voiceSpeakingRef.current = voiceSpeaking
+  const voiceListeningModeRef = useRef<'oneshot' | 'wake' | null>(null)
+  voiceListeningModeRef.current = voiceListeningMode
+  const voiceStartingRef = useRef(false)
+  const voiceWakeResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const activeHintRef = useRef<DeskHintResponse | null>(null)
+  activeHintRef.current = activeHint
+  const hintLoadingRef = useRef(false)
+  hintLoadingRef.current = hintLoading
+  const handleVoiceCommandRef = useRef<(cmd: ParsedVoiceCommand) => void>(() => {})
   const confirmedSettingsRef = useRef<{
     zoom: 1 | 1.5 | 2
     rotation: 0 | 90 | 180 | 270
@@ -271,6 +304,21 @@ export default function DeskScreen({ navigation, route }: any) {
         setSleepGuardHour(savedPrefs.sleepGuardHour)
       })
       .catch(() => {})
+    void loadDeskVoicePrefs()
+      .then((savedVoice) => {
+        if (!active) return
+        voicePrefsRef.current = savedVoice
+        setVoicePrefs(savedVoice)
+      })
+      .catch(() => {})
+    if (deskVoiceNative.isSupported) {
+      void deskVoiceNative
+        .getCapabilities()
+        .then((caps) => {
+          if (active) setVoiceCaps(caps)
+        })
+        .catch(() => {})
+    }
     void api
       .getDeskYesterdayReview(2, 3)
       .then((rev) => {
@@ -308,6 +356,206 @@ export default function DeskScreen({ navigation, route }: any) {
       deskCameraNative.setIdleTimerDisabled(false)
     }
   }, [session?.session_id, session?.ended, session?.paused])
+
+  const updateVoicePrefs = useCallback((patch: Partial<DeskVoicePrefs>) => {
+    const next: DeskVoicePrefs = { ...voicePrefsRef.current, ...patch }
+    voicePrefsRef.current = next
+    setVoicePrefs(next)
+    void saveDeskVoicePrefs(next)
+  }, [])
+
+  const startWakeListeningIfEligible = useCallback(async () => {
+    if (!deskVoiceNative.isSupported || voiceStartingRef.current) return
+    const cur = sessionRef.current
+    if (
+      !voicePrefsRef.current.wakeListeningEnabled ||
+      !cur ||
+      cur.ended ||
+      cur.paused ||
+      !cur.problem ||
+      (cur.problem.max_hints ?? 2) <= 0 ||
+      voiceSpeakingRef.current ||
+      hintLoadingRef.current ||
+      voiceListeningModeRef.current !== null ||
+      AppState.currentState !== 'active'
+    ) {
+      return
+    }
+    voiceStartingRef.current = true
+    try {
+      await deskVoiceNative.startListening({
+        mode: 'wake',
+        silenceTimeoutMs: 1400,
+        onDeviceOnly: true,
+      })
+    } catch (e: any) {
+      const code = String(e?.code || e?.message || '')
+      if (
+        code.includes('on_device_speech_unavailable') ||
+        code.includes('permission_denied') ||
+        code.includes('speech_unavailable')
+      ) {
+        updateVoicePrefs({ wakeListeningEnabled: false })
+        showToastNotice(
+          code.includes('on_device')
+            ? '当前设备不支持纯本地免唤醒，可随时点「🎙️ 轻声问卡点」'
+            : '未开启麦克风/语音识别权限，已自动关闭免唤醒监听',
+          3600
+        )
+      }
+    } finally {
+      voiceStartingRef.current = false
+    }
+  }, [showToastNotice, updateVoicePrefs])
+
+  // 订阅原生轻语音事件（TTS 朗读 + 端侧语音识别）并做好卸载清理与防自激回声缓冲
+  useEffect(() => {
+    if (!deskVoiceNative.isSupported) return
+    const unsub = deskVoiceNative.subscribe((ev) => {
+      if (ev.type === 'tts_start') {
+        if (voiceWakeResumeTimerRef.current) {
+          clearTimeout(voiceWakeResumeTimerRef.current)
+          voiceWakeResumeTimerRef.current = null
+        }
+        setVoiceSpeaking(true)
+      } else if (ev.type === 'tts_finish') {
+        setVoiceSpeaking(false)
+        if (!ev.cancelled && voicePrefsRef.current.wakeListeningEnabled && !voiceStartingRef.current) {
+          if (voiceWakeResumeTimerRef.current) clearTimeout(voiceWakeResumeTimerRef.current)
+          voiceWakeResumeTimerRef.current = setTimeout(() => {
+            voiceWakeResumeTimerRef.current = null
+            void startWakeListeningIfEligible()
+          }, 480)
+        }
+      } else if (ev.type === 'listening_start') {
+        if (voiceWakeResumeTimerRef.current) {
+          clearTimeout(voiceWakeResumeTimerRef.current)
+          voiceWakeResumeTimerRef.current = null
+        }
+        setVoiceListeningMode(ev.mode)
+        setVoicePartialText('')
+      } else if (ev.type === 'partial') {
+        setVoicePartialText(ev.text)
+      } else if (ev.type === 'final') {
+        setVoicePartialText('')
+        const parsed = parseVoiceCommand(ev.text, ev.mode === 'wake')
+        if (parsed.matched) {
+          handleVoiceCommandRef.current(parsed)
+        } else if (ev.mode === 'oneshot') {
+          showToastNotice('没听清刚才那句，可以再轻点一次慢慢说', 2600)
+        }
+      } else if (ev.type === 'listening_stop') {
+        setVoiceListeningMode(null)
+        setVoicePartialText('')
+      } else if (ev.type === 'error') {
+        setVoiceListeningMode(null)
+        setVoicePartialText('')
+        if (ev.message) {
+          showToastNotice(ev.message, 3000)
+        }
+      }
+    })
+    return () => {
+      unsub()
+      if (voiceWakeResumeTimerRef.current) {
+        clearTimeout(voiceWakeResumeTimerRef.current)
+        voiceWakeResumeTimerRef.current = null
+      }
+      deskVoiceNative.stopSpeaking()
+      deskVoiceNative.stopListening()
+    }
+  }, [showToastNotice, startWakeListeningIfEligible])
+
+  // 严格隐私与心流守卫：暂停/未开题/退后台立刻释放麦克风并静音；开启免唤醒且做题中自动挂起监听
+  useEffect(() => {
+    if (!deskVoiceNative.isSupported) return
+    const canListen = Boolean(
+      session &&
+        !session.ended &&
+        !session.paused &&
+        session.problem &&
+        (session.problem.max_hints ?? 2) > 0
+    )
+    if (!canListen) {
+      if (voiceWakeResumeTimerRef.current) {
+        clearTimeout(voiceWakeResumeTimerRef.current)
+        voiceWakeResumeTimerRef.current = null
+      }
+      deskVoiceNative.stopSpeaking()
+      deskVoiceNative.stopListening()
+      return
+    }
+    if (voicePrefs.wakeListeningEnabled && !voiceSpeaking && !hintLoading) {
+      void startWakeListeningIfEligible()
+    } else if (!voicePrefs.wakeListeningEnabled && voiceListeningModeRef.current === 'wake') {
+      deskVoiceNative.stopListening()
+    }
+  }, [
+    session?.session_id,
+    session?.ended,
+    session?.paused,
+    session?.problem?.problem_id,
+    session?.problem?.max_hints,
+    voicePrefs.wakeListeningEnabled,
+    voiceSpeaking,
+    hintLoading,
+    startWakeListeningIfEligible,
+  ])
+
+  const handleToggleTts = useCallback(() => {
+    const next = !voicePrefsRef.current.ttsEnabled
+    updateVoicePrefs({ ttsEnabled: next })
+    if (!next) {
+      deskVoiceNative.stopSpeaking()
+      showToastNotice('🔇 已切回静默模式', 2000)
+    } else {
+      showToastNotice('🔊 轻语音已开启：收到提示会轻声读给你听', 2600)
+    }
+  }, [showToastNotice, updateVoicePrefs])
+
+  const handleToggleWakeListening = useCallback(() => {
+    const next = !voicePrefsRef.current.wakeListeningEnabled
+    if (next) {
+      updateVoicePrefs({ wakeListeningEnabled: true, ttsEnabled: true })
+      showToastNotice('👂 免唤醒已开启：轻说“下一笔，这里推不动”即可不抬头求助', 3400)
+    } else {
+      updateVoicePrefs({ wakeListeningEnabled: false })
+      if (voiceListeningModeRef.current === 'wake') {
+        deskVoiceNative.stopListening()
+      }
+      showToastNotice('已关闭免唤醒监听，麦克风已释放', 2200)
+    }
+  }, [showToastNotice, updateVoicePrefs])
+
+  const handleTapOneShotVoice = useCallback(async () => {
+    if (!deskVoiceNative.isSupported) return
+    if (voiceListeningModeRef.current === 'oneshot') {
+      deskVoiceNative.stopListening()
+      return
+    }
+    if (voiceStartingRef.current || hintLoadingRef.current) return
+    if (voiceWakeResumeTimerRef.current) {
+      clearTimeout(voiceWakeResumeTimerRef.current)
+      voiceWakeResumeTimerRef.current = null
+    }
+    voiceStartingRef.current = true
+    try {
+      deskVoiceNative.stopSpeaking()
+      if (voiceListeningModeRef.current === 'wake') {
+        deskVoiceNative.stopListening()
+      }
+      await deskVoiceNative.startListening({
+        mode: 'oneshot',
+        silenceTimeoutMs: 1600,
+        maxDurationMs: 12000,
+        onDeviceOnly: false,
+      })
+    } catch (e: any) {
+      showToastNotice(e?.message || '麦克风暂不可用，请检查系统语音识别权限', 3200)
+    } finally {
+      voiceStartingRef.current = false
+    }
+  }, [showToastNotice])
 
   // 自适应轻量状态轮询：ETag/304 零字节空转 + 正常 2.5s + 远程快门后 700ms 快刷突发期 + 后台自动休眠、切回前台 0ms 刷新
   useEffect(() => {
@@ -1160,6 +1408,13 @@ export default function DeskScreen({ navigation, route }: any) {
         } else if (res.show_clean_diagram || res.region) {
           setRailTab('clean')
         }
+        if (voicePrefsRef.current.ttsEnabled && deskVoiceNative.isSupported) {
+          if (res.action === 'hold') {
+            deskVoiceNative.speak('方向已经对了，最后一步留给你自己写完。')
+          } else if (res.question) {
+            deskVoiceNative.speak(res.question)
+          }
+        }
       }
       const st = await api.getDeskSession(session.session_id)
       if (seq === reqSeqRef.current) setSession(st)
@@ -1538,6 +1793,46 @@ export default function DeskScreen({ navigation, route }: any) {
     }
   }
 
+  // 实时绑定最新语音命令回调，避免事件订阅闭包陈旧
+  handleVoiceCommandRef.current = (cmd: ParsedVoiceCommand) => {
+    const cur = sessionRef.current
+    if (!cur || cur.ended || !cur.problem) return
+    if (cmd.intent === 'pause') {
+      if (!cur.paused) {
+        showToastNotice('🎙️ 收到：先暂停休息一下', 2400)
+        void handleTogglePause()
+      }
+      return
+    }
+    if (cur.paused) return
+    if (cmd.intent === 'misread') {
+      if (activeHintRef.current?.action === 'ask_question') {
+        void handleMisread()
+      }
+      return
+    }
+    if (cmd.intent === 'hint') {
+      if (hintLoadingRef.current) return
+      const isClarifying = activeHintRef.current?.action === 'clarify_reading'
+      const used = cur.problem.hints_used || 0
+      const limit = cur.problem.max_hints ?? 2
+      if (!isClarifying && used >= limit) {
+        if (voicePrefsRef.current.ttsEnabled && deskVoiceNative.isSupported) {
+          deskVoiceNative.speak(
+            limit === 0
+              ? '当前是零提示独立挑战，试着自己写出第一步吧。'
+              : '这道题的启发线索已经给齐了，试着写下最想问老师的那一步。'
+          )
+        }
+        return
+      }
+      if (cmd.studentNote) {
+        showToastNotice(`🎙️ 听到：“${cmd.studentNote}”`, 2600)
+      }
+      void handleRequestHint({ studentNote: cmd.studentNote || undefined })
+    }
+  }
+
   // 家长视角拦截（隐私契约）
   if (!isStudent) {
     return (
@@ -1898,6 +2193,42 @@ export default function DeskScreen({ navigation, route }: any) {
                     <Text style={styles.outlineChipText}>回顾上次线索</Text>
                   </Pressable>
                 )}
+                {deskVoiceNative.isSupported && (
+                  <>
+                    <Pressable
+                      onPress={handleToggleTts}
+                      style={[
+                        styles.outlineChip,
+                        voicePrefs.ttsEnabled && styles.voiceChipActive,
+                      ]}
+                    >
+                      <Text style={styles.outlineChipText}>
+                        {voiceSpeaking
+                          ? '🔊 朗读中'
+                          : voicePrefs.ttsEnabled
+                            ? '🔊 轻语音'
+                            : '🔇 静音'}
+                      </Text>
+                    </Pressable>
+                    {maxHints > 0 && (voiceCaps.onDeviceSupported || voicePrefs.wakeListeningEnabled) && (
+                      <Pressable
+                        onPress={handleToggleWakeListening}
+                        style={[
+                          styles.outlineChip,
+                          voicePrefs.wakeListeningEnabled && styles.voiceChipWake,
+                        ]}
+                      >
+                        <Text style={styles.outlineChipText}>
+                          {voicePrefs.wakeListeningEnabled
+                            ? voiceListeningMode === 'wake'
+                              ? '👂 听“下一笔”中'
+                              : '👂 免唤醒已开'
+                            : '👂 免唤醒'}
+                        </Text>
+                      </Pressable>
+                    )}
+                  </>
+                )}
                 <Pressable onPress={() => setShowClock((v) => !v)} style={styles.outlineChip}>
                   <Text style={styles.outlineChipText}>
                     {showClock ? formatDuration(localElapsed) : '查看用时'}
@@ -1964,6 +2295,27 @@ export default function DeskScreen({ navigation, route }: any) {
                     style={styles.extractImg}
                     resizeMode="contain"
                   />
+                )}
+              </View>
+            )}
+
+            {/* 实时语音听写浮动状态条（仅在轻声说话或识别出文字时显示） */}
+            {(voiceListeningMode === 'oneshot' || Boolean(voicePartialText)) && !session?.paused && (
+              <View style={styles.voiceLiveBar}>
+                <Text style={styles.voiceLiveText} numberOfLines={2}>
+                  {voiceListeningMode === 'oneshot'
+                    ? voicePartialText
+                      ? `🎙️ 正在听：“${voicePartialText}”`
+                      : '🎙️ 轻声说出你的卡点（说完停顿 1.5 秒自动发问）…'
+                    : `👂 听到：“${voicePartialText}”`}
+                </Text>
+                {voiceListeningMode === 'oneshot' && (
+                  <Pressable
+                    onPress={() => deskVoiceNative.stopListening()}
+                    style={styles.voiceStopChip}
+                  >
+                    <Text style={styles.voiceStopText}>停止</Text>
+                  </Pressable>
                 )}
               </View>
             )}
@@ -2059,6 +2411,20 @@ export default function DeskScreen({ navigation, route }: any) {
                         maxLength={60}
                         style={[styles.input, { flex: 1 }]}
                       />
+                      {deskVoiceNative.isSupported && (
+                        <Pressable
+                          disabled={hintLoading}
+                          onPress={() => void handleTapOneShotVoice()}
+                          style={[
+                            styles.outlineChip,
+                            voiceListeningMode === 'oneshot' && styles.voiceChipActive,
+                          ]}
+                        >
+                          <Text style={styles.outlineChipText}>
+                            {voiceListeningMode === 'oneshot' ? '⏹ 说完' : '🎙️ 语音说'}
+                          </Text>
+                        </Pressable>
+                      )}
                       <Pressable
                         disabled={!clarifyReply.trim() || hintLoading}
                         onPress={() => void handleRequestHint({ studentNote: clarifyReply.trim() })}
@@ -2071,6 +2437,28 @@ export default function DeskScreen({ navigation, route }: any) {
                       </Pressable>
                     </View>
                   )}
+
+                  {deskVoiceNative.isSupported &&
+                    (activeHint.question || activeHint.action === 'hold') && (
+                      <Pressable
+                        onPress={() => {
+                          if (voiceSpeaking) {
+                            deskVoiceNative.stopSpeaking()
+                          } else {
+                            deskVoiceNative.speak(
+                              activeHint.action === 'hold'
+                                ? '方向已经对了，最后一步留给你自己写完。'
+                                : activeHint.question || ''
+                            )
+                          }
+                        }}
+                        style={({ pressed }) => [styles.outlineChip, pressed && styles.btnPressed]}
+                      >
+                        <Text style={styles.outlineChipText}>
+                          {voiceSpeaking ? '⏹ 停止朗读' : '🔊 轻声听一遍'}
+                        </Text>
+                      </Pressable>
+                    )}
 
                   {((activeHint.show_clean_diagram || activeHint.region) &&
                     problem.has_clean_frame &&
@@ -2263,18 +2651,35 @@ export default function DeskScreen({ navigation, route }: any) {
               ) : (
                 <>
                   {hintsUsed < maxHints && (
-                    <Pressable
-                      disabled={hintLoading}
-                      onPress={() => void handleRequestHint()}
-                      style={({ pressed }) => [
-                        styles.secondaryBtn,
-                        pressed && styles.btnPressed,
-                      ]}
-                    >
-                      <Text style={styles.secondaryBtnText}>
-                        {hintsUsed === 0 ? '我需要提示' : '试过了，再给一句'}
-                      </Text>
-                    </Pressable>
+                    <>
+                      <Pressable
+                        disabled={hintLoading}
+                        onPress={() => void handleRequestHint()}
+                        style={({ pressed }) => [
+                          styles.secondaryBtn,
+                          pressed && styles.btnPressed,
+                        ]}
+                      >
+                        <Text style={styles.secondaryBtnText}>
+                          {hintsUsed === 0 ? '我需要提示' : '试过了，再给一句'}
+                        </Text>
+                      </Pressable>
+                      {deskVoiceNative.isSupported && (
+                        <Pressable
+                          disabled={hintLoading}
+                          onPress={() => void handleTapOneShotVoice()}
+                          style={({ pressed }) => [
+                            styles.voiceAskBtn,
+                            voiceListeningMode === 'oneshot' && styles.voiceAskBtnActive,
+                            pressed && styles.btnPressed,
+                          ]}
+                        >
+                          <Text style={styles.voiceAskBtnText}>
+                            {voiceListeningMode === 'oneshot' ? '⏹ 说完了' : '🎙️ 轻声问卡点'}
+                          </Text>
+                        </Pressable>
+                      )}
+                    </>
                   )}
                   <Pressable
                     disabled={parkBusy}
@@ -3542,4 +3947,61 @@ const styles = StyleSheet.create({
   railPane: { gap: 10 },
   hiddenPane: { display: 'none' },
   btnPressed: { opacity: 0.72, transform: [{ scale: 0.98 }] },
+  voiceChipActive: {
+    borderColor: '#6ee7b7',
+    backgroundColor: 'rgba(16, 70, 56, 0.55)',
+  },
+  voiceChipWake: {
+    borderColor: '#5eead4',
+    backgroundColor: 'rgba(17, 74, 72, 0.58)',
+  },
+  voiceLiveBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(94, 234, 212, 0.4)',
+    backgroundColor: 'rgba(13, 56, 52, 0.55)',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  voiceLiveText: {
+    flex: 1,
+    color: '#ccfbf1',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  voiceStopChip: {
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#5eead4',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  voiceStopText: {
+    color: '#e6fffa',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  voiceAskBtn: {
+    minHeight: 46,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#377667',
+    backgroundColor: '#13372f',
+    paddingHorizontal: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  voiceAskBtnActive: {
+    borderColor: '#5eead4',
+    backgroundColor: '#16524b',
+  },
+  voiceAskBtnText: {
+    color: '#dffaf0',
+    fontSize: 14,
+    fontWeight: '700',
+  },
 })

@@ -22,6 +22,13 @@ import DeskStartCard from '../src/components/DeskStartCard'
 import DeskParkModal from '../src/components/DeskParkModal'
 import QrCodeSvg, { buildQrPathData } from '../src/components/QrCodeSvg'
 import { authedImageSource, type DeskSessionState, type DeskYesterdayReviewItem } from '../src/lib/api'
+import {
+  DEFAULT_DESK_VOICE_PREFS,
+  loadDeskVoicePrefs,
+  mathTextToSpeech,
+  parseVoiceCommand,
+  saveDeskVoicePrefs,
+} from '../src/lib/deskVoice'
 
 function findByText(root: renderer.ReactTestInstance, text: string) {
   return root.findAll((node) => {
@@ -758,5 +765,65 @@ describe('DeskStartCard 与 DeskParkModal 局部状态隔离', () => {
     act(() => {
       activeTree.unmount()
     })
+  })
+})
+
+describe('不抬头轻语音伴学（数学口语化、唤醒解析与离线偏好）', () => {
+  beforeEach(async () => {
+    await AsyncStorage.clear()
+  })
+
+  it('mathTextToSpeech 将 LaTeX 数学表达式转为自然中文口语', () => {
+    const spoken = mathTextToSpeech(
+      '在 $\\triangle ABC$ 中，$\\angle A = 90°$，$\\frac{1}{2}x^2 \\leqslant \\sqrt[3]{8}$ 且 $AB \\perp CD \\rightarrow x \\ge 0$？'
+    )
+    expect(spoken).toContain('三角形 ABC')
+    expect(spoken).toContain('角 A = 90度')
+    expect(spoken).toContain('2分之1x的平方 小于等于 三次根号8')
+    expect(spoken).toContain('AB 垂直于 CD 推出 x 大于等于 0')
+    expect(spoken).not.toContain('\\')
+    expect(spoken).not.toContain('$')
+    expect(spoken).not.toContain('slant')
+    expect(spoken).not.toContain('arrow')
+  })
+
+  it('parseVoiceCommand 在免唤醒模式防误触、在一键轻说模式直接提取意图与卡点', () => {
+    // wake 模式忽略日常自言自语
+    expect(parseVoiceCommand('嗯让我再画一条线看看', true)).toEqual({
+      matched: false,
+      intent: 'none',
+      studentNote: '',
+    })
+    // wake 模式识别“下一笔”唤醒词并剥离前缀
+    expect(parseVoiceCommand('下一笔，这里为什么推不动？', true)).toEqual({
+      matched: true,
+      intent: 'hint',
+      studentNote: '这里为什么推不动',
+    })
+    expect(parseVoiceCommand('下一笔，看错了', true)).toEqual({
+      matched: true,
+      intent: 'misread',
+      studentNote: '',
+    })
+    expect(parseVoiceCommand('下一笔，先暂停一下', true)).toEqual({
+      matched: true,
+      intent: 'pause',
+      studentNote: '',
+    })
+    // oneshot 模式无需唤醒词
+    expect(parseVoiceCommand('这一行写的是DB不是AB', false)).toEqual({
+      matched: true,
+      intent: 'hint',
+      studentNote: '这一行写的是DB不是AB',
+    })
+    expect(parseVoiceCommand('啊', false).matched).toBe(false)
+  })
+
+  it('loadDeskVoicePrefs 默认严格静默，支持持久化往返与坏 JSON 兜底', async () => {
+    expect(await loadDeskVoicePrefs()).toEqual(DEFAULT_DESK_VOICE_PREFS)
+    await saveDeskVoicePrefs({ ttsEnabled: true, wakeListeningEnabled: false })
+    expect(await loadDeskVoicePrefs()).toEqual({ ttsEnabled: true, wakeListeningEnabled: false })
+    await AsyncStorage.setItem('edu.desk.voicePrefs.v1', '{bad json')
+    expect(await loadDeskVoicePrefs()).toEqual(DEFAULT_DESK_VOICE_PREFS)
   })
 })
