@@ -29,6 +29,7 @@ import TutorCard from '../components/TutorCard'
 import CuratorBlock from '../components/CuratorBlock'
 import GuardianAlerts from '../components/GuardianAlerts'
 import CoachWeekCard from '../components/CoachWeekCard'
+import DeskParentWeeklyCard from '../components/DeskParentWeeklyCard'
 
 type TabName =
   | 'Today'
@@ -701,6 +702,12 @@ function ParentHome({
   const monthKey = `edu.parentPeeks.${today.slice(0, 7)}`
   const [peeks, setPeeks] = useState(0)
   const [open, setOpen] = useState(false)
+  const [weeklyRefreshKey, setWeeklyRefreshKey] = useState(0)
+
+  const handleRefreshWithWeekly = () => {
+    setWeeklyRefreshKey((k) => k + 1)
+    onRefresh()
+  }
 
   useEffect(() => {
     AsyncStorage.getItem(monthKey)
@@ -729,7 +736,7 @@ function ParentHome({
     <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
       <ScrollView
         contentContainerStyle={[styles.scroll, { paddingHorizontal: hPadding }]}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={handleRefreshWithWeekly} />}
       >
         <View style={styles.headerBlock}>
           <Text style={styles.title}>今天 · {today}</Text>
@@ -737,6 +744,8 @@ function ParentHome({
             你是 <Text style={styles.subtitleStrong}>{displayName}</Text> 的家长视图
           </Text>
         </View>
+
+        <DeskParentWeeklyCard theme="light" refreshKey={weeklyRefreshKey} />
 
         <GuardianAlerts />
 

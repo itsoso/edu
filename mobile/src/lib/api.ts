@@ -1432,6 +1432,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload || {}),
     }),
+  getDeskParentWeeklySummary: () =>
+    request<DeskParentWeeklySummary>('/api/desk/parent-weekly-summary'),
   listDeskTrustedCameras: () => request<DeskTrustedCameraItem[]>('/api/desk/trusted-cameras'),
   revokeDeskTrustedCamera: (deviceId: number) =>
     request<{ ok: boolean; id: number }>(`/api/desk/trusted-cameras/${deviceId}`, {
@@ -2098,11 +2100,36 @@ export type DeskWeekendDrillItem = {
   self_check_clue: string
 }
 
+export type DeskRealPhotoDrillCard = {
+  mistake_id: number
+  log_id: number | null
+  title: string
+  topic_tag: string
+  stuck_reason_label: string
+  question_text: string
+  image_url: string
+  first_step_goal: string
+  self_check_clue: string
+}
+
 export type DeskWeekendDrillResponse = {
   focus_reason: string
   focus_label: string
   source_count: number
+  real_photo_cards?: DeskRealPhotoDrillCard[]
   drills: DeskWeekendDrillItem[]
+}
+
+export type DeskParentWeeklySummary = {
+  period_days: number
+  active_days: number
+  total_problems: number
+  avg_finish_time: string | null
+  finish_delta_min: number | null
+  transfer_pass_rate: number | null
+  smart_stop_count: number
+  sentences: string[]
+  privacy_note: string
 }
 
 export type DeskEveningPlanItem = {

@@ -37,6 +37,37 @@ describe('EduMobile 原生下一笔双屏', () => {
   beforeEach(() => {
     jest.restoreAllMocks()
     jest.spyOn(api, 'getDeskYesterdayReview').mockResolvedValue({ items: [], total_pending: 0 })
+    jest.spyOn(api, 'getDeskEveningPlan').mockResolvedValue({
+      study_date: '2026-12-23',
+      plan: null,
+      pacing: {
+        total_count: 0,
+        done_count: 0,
+        parked_count: 0,
+        remaining_count: 0,
+        remaining_est_min: 0,
+        remaining_hard_count: 0,
+        remaining_base_count: 0,
+        target_finish_time: '22:30',
+        projected_finish_time: '21:00',
+        buffer_min: 90,
+        recommended_hard_budget_min: 12,
+        needs_easy_first_sort: false,
+        tone: 'empty',
+        message: '15 秒列好今晚题单',
+      },
+    })
+    jest.spyOn(api, 'getDeskParentWeeklySummary').mockResolvedValue({
+      period_days: 7,
+      active_days: 0,
+      total_problems: 0,
+      avg_finish_time: null,
+      finish_delta_min: null,
+      transfer_pass_rate: null,
+      smart_stop_count: 0,
+      sentences: ['这周一切节奏由孩子自己掌握中。'],
+      privacy_note: '不含草稿、原题内容与逐分钟轨迹。',
+    })
     mockUseAuth.mockReturnValue({
       user: { id: 1, username: 'liyan', display_name: '立言', role: 'student', stage: '初三' },
     })
@@ -339,7 +370,7 @@ describe('EduMobile 原生下一笔双屏', () => {
     expect(revokeSpy).toHaveBeenCalledWith(7)
 
     await act(async () => {
-      findPressableWithText(tree.root, '🎯 周末同类微练').props.onPress()
+      findPressableWithText(tree.root, '⚡ 5 分钟第一步破题卡').props.onPress()
     })
     await flushPromises()
     expect(drillSpy).toHaveBeenCalled()

@@ -1880,6 +1880,93 @@ def test_evening_plan_bedtime_pacing_sort_and_finish_auto_sync(client, helpers, 
     assert client.get("/api/desk/evening-plan").status_code == 403
 
 
+def test_parent_weekly_summary_zero_surveillance_and_photo_drill_cards(client, helpers, monkeypatch, tmp_path):
+    """家长端零监控 3 句话温和周报（含跨午夜平均与提前收笔计算）+ 周末 5 分钟带原图破题卡（绝不泄题）."""
+    import constants as const_mod
+    import datetime as dt
+    import routes.desk as desk_routes
+    import routes.mistakes as mistakes_routes
+    from db import db
+    from PIL import Image
+
+    monkeypatch.setattr(const_mod, "UPLOAD_DIR", tmp_path)
+    monkeypatch.setattr(mistakes_routes, "UPLOAD_DIR", tmp_path)
+    monkeypatch.setattr(desk_routes, "_run_t0_presolve_bg", lambda *a, **k: None)
+
+    # 1. 纯算法核验跨午夜 UTC->北京时间 平均收笔与比上周提前分钟数
+    # 上周平均: 23:00 CST (15:00 UTC) & 00:00 CST (16:00 UTC) => 平均 23:30
+    prev_rows = [
+        {"study_date": "2026-12-10", "created_at": "2026-12-10 15:00:00", "parked": 0, "hints_count": 2, "transfer_status": "pending", "stuck_reason": "aux_line"},
+        {"study_date": "2026-12-11", "created_at": "2026-12-11 16:00:00", "parked": 0, "hints_count": 1, "transfer_status": "pending", "stuck_reason": "aux_line"},
+    ]
+    # 本周平均: 22:10 CST (14:10 UTC) & 22:30 CST (14:30 UTC) => 平均 22:20 (比上周提前 70 分钟!)
+    this_rows = [
+        {"study_date": "2026-12-20", "created_at": "2026-12-20 14:10:00", "parked": 1, "hints_count": 1, "transfer_status": "full_ok", "stuck_reason": "aux_line"},
+        {"study_date": "2026-12-21", "created_at": "2026-12-21 14:30:00", "parked": 1, "hints_count": 0, "transfer_status": "step1_ok", "stuck_reason": "aux_line"},
+    ]
+    summary = desk_routes._build_parent_weekly_summary(this_rows, prev_rows)
+    assert summary["avg_finish_time"] == "22:20"
+    assert summary["finish_delta_min"] == 70
+    assert summary["transfer_pass_rate"] == 1.0
+    assert summary["smart_stop_count"] == 2
+    assert len(summary["sentences"]) == 3
+    assert "提前了 70 分钟" in summary["sentences"][0]
+
+    # 2. 端到端接口：学生沉淀带原图错题 -> 周末破题卡返回 real_photo_cards 且不含答案 -> 家长端可读 3 句话周报
+    stu = helpers.register_student(client, username="weekly_kid")
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 25 题 圆切线"})
+
+    buf = BytesIO()
+    Image.new("RGB", (320, 240), color=(250, 246, 238)).save(buf, format="JPEG")
+    assert (
+        client.post(
+            f"/api/desk/sessions/{sid}/clean-frame",
+            data={"file": (BytesIO(buf.getvalue()), "clean.jpg")},
+            content_type="multipart/form-data",
+        ).status_code
+        == 202
+    )
+    fin = client.post(
+        f"/api/desk/sessions/{sid}/finish-problem",
+        json={"parked": True, "park_note": "秘密草稿笔记绝不能给家长看", "stuck_reason": "aux_line", "save_to_mistakes": True},
+    ).get_json()
+    mid = fin["saved_mistake_id"]
+    assert mid
+
+    # 手动往错题写入敏感答案字段，验证周末破题卡绝不泄露答案
+    with db() as conn:
+        conn.execute(
+            "UPDATE mistakes SET correct_answer = 'SECRET_ANS_42', solution_steps = 'SECRET_STEP' WHERE id = ?",
+            (mid,),
+        )
+
+    monkeypatch.setattr(desk_routes.get_desk_solver(), "api_key", None)
+    monkeypatch.setattr(desk_routes.get_desk_solver(), "fallback_api_key", "")
+    drill_res = client.post("/api/desk/weekend-drill", json={"days": 14, "count": 2})
+    assert drill_res.status_code == 200
+    dbody = drill_res.get_json()
+    assert len(dbody["real_photo_cards"]) == 1
+    card = dbody["real_photo_cards"][0]
+    assert card["mistake_id"] == mid
+    assert card["image_url"] == f"/api/mistakes/{mid}/image"
+    assert "SECRET_ANS_42" not in str(card)
+    assert "SECRET_STEP" not in str(card)
+
+    # 家长端读取零监控 3 句话周报：200 且绝不泄露任何单题标题或草稿笔记
+    helpers.logout(client)
+    helpers.register_parent(client, stu["join_code"], username="weekly_mom")
+    p_res = client.get("/api/desk/parent-weekly-summary")
+    assert p_res.status_code == 200
+    pbody = p_res.get_json()
+    assert len(pbody["sentences"]) == 3
+    assert "秘密草稿笔记" not in str(pbody)
+    assert "第 25 题" not in str(pbody)
+    assert "SECRET_ANS_42" not in str(pbody)
+
+
+
 
 
 

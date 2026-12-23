@@ -22,7 +22,7 @@ from typing import Any
 
 from flask import Blueprint, Response, g, jsonify, request, stream_with_context
 
-from auth import get_current_user_id, load_current_user, student_only
+from auth import get_current_user_id, load_current_user, login_required, student_only
 from background import submit as bg_submit
 from db import db, rows_to_dicts
 from desk_models import (
@@ -1657,11 +1657,73 @@ def generate_weekend_drill():
 
     solver = get_desk_solver()
     drills = solver.generate_weekend_drill(filtered, focus_reason_label=focus_label, count=count)
+
+    # 优先挑选学生已存原题图的真实高频卡壳母题（严格不返回答案或解析，仅供 90 秒第一步破题直觉训练）
+    photo_cutoff = (dt.date.today() - dt.timedelta(days=max(days, 30) - 1)).isoformat()
+    with db() as conn:
+        photo_rows = conn.execute(
+            """SELECT m.id AS mistake_id, m.question_text, m.knowledge_point, m.mastered,
+                      m.image_path,
+                      (SELECT l.id FROM desk_problem_logs l
+                       WHERE l.saved_mistake_id = m.id AND l.owner_user_id = m.owner_user_id
+                       ORDER BY l.id DESC LIMIT 1) AS log_id,
+                      (SELECT l.problem_label FROM desk_problem_logs l
+                       WHERE l.saved_mistake_id = m.id AND l.owner_user_id = m.owner_user_id
+                       ORDER BY l.id DESC LIMIT 1) AS problem_label,
+                      (SELECT l.stuck_reason FROM desk_problem_logs l
+                       WHERE l.saved_mistake_id = m.id AND l.owner_user_id = m.owner_user_id
+                       ORDER BY l.id DESC LIMIT 1) AS stuck_reason,
+                      (SELECT l.transfer_prompt FROM desk_problem_logs l
+                       WHERE l.saved_mistake_id = m.id AND l.owner_user_id = m.owner_user_id
+                       ORDER BY l.id DESC LIMIT 1) AS transfer_prompt
+               FROM mistakes m
+               WHERE m.owner_user_id = ?
+                 AND m.image_path IS NOT NULL
+                 AND m.image_path != ''
+                 AND m.created_at >= ?
+               ORDER BY m.mastered ASC, m.id DESC
+               LIMIT 12""",
+            (g.owner_id, photo_cutoff),
+        ).fetchall()
+
+    photo_candidates = rows_to_dicts(photo_rows)
+    photo_candidates.sort(
+        key=lambda r: (
+            0 if str(r.get("stuck_reason") or "") == focus_reason else 1,
+            int(r.get("mastered") or 0),
+            -int(r.get("mistake_id") or 0),
+        )
+    )
+    real_photo_cards: list[dict[str, Any]] = []
+    for r in photo_candidates[:count]:
+        mid = int(r["mistake_id"])
+        sr = str(r.get("stuck_reason") or "").strip()
+        sr_label = STUCK_REASON_LABELS.get(sr, focus_label)
+        topic = str(r.get("knowledge_point") or "初三数学").strip()[:24]
+        title = str(r.get("problem_label") or f"原图母题 · {topic}").strip()[:32]
+        clue = str(r.get("transfer_prompt") or "").strip()
+        if not clue:
+            clue = f"先在图上圈出 2 个未用条件，聚焦「{sr_label}」写出第一步关键关系式（无需算完）。"
+        real_photo_cards.append(
+            {
+                "mistake_id": mid,
+                "log_id": int(r["log_id"]) if r.get("log_id") else None,
+                "title": title,
+                "topic_tag": topic,
+                "stuck_reason_label": sr_label,
+                "question_text": str(r.get("question_text") or "")[:360],
+                "image_url": f"/api/mistakes/{mid}/image",
+                "first_step_goal": "限 90 秒：用笔直接在图上圈出漏看条件或试画第 1 条草线，无需算完。",
+                "self_check_clue": clue[:140],
+            }
+        )
+
     return jsonify(
         {
             "focus_reason": focus_reason,
             "focus_label": focus_label,
             "source_count": len(filtered),
+            "real_photo_cards": real_photo_cards,
             "drills": drills,
         }
     )
@@ -1983,3 +2045,185 @@ def parse_desk_evening_plan_photo():
         return jsonify({"error": "parse_failed"}), 502
     items = _sanitize_evening_items(parsed)
     return jsonify({"items": items})
+
+
+# ---------------------------------------------------------------------------
+# 家长端「零监控 3 句话温和周报」(绝不暴露草稿、原题或逐分钟轨迹; 孩子与家长所见一致)
+# ---------------------------------------------------------------------------
+
+_CST_TZ = dt.timezone(dt.timedelta(hours=8))
+
+
+def _parse_created_at_evening_minutes(created_at: Any) -> int | None:
+    """将 SQLite UTC CURRENT_TIMESTAMP 转为北京时间的晚间分钟数（00:00~04:59 计为 24:00+ 便于跨午夜平均）."""
+    raw = str(created_at or "").strip()
+    if not raw:
+        return None
+    try:
+        iso = raw.replace(" ", "T")
+        if iso.endswith("Z"):
+            iso = iso[:-1] + "+00:00"
+        parsed = dt.datetime.fromisoformat(iso)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        local_dt = parsed.astimezone(_CST_TZ)
+        mins = local_dt.hour * 60 + local_dt.minute
+        if local_dt.hour < 5:
+            mins += 24 * 60
+        return mins
+    except ValueError:
+        return None
+
+
+def _format_evening_minutes(avg_min: int) -> str:
+    wrapped = avg_min % (24 * 60)
+    return f"{wrapped // 60:02d}:{wrapped % 60:02d}"
+
+
+def _avg_nightly_finish_minutes(rows: list[dict[str, Any]]) -> int | None:
+    by_day: dict[str, int] = {}
+    for r in rows:
+        d = str(r.get("study_date") or "").strip()
+        m = _parse_created_at_evening_minutes(r.get("created_at"))
+        if not d or m is None:
+            continue
+        # 仅统计 17:00~次日 04:59 的晚间收笔时间，避免周末上午练习拉偏夜间作息统计
+        if m < 17 * 60:
+            continue
+        prev = by_day.get(d)
+        if prev is None or m > prev:
+            by_day[d] = m
+    if not by_day:
+        return None
+    return round(sum(by_day.values()) / len(by_day))
+
+
+def _build_parent_weekly_summary(
+    this_week_rows: list[dict[str, Any]],
+    prev_week_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    active_days = len({str(r.get("study_date") or "") for r in this_week_rows if r.get("study_date")})
+    total_problems = len(this_week_rows)
+
+    cur_finish_min = _avg_nightly_finish_minutes(this_week_rows)
+    prev_finish_min = _avg_nightly_finish_minutes(prev_week_rows)
+    avg_finish_time = _format_evening_minutes(cur_finish_min) if cur_finish_min is not None else None
+    finish_delta_min: int | None = None
+    if cur_finish_min is not None and prev_finish_min is not None:
+        # 正数表示比上周提前收笔
+        finish_delta_min = prev_finish_min - cur_finish_min
+
+    checked = [
+        r for r in this_week_rows
+        if r.get("transfer_status") in ("step1_ok", "full_ok", "skipped")
+    ]
+    passed = [r for r in checked if r.get("transfer_status") in ("step1_ok", "full_ok")]
+    transfer_pass_rate = round(len(passed) / len(checked), 2) if checked else None
+
+    smart_stop_count = sum(1 for r in this_week_rows if int(r.get("parked") or 0) == 1)
+    solo_count = sum(
+        1 for r in this_week_rows
+        if int(r.get("parked") or 0) == 0 and int(r.get("hints_count") or 0) == 0
+    )
+
+    reason_counts: dict[str, int] = {}
+    for r in this_week_rows:
+        sr = str(r.get("stuck_reason") or "").strip()
+        if sr in STUCK_REASON_LABELS:
+            reason_counts[sr] = reason_counts.get(sr, 0) + 1
+    top_reason_label = (
+        STUCK_REASON_LABELS[max(reason_counts.items(), key=lambda kv: kv[1])[0]]
+        if reason_counts
+        else ""
+    )
+
+    # 严格生成 3 句温和、具体、零监控感的周度总结
+    if total_problems == 0:
+        s1 = "这周还没有在「下一笔」开启晚间数学伴学，说明常规作业她自己就能顺畅搞定。"
+        s2 = "遇到几何压轴或二次函数卡壳时再打开灯杆陪练即可，平时不需要刻意打卡。"
+        s3 = "今晚聊学习之外的话题时，可以顺口说一句：“最近写作业节奏由你自己掌控就好，需要帮忙随时叫我。”"
+    else:
+        if avg_finish_time and finish_delta_min is not None:
+            if finish_delta_min >= 5:
+                s1 = (
+                    f"本周伴学共 {active_days} 天，平均在 {avg_finish_time} 收笔，"
+                    f"比上周提前了 {finish_delta_min} 分钟 🌙"
+                )
+            elif finish_delta_min <= -10:
+                s1 = (
+                    f"本周伴学共 {active_days} 天，平均在 {avg_finish_time} 收笔，"
+                    f"比上周略晚约 {abs(finish_delta_min)} 分钟，周末可以一起放松早睡。"
+                )
+            else:
+                s1 = f"本周伴学共 {active_days} 天，晚间收笔时间稳定在 {avg_finish_time} 左右 🌙"
+        elif avg_finish_time:
+            s1 = f"本周伴学共 {active_days} 天，晚间平均在 {avg_finish_time} 稳稳收笔 🌙"
+        else:
+            s1 = f"本周共在 {active_days} 天里使用「下一笔」专注攻克了 {total_problems} 道数学难题。"
+
+        if transfer_pass_rate is not None:
+            pct = int(round(transfer_pass_rate * 100))
+            if smart_stop_count > 0:
+                s2 = (
+                    f"次日独立写出第一步的迁移通过率达到 {pct}%，"
+                    f"并且有 {smart_stop_count} 次遇到难题主动留记号止损、没有钻牛角尖硬熬。"
+                )
+            else:
+                s2 = f"次日独立写出第一步的迁移通过率达到 {pct}%，独立思考的脚手架正在稳步撤掉。"
+        elif smart_stop_count > 0:
+            s2 = (
+                f"这周有 {smart_stop_count} 道难题她学会了主动留记号止损、先把后面的作业写完，"
+                f"正在告别“一道题卡半小时”的消耗。"
+            )
+        elif solo_count > 0:
+            s2 = f"本周有 {solo_count} 道难题在零提示下独立写完，独立破题的信心正在积累。"
+        else:
+            s2 = "这周每次求助都只用了极短启发线索，没有依赖直接看答案，思考习惯很踏实。"
+
+        if finish_delta_min is not None and finish_delta_min >= 5:
+            s3 = "最值得夸的进步：晚间收笔更利落了。今晚可以随口夸一句：“我发现你这周收笔越来越干脆，效率真高！”"
+        elif transfer_pass_rate is not None and transfer_pass_rate >= 0.7:
+            s3 = "最值得夸的进步：昨天的卡点今天能自己破题了。可以夸一句：“你复盘之后自己能写出来，比当场做对更厉害。”"
+        elif top_reason_label:
+            s3 = (
+                f"她正在主动攻克「{top_reason_label}」这类中考高分点，"
+                f"不需要催进度，夸一句“愿意啃硬骨头而且知道及时止损，特别稳”就够了。"
+            )
+        else:
+            s3 = "她正在把节奏牢牢握在自己手里，今晚少问“写完没”，多夸一句“看你安排得很有条理”会让她更松弛。"
+
+    return {
+        "period_days": 7,
+        "active_days": active_days,
+        "total_problems": total_problems,
+        "avg_finish_time": avg_finish_time,
+        "finish_delta_min": finish_delta_min,
+        "transfer_pass_rate": transfer_pass_rate,
+        "smart_stop_count": smart_stop_count,
+        "sentences": [s1, s2, s3],
+        "privacy_note": "不含草稿、原题内容与逐分钟轨迹，仅同步正向周度节奏变化（孩子与家长所见完全一致）。",
+    }
+
+
+@bp.get("/api/desk/parent-weekly-summary")
+@login_required
+def parent_weekly_summary():
+    """家长/学生共见的「零监控 3 句话温和周报」：绝不返回任何原题、草稿或单题明细."""
+    if not g.owner_id:
+        return jsonify({"error": "no_bound_student"}), 404
+    today = dt.date.today()
+    this_cutoff = (today - dt.timedelta(days=6)).isoformat()
+    prev_cutoff = (today - dt.timedelta(days=13)).isoformat()
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT study_date, duration_sec, hints_count, parked,
+                      stuck_reason, transfer_status, created_at
+               FROM desk_problem_logs
+               WHERE owner_user_id = ? AND study_date >= ?
+               ORDER BY id DESC LIMIT 200""",
+            (g.owner_id, prev_cutoff),
+        ).fetchall()
+    all_rows = rows_to_dicts(rows)
+    this_week = [r for r in all_rows if str(r.get("study_date") or "") >= this_cutoff]
+    prev_week = [r for r in all_rows if str(r.get("study_date") or "") < this_cutoff]
+    return jsonify(_build_parent_weekly_summary(this_week, prev_week))

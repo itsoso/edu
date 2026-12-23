@@ -63,7 +63,9 @@ import {
   saveDeskVoicePrefs,
 } from '../lib/deskVoice'
 import DeskEveningPlanCard from '../components/DeskEveningPlanCard'
+import DeskFirstStepDrillModal from '../components/DeskFirstStepDrillModal'
 import DeskLiveStatusStrip from '../components/DeskLiveStatusStrip'
+import DeskParentWeeklyCard from '../components/DeskParentWeeklyCard'
 import DeskParkModal, { DeskParkSubmitPayload } from '../components/DeskParkModal'
 import DeskStartCard from '../components/DeskStartCard'
 import DeskYesterdayReviewCard from '../components/DeskYesterdayReviewCard'
@@ -115,6 +117,7 @@ export default function DeskScreen({ navigation, route }: any) {
   const [voiceListeningMode, setVoiceListeningMode] = useState<'oneshot' | 'wake' | null>(null)
   const [voicePartialText, setVoicePartialText] = useState('')
   const [weekendDrill, setWeekendDrill] = useState<DeskWeekendDrillResponse | null>(null)
+  const [drillModalOpen, setDrillModalOpen] = useState(false)
   const [drillLoading, setDrillLoading] = useState(false)
   const [revealedDrillIdx, setRevealedDrillIdx] = useState<Record<number, boolean>>({})
   const [showStats, setShowStats] = useState(false)
@@ -184,6 +187,7 @@ export default function DeskScreen({ navigation, route }: any) {
   const pauseSeqRef = useRef(0)
   const startingProblemRef = useRef(false)
   const parkBusyRef = useRef(false)
+  const drillLoadingRef = useRef(false)
   const remoteShutterBusyRef = useRef(false)
   const consumedRedoKeyRef = useRef('')
   const transferInFlightRef = useRef<Set<number>>(new Set())
@@ -1309,7 +1313,8 @@ export default function DeskScreen({ navigation, route }: any) {
   }
 
   const handleGenerateWeekendDrill = async (focusReason?: DeskStuckReason | '') => {
-    if (drillLoading) return
+    if (drillLoadingRef.current) return
+    drillLoadingRef.current = true
     setDrillLoading(true)
     setError(null)
     try {
@@ -1320,12 +1325,28 @@ export default function DeskScreen({ navigation, route }: any) {
       })
       setWeekendDrill(res)
       setRevealedDrillIdx({})
+      if ((res.real_photo_cards?.length || 0) + (res.drills?.length || 0) > 0) {
+        setDrillModalOpen(true)
+      }
     } catch (e: any) {
-      setError(e?.message || '生成周末微练失败，请稍后重试')
+      setError(e?.message || '生成周末破题卡失败，请稍后重试')
     } finally {
+      drillLoadingRef.current = false
       setDrillLoading(false)
     }
   }
+
+  const handleCloseDrillModal = useCallback(() => setDrillModalOpen(false), [])
+  const handleRedoFromDrillModal = useCallback(
+    (mistakeId: number, logId: number | null) => {
+      handleStartRedoProblem({
+        mistakeId,
+        reviewLogId: logId ?? undefined,
+        scaffoldMode: 'fading_1',
+      })
+    },
+    [handleStartRedoProblem]
+  )
 
   const handleRequestHint = async (opts?: {
     inlineDraftB64?: string
@@ -1833,22 +1854,23 @@ export default function DeskScreen({ navigation, route }: any) {
     }
   }
 
-  // 家长视角拦截（隐私契约）
+  // 家长视角拦截（隐私契约）：不展示实时画面与逐分钟记录，仅呈现零监控 3 句话温和周报
   if (!isStudent) {
     return (
       <SafeAreaView style={styles.root}>
         <StatusBar barStyle="light-content" backgroundColor="#0c1f1b" />
-        <View style={styles.guardBox}>
+        <ScrollView contentContainerStyle={styles.guardBox}>
           <Text style={{ fontSize: 38 }}>🖋️</Text>
           <Text style={styles.guardTitle}>「下一笔」仅限学生本人使用</Text>
           <Text style={styles.guardDesc}>
-            为了保护独立思考空间、消除被监控感，双屏伴学不提供家长端实时画面或逐分钟记录。
-            学生主动收进错题本的题目会在错题本中同步。
+            为了保护独立思考空间、消除被监控感，这里不展示实时纸面画面或单题记录。
+            以下是孩子与家长所见一致的本周 3 句话温和节奏周报：
           </Text>
+          <DeskParentWeeklyCard theme="dark" />
           <Pressable onPress={() => navigation.goBack()} style={styles.primaryBtn}>
             <Text style={styles.primaryBtnText}>返回学习系统</Text>
           </Pressable>
-        </View>
+        </ScrollView>
       </SafeAreaView>
     )
   }
@@ -3211,9 +3233,18 @@ export default function DeskScreen({ navigation, route }: any) {
                   style={[styles.primarySmallBtn, drillLoading && { opacity: 0.5 }]}
                 >
                   <Text style={styles.primarySmallBtnText}>
-                    {drillLoading ? '出题中…' : '🎯 周末同类微练'}
+                    {drillLoading ? '组卡中…' : '⚡ 5 分钟第一步破题卡'}
                   </Text>
                 </Pressable>
+                {weekendDrill &&
+                  (weekendDrill.real_photo_cards?.length || 0) + weekendDrill.drills.length > 0 && (
+                    <Pressable
+                      onPress={() => setDrillModalOpen(true)}
+                      style={styles.outlineChip}
+                    >
+                      <Text style={styles.outlineChipText}>打开破题卡</Text>
+                    </Pressable>
+                  )}
                 {stats && stats.overall.count > 0 && (
                   <Pressable onPress={() => setShowStats((v) => !v)} style={styles.outlineChip}>
                     <Text style={styles.outlineChipText}>
@@ -3387,6 +3418,15 @@ export default function DeskScreen({ navigation, route }: any) {
         onSubmit={handleSubmitParkModal}
       />
 
+      {/* 周末 5 分钟「第一步破题卡」工作台（支持 iPad 原图 Apple Pencil/手指试画草线） */}
+      <DeskFirstStepDrillModal
+        visible={drillModalOpen}
+        drill={weekendDrill}
+        authToken={authToken}
+        onClose={handleCloseDrillModal}
+        onRedoMistake={handleRedoFromDrillModal}
+      />
+
       {/* 全屏暗色原图/草稿/错题放大查看器（支持无剧透柔光聚焦框） */}
       <ImageLightboxModal
         visible={Boolean(lightbox)}
@@ -3404,10 +3444,10 @@ export default function DeskScreen({ navigation, route }: any) {
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: '#0c1f1b' },
   guardBox: {
-    flex: 1,
+    flexGrow: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    padding: 32,
+    padding: 28,
     gap: 14,
   },
   guardTitle: { color: '#f3f5ec', fontSize: 20, fontWeight: '700', textAlign: 'center' },

@@ -16,7 +16,9 @@ import {
 } from '../src/lib/deskPacing'
 import DeskYesterdayReviewCard from '../src/components/DeskYesterdayReviewCard'
 import DeskEveningPlanCard from '../src/components/DeskEveningPlanCard'
+import DeskFirstStepDrillModal from '../src/components/DeskFirstStepDrillModal'
 import DeskLiveStatusStrip from '../src/components/DeskLiveStatusStrip'
+import DeskParentWeeklyCard from '../src/components/DeskParentWeeklyCard'
 import ImageLightboxModal from '../src/components/ImageLightboxModal'
 import DeskStartCard from '../src/components/DeskStartCard'
 import DeskParkModal from '../src/components/DeskParkModal'
@@ -825,5 +827,98 @@ describe('不抬头轻语音伴学（数学口语化、唤醒解析与离线偏�
     expect(await loadDeskVoicePrefs()).toEqual({ ttsEnabled: true, wakeListeningEnabled: false })
     await AsyncStorage.setItem('edu.desk.voicePrefs.v1', '{bad json')
     expect(await loadDeskVoicePrefs()).toEqual(DEFAULT_DESK_VOICE_PREFS)
+  })
+})
+
+describe('P2 收官闭环：家长端零监控 3 句话周报与周末 5 分钟第一步破题卡', () => {
+  it('DeskParentWeeklyCard 渲染 3 句话温和周报与隐私说明', () => {
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskParentWeeklyCard
+          theme="light"
+          initialSummary={{
+            period_days: 7,
+            active_days: 4,
+            total_problems: 6,
+            avg_finish_time: '22:14',
+            finish_delta_min: 18,
+            transfer_pass_rate: 0.75,
+            smart_stop_count: 3,
+            sentences: [
+              '本周伴学共 4 天，平均在 22:14 收笔，比上周提前了 18 分钟 🌙',
+              '次日独立写出第一步的迁移通过率达到 75%，有 3 次主动留记号止损。',
+              '今晚可以夸一句：“我发现你这周收笔越来越利落了，真棒！”',
+            ],
+            privacy_note: '不含草稿、原题内容与逐分钟轨迹。',
+          }}
+        />
+      )
+    })
+    expect(findByText(tree.root, '3 句话温和周报').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '平均收笔 22:14（提前 18 分）').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '次日独立突破 75%').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '不含草稿、原题内容与逐分钟轨迹').length).toBeGreaterThan(0)
+    act(() => {
+      tree.unmount()
+    })
+  })
+
+  it('DeskFirstStepDrillModal 优先展示带原图母题、支持画笔切换与上灯杆重做回调', () => {
+    const onClose = jest.fn()
+    const onRedoMistake = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskFirstStepDrillModal
+          visible
+          authToken="tok_test"
+          onClose={onClose}
+          onRedoMistake={onRedoMistake}
+          drill={{
+            focus_reason: 'aux_line',
+            focus_label: '辅助线/模型卡壳',
+            source_count: 3,
+            real_photo_cards: [
+              {
+                mistake_id: 88,
+                log_id: 12,
+                title: '第 25 题 圆切线',
+                topic_tag: '圆的切线',
+                stuck_reason_label: '辅助线/模型卡壳',
+                question_text: '已知 PA 与圆 O 相切',
+                image_url: '/api/mistakes/88/image',
+                first_step_goal: '限 90 秒在图上圈出条件并试画草线',
+                self_check_clue: '想想切点与圆心连线带来什么角',
+              },
+            ],
+            drills: [
+              {
+                title: '变式巩固题',
+                topic_tag: '相似三角形',
+                stuck_reason_label: '辅助线/模型卡壳',
+                problem_text: '在三角形 ABC 中……',
+                first_step_goal: '只写出第一步相似比例式',
+                self_check_clue: '找公共角与对应边',
+              },
+            ],
+          }}
+        />
+      )
+    })
+    expect(findByText(tree.root, '第 25 题 圆切线').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '试画辅助线').length).toBeGreaterThan(0)
+    act(() => {
+      findPressableWithText(tree.root, '核对第一步自检点').props.onPress()
+    })
+    expect(findByText(tree.root, '想想切点与圆心连线带来什么角').length).toBeGreaterThan(0)
+    act(() => {
+      findPressableWithText(tree.root, '上灯杆完整重做这题').props.onPress()
+    })
+    expect(onClose).toHaveBeenCalled()
+    expect(onRedoMistake).toHaveBeenCalledWith(88, 12)
+    act(() => {
+      tree.unmount()
+    })
   })
 })
