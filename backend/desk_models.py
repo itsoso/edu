@@ -666,6 +666,8 @@ class DeskSolverClient:
       POST https://generativelanguage.googleapis.com/v1/interactions (store=False).
     """
 
+    hint_disable_thinking: bool = True
+
     def __init__(self):
         self.protocol = os.environ.get("DESK_SOLVER_PROTOCOL", DEFAULT_SOLVER_PROTOCOL).strip().lower()
         default_url = (
@@ -778,7 +780,7 @@ class DeskSolverClient:
         u = (base_url or "").lower()
         if m.startswith("kimi"):
             return False
-        if "aliyuncs.com" in u or m.startswith(("qwen", "glm")):
+        if "aliyuncs.com" in u or m.startswith(("qwen", "glm", "deepseek")):
             return True
         return False
 
@@ -894,8 +896,10 @@ class DeskSolverClient:
             return resp.json()
 
         try:
-            # 阿里 Token Plan Qwen 在同时传 response_format=json_object 与 enable_thinking=False 时偶发外包数组，关闭思考时省略 json_object
-            data = _post(not send_no_think, True, True)
+            # 阿里 Token Plan 的 Qwen 在同时传 response_format=json_object 与 enable_thinking=False 时偶发外包数组，
+            # 仅对 Qwen 关闭思考时省略 json_object；DeepSeek 等模型保持 json_object + enable_thinking=False（实测 ~0.8s）
+            omit_json_mode = send_no_think and (model or "").lower().startswith("qwen")
+            data = _post(not omit_json_mode, True, True)
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 400:
                 # 部分代理网关或推理模型不支持 response_format / 自定义 temperature / enable_thinking, 降级重试一次
@@ -1034,7 +1038,12 @@ class DeskSolverClient:
         )
         try:
             res = self._call_json(
-                prompt, model=self.guard_model, temperature=0.0, timeout=8.0, max_tokens=1024
+                prompt,
+                model=self.guard_model,
+                temperature=0.0,
+                timeout=8.0,
+                max_tokens=256 if self.hint_disable_thinking else 1024,
+                disable_thinking=self.hint_disable_thinking,
             )
             safe = bool(res.get("safe", False))
             return safe, str(res.get("reason", ""))[:80]

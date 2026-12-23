@@ -72,6 +72,7 @@ export default function DeskCameraScreen({ navigation }: any) {
   const lastRemoteSettingsKeyRef = useRef<string>('1:0:false')
   const captureInFlightRef = useRef(false)
   const statusPollInFlightRef = useRef(false)
+  const lastCamEtagRef = useRef<string | null>(null)
   const consecutivePollErrorsRef = useRef(0)
   const lastIdleTickTsRef = useRef(0)
   const appActiveRef = useRef(AppState.currentState === 'active')
@@ -627,8 +628,9 @@ export default function DeskCameraScreen({ navigation }: any) {
     return () => sub.remove()
   }, [])
 
-  // 自适应状态同步：做题态 1.5s 更快拾取 iPad 远程快门/变焦指令，暂停态自动降频至 4s 省电防发热（带 inFlight 防并发堆积）
+  // 自适应状态同步：ETag/304 零字节空转 + 做题态 1.5s 更快拾取远程快门 + 暂停态 4s 省电防发热
   useEffect(() => {
+    lastCamEtagRef.current = null
     if (!paired || remoteEnded) return
     let cancelled = false
     let timerId: ReturnType<typeof setTimeout> | null = null
@@ -655,10 +657,19 @@ export default function DeskCameraScreen({ navigation }: any) {
         void api.postDeskObservation(info.sessionId, 'idle_tick', info.cameraToken).catch(() => {})
       }
       try {
-        const st = await api.getDeskCameraStatus(info.sessionId, info.cameraToken)
+        const res = await api.pollDeskCameraStatus(
+          info.sessionId,
+          info.cameraToken,
+          lastCamEtagRef.current
+        )
         if (cancelled || !mountedRef.current) return
         consecutivePollErrorsRef.current = 0
         setNetDegraded(false)
+        if (res.notModified) {
+          return
+        }
+        lastCamEtagRef.current = res.etag
+        const st = res.data
         if (st.ended) {
           cancelled = true
           stopAndEndSession('今晚伴学已结束，摄像头已自动关闭')
@@ -693,6 +704,7 @@ export default function DeskCameraScreen({ navigation }: any) {
             const oldest = handledCmdIdsRef.current.values().next().value
             if (oldest) handledCmdIdsRef.current.delete(oldest)
           }
+          lastCamEtagRef.current = null
           void api.getDeskCameraStatus(info.sessionId, info.cameraToken, cmd.id).catch(() => {})
           if (cmd.action === 'capture_clean') {
             void handleCaptureClean()

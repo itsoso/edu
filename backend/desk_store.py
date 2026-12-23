@@ -847,7 +847,20 @@ class DeskSessionStore:
             return bytes(row["data"]) if row else None
 
     def get_pending_camera_command(self, session_id: str, ack_cmd_id: str | None = None) -> dict[str, Any] | None:
+        """高频相机轮询优先走纯只读快路径；仅当需要 ack 或清理过期指令时才开写事务，消除 99% 的写锁竞争."""
         now_ts = _now()
+        with self._tx(write=False) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.ended:
+                return None
+            cmd = s.pending_camera_cmd
+            if not cmd:
+                return None
+            expired = (now_ts - float(cmd.get("ts", 0))) > CAMERA_CMD_TTL_SEC
+            should_clear = expired or (ack_cmd_id is not None and cmd.get("id") == ack_cmd_id)
+            if not should_clear:
+                return dict(cmd)
+
         with self._tx(write=True) as conn:
             s = self._load(conn, session_id)
             if not s or s.ended:

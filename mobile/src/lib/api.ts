@@ -187,6 +187,59 @@ async function request<T>(
   }
 }
 
+type ConditionalResult<T> =
+  | { notModified: true; etag: string | null }
+  | { notModified: false; data: T; etag: string | null }
+
+async function requestConditional<T>(
+  path: string,
+  opts: RequestInit & ResilientOpts & { etag?: string | null } = {}
+): Promise<ConditionalResult<T>> {
+  const { skipAuth: _skip, timeoutMs, retries, etag, ...rest } = opts
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((rest.headers as Record<string, string>) || {}),
+  }
+  if (etag) {
+    headers['If-None-Match'] = etag
+  }
+  if (!opts.skipAuth) {
+    const token = await loadToken()
+    if (token) headers['Authorization'] = `Bearer ${token}`
+  }
+  const res = await fetchWithResilience(
+    API_BASE_URL + path,
+    { ...rest, headers },
+    timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    retries !== undefined ? retries : 1
+  )
+  const nextEtag = res.headers?.get?.('ETag') || res.headers?.get?.('etag') || etag || null
+  if (res.status === 304) {
+    return { notModified: true, etag: nextEtag }
+  }
+  if (!res.ok) {
+    let text = ''
+    try {
+      text = await res.text()
+    } catch {
+      /* ignore */
+    }
+    let msg = text
+    if (text) {
+      try {
+        const j = JSON.parse(text)
+        msg = j.error || j.message || text
+      } catch {
+        /* not JSON */
+      }
+    }
+    throw new ApiError(res.status, msg || `HTTP ${res.status}`)
+  }
+  const text = await res.text()
+  const data = text ? (JSON.parse(text) as T) : (undefined as any)
+  return { notModified: false, data, etag: nextEtag }
+}
+
 // --- multipart ---
 async function requestForm<T>(
   path: string,
@@ -1198,6 +1251,12 @@ export const api = {
       timeoutMs: 6500,
       retries: 1,
     }),
+  pollDeskSession: (sessionId: string, etag?: string | null) =>
+    requestConditional<DeskSessionState>(`/api/desk/sessions/${sessionId}`, {
+      timeoutMs: 6500,
+      retries: 1,
+      etag,
+    }),
   sendDeskCameraCommand: (
     sessionId: string,
     action: 'capture_clean' | 'capture_draft' | 'capture_preview'
@@ -1404,6 +1463,26 @@ export const api = {
         headers: { 'X-Desk-Camera-Token': cameraToken },
       }
     ),
+  pollDeskCameraStatus: (
+    sessionId: string,
+    cameraToken: string,
+    etag?: string | null
+  ) =>
+    requestConditional<{
+      session_id: string
+      paused: boolean
+      ended: boolean
+      experiment_mode: 'A_timer' | 'B_vision'
+      problem: DeskProblemState | null
+      camera_settings?: DeskCameraSettings
+      pending_command?: DeskCameraCommand | null
+    }>(`/api/desk/sessions/${sessionId}/camera-status`, {
+      skipAuth: true,
+      timeoutMs: 6500,
+      retries: 1,
+      etag,
+      headers: { 'X-Desk-Camera-Token': cameraToken },
+    }),
   uploadDeskCleanFrame: (sessionId: string, imageB64: string, cameraToken?: string) =>
     request<{ ok: boolean; problem_id: string; revision: number; blueprint_status: string }>(
       `/api/desk/sessions/${sessionId}/clean-frame`,

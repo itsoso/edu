@@ -170,4 +170,34 @@ describe('mobile API compatibility', () => {
     expect(err.message).toBe('Network request timed out');
     expect(global.fetch).toHaveBeenCalledTimes(2);
   });
+
+  it('supports ETag / 304 Not Modified conditional polling for session and camera status', async () => {
+    const hdrs = {get: (k: string) => (k.toLowerCase() === 'etag' ? '"sv-5-0-0-0-0"' : null)};
+    jest
+      .mocked(global.fetch)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: hdrs as any,
+        text: async () => JSON.stringify({session_id: 's1', paused: false}),
+      } as Response)
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 304,
+        headers: hdrs as any,
+        text: async () => '',
+      } as Response);
+
+    const first = await api.pollDeskSession('s1', null);
+    expect(first.notModified).toBe(false);
+    expect(first.etag).toBe('"sv-5-0-0-0-0"');
+    if (!first.notModified) {
+      expect(first.data.session_id).toBe('s1');
+    }
+
+    const second = await api.pollDeskSession('s1', first.etag);
+    expect(second).toEqual({notModified: true, etag: '"sv-5-0-0-0-0"'});
+    const [, init2] = jest.mocked(global.fetch).mock.calls[1];
+    expect((init2?.headers as Record<string, string>)['If-None-Match']).toBe('"sv-5-0-0-0-0"');
+  });
 });

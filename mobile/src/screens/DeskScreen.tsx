@@ -132,6 +132,7 @@ export default function DeskScreen({ navigation }: any) {
   const latestElapsedSecRef = useRef(0)
   const latestCameraAgeRef = useRef(0)
   const pollFailCountRef = useRef(0)
+  const lastPollEtagRef = useRef<string | null>(null)
   const fastPollUntilRef = useRef(0)
   const triggerPollNowRef = useRef<(() => void) | null>(null)
   const optimisticInFlightRef = useRef(0)
@@ -260,8 +261,9 @@ export default function DeskScreen({ navigation }: any) {
     }
   }, [session?.session_id, session?.ended, session?.paused])
 
-  // 自适应轻量状态轮询：正常 2.5s，远程快门/变焦后进入 700ms 快刷突发期（最多 6s），后台自动休眠、切回前台 0ms 立即刷新
+  // 自适应轻量状态轮询：ETag/304 零字节空转 + 正常 2.5s + 远程快门后 700ms 快刷突发期 + 后台自动休眠、切回前台 0ms 刷新
   useEffect(() => {
+    lastPollEtagRef.current = null
     if (!session?.session_id || session.ended) {
       pollFailCountRef.current = 0
       fastPollUntilRef.current = 0
@@ -297,10 +299,18 @@ export default function DeskScreen({ navigation }: any) {
       }
       inFlight = true
       try {
-        const next = await api.getDeskSession(sid)
+        const res = await api.pollDeskSession(
+          sid,
+          showClockRef.current ? null : lastPollEtagRef.current
+        )
         if (cancelled) return
         pollFailCountRef.current = 0
         setNetDegraded((prev) => (prev ? false : prev))
+        if (res.notModified) {
+          return
+        }
+        lastPollEtagRef.current = res.etag
+        const next = res.data
         if (optimisticInFlightRef.current > 0) return
         confirmedSettingsRef.current = next.camera_settings ?? confirmedSettingsRef.current
         confirmedPausedRef.current = next.paused

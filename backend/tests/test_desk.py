@@ -1451,6 +1451,64 @@ def test_clean_revision_decoupled_from_draft_uploads_and_fast_hint_no_think(clie
         '[{"role": "assistant", "content": "{\\"safe\\": true, \\"reason\\": \\"ok\\"}"}]'
     ) == {"safe": True, "reason": "ok"}
 
+    # 验证 DeepSeek Layer-B 防泄题模型开启 enable_thinking=False 且保留 response_format=json_object
+    seen_payloads.clear()
+    monkeypatch.setenv("DESK_GUARD_MODEL", "deepseek-v4.1-flash-1214")
+    guard_solver = DeskSolverClient()
+    monkeypatch.setattr(guard_solver, "_get_http_client", lambda: _FakeClient())
+    guard_solver.check_spoiler_llm(
+        "试试面积法？",
+        [],
+        {"final_answer_tokens": ["9.6"], "forbidden_constructions": ["连AD"]},
+    )
+    assert seen_payloads[0].get("enable_thinking") is False
+    assert seen_payloads[0].get("response_format") == {"type": "json_object"}
+
+
+def test_session_and_camera_status_json_etag_304_conditional_polling(client, helpers):
+    """高频状态轮询支持 ETag/304 零字节空转，状态一变 ETag 立即刷新返回 200."""
+    helpers.register_student(client, username="poll304_kid")
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    pair = client.post("/api/desk/pair", json={"code": sess["pair_code"]}).get_json()
+    cam_tok = pair["camera_token"]
+
+    # 1. iPad 状态轮询：首次 200 带 ETag -> 未变化带 If-None-Match 返回 304 空包 -> 改相机设置后返回 200 新 ETag
+    r1 = client.get(f"/api/desk/sessions/{sid}")
+    assert r1.status_code == 200
+    etag1 = r1.headers.get("ETag")
+    assert etag1 and r1.headers.get("Cache-Control") == "private, no-cache"
+
+    r2 = client.get(f"/api/desk/sessions/{sid}", headers={"If-None-Match": etag1})
+    assert r2.status_code == 304
+    assert r2.data == b""
+
+    client.post(f"/api/desk/sessions/{sid}/camera-settings", json={"zoom": 1.5, "trigger_preview": True})
+    r3 = client.get(f"/api/desk/sessions/{sid}", headers={"If-None-Match": etag1})
+    assert r3.status_code == 200
+    assert r3.headers.get("ETag") != etag1
+
+    # 2. iPhone camera-status 轮询：首次 200 带 pending_command -> 相同 ETag 返回 304 -> ack 后强制 200 且清指令
+    c1 = client.get(f"/api/desk/sessions/{sid}/camera-status", headers={"X-Desk-Camera-Token": cam_tok})
+    assert c1.status_code == 200
+    c_etag1 = c1.headers.get("ETag")
+    cmd_id = c1.get_json()["pending_command"]["id"]
+    assert c_etag1 and cmd_id
+
+    c2 = client.get(
+        f"/api/desk/sessions/{sid}/camera-status",
+        headers={"X-Desk-Camera-Token": cam_tok, "If-None-Match": c_etag1},
+    )
+    assert c2.status_code == 304
+    assert c2.data == b""
+
+    c_ack = client.get(
+        f"/api/desk/sessions/{sid}/camera-status?ack_cmd_id={cmd_id}",
+        headers={"X-Desk-Camera-Token": cam_tok, "If-None-Match": c_etag1},
+    )
+    assert c_ack.status_code == 200
+    assert c_ack.get_json()["pending_command"] is None
+
 
 
 

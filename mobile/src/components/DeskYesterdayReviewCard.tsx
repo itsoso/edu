@@ -32,7 +32,7 @@ const DeskYesterdayReviewCard = React.memo(function DeskYesterdayReviewCard({
         </View>
         <Pressable
           onPress={() => setCollapsed((v) => !v)}
-          style={styles.toggleBtn}
+          style={({ pressed }) => [styles.toggleBtn, pressed && styles.pressed]}
           accessibilityRole="button"
         >
           <Text style={styles.toggleText}>{collapsed ? '展开' : '暂不复盘'}</Text>
@@ -71,21 +71,33 @@ const DeskYesterdayReviewCard = React.memo(function DeskYesterdayReviewCard({
                   <Pressable
                     disabled={isBusy}
                     onPress={() => onMarkTransfer(item.id, 'step1_ok')}
-                    style={[styles.primaryChip, isBusy && styles.disabled]}
+                    style={({ pressed }) => [
+                      styles.primaryChip,
+                      isBusy && styles.disabled,
+                      pressed && styles.pressed,
+                    ]}
                   >
                     <Text style={styles.primaryChipText}>✓ 写出第一步了</Text>
                   </Pressable>
                   <Pressable
                     disabled={isBusy}
                     onPress={() => onMarkTransfer(item.id, 'full_ok')}
-                    style={[styles.secondaryChip, isBusy && styles.disabled]}
+                    style={({ pressed }) => [
+                      styles.secondaryChip,
+                      isBusy && styles.disabled,
+                      pressed && styles.pressed,
+                    ]}
                   >
                     <Text style={styles.secondaryChipText}>独立全做对</Text>
                   </Pressable>
                   <Pressable
                     disabled={isBusy}
                     onPress={() => onMarkTransfer(item.id, 'skipped')}
-                    style={[styles.ghostChip, isBusy && styles.disabled]}
+                    style={({ pressed }) => [
+                      styles.ghostChip,
+                      isBusy && styles.disabled,
+                      pressed && styles.pressed,
+                    ]}
                   >
                     <Text style={styles.ghostChipText}>留到周末</Text>
                   </Pressable>
@@ -238,5 +250,9 @@ const styles = StyleSheet.create({
   },
   disabled: {
     opacity: 0.5,
+  },
+  pressed: {
+    opacity: 0.72,
+    transform: [{ scale: 0.98 }],
   },
 })

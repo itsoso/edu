@@ -255,13 +255,52 @@ def get_active_desk_session():
     return jsonify({"session": s.public_state() if s else None})
 
 
+def _etag_matches(etag: str) -> bool:
+    inm = (request.headers.get("If-None-Match") or "").strip()
+    if not inm:
+        return False
+    tokens = [t.strip() for t in inm.split(",")]
+    return inm == "*" or any(t == "*" or t == etag or t == f"W/{etag}" for t in tokens)
+
+
+def _conditional_json_response(
+    etag: str,
+    payload_fn,
+    vary: str = "Authorization, Cookie",
+    skip_304: bool = False,
+) -> Response:
+    """支持 If-None-Match / 304 Not Modified 的私有 JSON 状态响应（304 时跳过 JSON 序列化）."""
+    headers = {
+        "Cache-Control": "private, no-cache",
+        "ETag": etag,
+        "Vary": vary,
+    }
+    if not skip_304 and _etag_matches(etag):
+        return Response(status=304, headers=headers)
+    resp = jsonify(payload_fn())
+    for k, v in headers.items():
+        resp.headers[k] = v
+    return resp
+
+
 @bp.get("/api/desk/sessions/<session_id>")
 @student_only
 def get_desk_session(session_id: str):
     s = desk_store.get_session_for_student(session_id, g.owner_id)
     if not s:
         return jsonify({"error": "session_not_found"}), 404
-    return jsonify(s.public_state())
+    now_ts = time.time()
+    cam_stale = bool(
+        s.camera_connected and s.camera_last_seen > 0 and (now_ts - s.camera_last_seen) > 45.0
+    )
+    from desk_store import CAMERA_CMD_TTL_SEC, _is_sleep_guard_time
+
+    sleep_active = _is_sleep_guard_time(None, s.sleep_guard_enabled, s.sleep_guard_hour)
+    pair_active = bool(s.pair_code and now_ts < s.pair_code_expires_at)
+    cmd = s.pending_camera_cmd
+    cmd_active = bool(cmd and (now_ts - float(cmd.get("ts", 0))) <= CAMERA_CMD_TTL_SEC)
+    etag = f'"sv-{s.state_version}-{int(cam_stale)}-{int(sleep_active)}-{int(pair_active)}-{int(cmd_active)}"'
+    return _conditional_json_response(etag, lambda: s.public_state(now_ts=now_ts))
 
 
 @bp.post("/api/desk/sessions/<session_id>/camera-command")
@@ -299,19 +338,13 @@ def update_camera_settings(session_id: str):
 def _jpeg_frame_response(raw: bytes) -> Response:
     """返回私有 JPEG 帧并支持 ETag/304 条件校验（不改变暂停/结束即 404 的隐私边界）."""
     etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
-    inm = (request.headers.get("If-None-Match") or "").strip()
     headers = {
         "Cache-Control": "private, no-cache",
         "ETag": etag,
         "Vary": "Authorization, Cookie",
     }
-    if inm:
-        tokens = [t.strip() for t in inm.split(",")]
-        matched = inm == "*" or any(
-            t == "*" or t == etag or t == f"W/{etag}" for t in tokens
-        )
-        if matched:
-            return Response(status=304, headers=headers)
+    if _etag_matches(etag):
+        return Response(status=304, headers=headers)
     return Response(raw, mimetype="image/jpeg", headers=headers)
 
 
@@ -585,17 +618,32 @@ def camera_status(session_id: str):
         return err
     ack_id = (request.args.get("ack_cmd_id") or "").strip() or None
     pending_cmd = desk_store.get_pending_camera_command(s.session_id, ack_cmd_id=ack_id)
-    return jsonify(
-        {
-            "session_id": s.session_id,
-            "paused": s.paused,
-            "ended": s.ended,
-            "experiment_mode": s.experiment_mode,
-            "problem": s.public_problem_view(),
-            "camera_settings": dict(s.camera_settings),
-            "pending_command": pending_cmd,
-        }
-    )
+    cmd_id = pending_cmd.get("id", "") if isinstance(pending_cmd, dict) else ""
+    etag = f'"cs-{s.state_version}-{int(s.paused)}-{int(s.ended)}-{cmd_id}"'
+    vary = "Authorization, Cookie, X-Desk-Camera-Token"
+    if not ack_id and _etag_matches(etag):
+        return Response(
+            status=304,
+            headers={
+                "Cache-Control": "private, no-cache",
+                "ETag": etag,
+                "Vary": vary,
+            },
+        )
+    body = {
+        "session_id": s.session_id,
+        "paused": s.paused,
+        "ended": s.ended,
+        "experiment_mode": s.experiment_mode,
+        "problem": s.public_problem_view(),
+        "camera_settings": dict(s.camera_settings),
+        "pending_command": pending_cmd,
+    }
+    resp = jsonify(body)
+    resp.headers["Cache-Control"] = "private, no-cache"
+    resp.headers["ETag"] = etag
+    resp.headers["Vary"] = vary
+    return resp
 
 
 @bp.post("/api/desk/sessions/<session_id>/preview-frame")

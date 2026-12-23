@@ -120,6 +120,9 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
   CIContext *_photoCiContext;
   CIContext *_visionCiContext;
   CGColorSpaceRef _rgbColorSpace;
+  // 复用 Apple Vision 请求对象：_handPoseRequest 专属 _visionQueue，_docSegRequest 专属 _processingQueue
+  VNDetectHumanHandPoseRequest *_handPoseRequest;
+  VNDetectDocumentSegmentationRequest *_docSegRequest;
   NSHashTable<EduDeskCameraPreviewUIView *> *_previewViews;
 
   BOOL _configured;
@@ -182,6 +185,9 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
     _photoCiContext = [CIContext contextWithOptions:ciOpts];
     _visionCiContext = [CIContext contextWithOptions:ciOpts];
     _rgbColorSpace = CGColorSpaceCreateDeviceRGB();
+    _handPoseRequest = [[VNDetectHumanHandPoseRequest alloc] init];
+    _handPoseRequest.maximumHandCount = 2;
+    _docSegRequest = [[VNDetectDocumentSegmentationRequest alloc] init];
     _previewViews = [NSHashTable weakObjectsHashTable];
     _darkenedBlockTs = [NSMutableDictionary dictionary];
     _eraseHistory = [NSMutableDictionary dictionary];
@@ -692,7 +698,7 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
 }
 
 - (CIImage *)deskewPaperIfDetected:(CIImage *)ciImg {
-  VNDetectDocumentSegmentationRequest *req = [[VNDetectDocumentSegmentationRequest alloc] init];
+  VNDetectDocumentSegmentationRequest *req = _docSegRequest;
   VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCIImage:ciImg options:@{}];
   NSError *err = nil;
   if (![handler performRequests:@[ req ] error:&err]) {
@@ -1120,9 +1126,8 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
       if (!pixelBuffer) return;
       _lastSampleTs = now;
 
-      // 1. Apple Vision Neural Engine 手部遮挡检测 (运行在独立 _visionQueue，绝不阻塞控制面)
-      VNDetectHumanHandPoseRequest *handReq = [[VNDetectHumanHandPoseRequest alloc] init];
-      handReq.maximumHandCount = 2;
+      // 1. Apple Vision Neural Engine 手部遮挡检测 (运行在独立 _visionQueue，复用请求实例减少逐帧分配)
+      VNDetectHumanHandPoseRequest *handReq = _handPoseRequest;
       VNImageRequestHandler *handler =
           [[VNImageRequestHandler alloc] initWithCVPixelBuffer:pixelBuffer
                                                    orientation:kCGImagePropertyOrientationRight
