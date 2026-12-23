@@ -329,6 +329,13 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
     if ([_videoDevice isExposureModeSupported:AVCaptureExposureModeContinuousAutoExposure]) {
       _videoDevice.exposureMode = AVCaptureExposureModeContinuousAutoExposure;
     }
+    // 大路灯强照明下纸面高光易冲淡 2B 铅笔细字，轻度压暗 -0.25 EV（严格钳制在硬件支持范围）
+    float minBias = _videoDevice.minExposureTargetBias;
+    float maxBias = _videoDevice.maxExposureTargetBias;
+    if (minBias < maxBias) {
+      float targetBias = fmaxf(minBias, fminf(maxBias, -0.25f));
+      [_videoDevice setExposureTargetBias:targetBias completionHandler:nil];
+    }
     [_videoDevice unlockForConfiguration];
   }
 }

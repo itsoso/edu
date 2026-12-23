@@ -1268,7 +1268,12 @@ export const api = {
     }),
   scanDeskSheet: (
     sessionId: string,
-    payload: { image_b64?: string; use_preview?: boolean; import_to_plan?: boolean }
+    payload: {
+      image_b64?: string
+      use_sheet_frame?: boolean
+      use_preview?: boolean
+      import_to_plan?: boolean
+    }
   ) =>
     request<DeskScanSheetResponse>(`/api/desk/sessions/${sessionId}/scan-sheet`, {
       method: 'POST',
@@ -1309,7 +1314,7 @@ export const api = {
     }),
   sendDeskCameraCommand: (
     sessionId: string,
-    action: 'capture_clean' | 'capture_draft' | 'capture_preview'
+    action: 'capture_clean' | 'capture_draft' | 'capture_preview' | 'capture_sheet'
   ) =>
     request<{ ok: boolean; command: DeskCameraCommand }>(
       `/api/desk/sessions/${sessionId}/camera-command`,
@@ -1667,6 +1672,33 @@ export const api = {
         headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
       }
     ),
+  uploadDeskSheetFrame: (sessionId: string, imageB64: string, cameraToken?: string) =>
+    request<{ ok: boolean; sheet_revision: number }>(
+      `/api/desk/sessions/${sessionId}/sheet-frame`,
+      {
+        method: 'POST',
+        skipAuth: Boolean(cameraToken),
+        timeoutMs: 28000,
+        retries: 2,
+        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        body: JSON.stringify({ image_b64: imageB64 }),
+      }
+    ),
+  uploadDeskSheetFrameFile: (sessionId: string, fileUri: string, cameraToken?: string) =>
+    requestForm<{ ok: boolean; sheet_revision: number }>(
+      `/api/desk/sessions/${sessionId}/sheet-frame`,
+      () => {
+        const fd = new FormData()
+        fd.append('file', { uri: fileUri, name: 'sheet.jpg', type: 'image/jpeg' } as any)
+        return fd
+      },
+      {
+        skipAuth: Boolean(cameraToken),
+        timeoutMs: 28000,
+        retries: 2,
+        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+      }
+    ),
 }
 
 export function authedImageSource(path: string, authToken: string | null) {
@@ -1685,7 +1717,7 @@ export function authedImageSource(path: string, authToken: string | null) {
 
 export function deskImageSource(
   sessionId: string,
-  kind: 'clean-frame' | 'draft-frame' | 'preview-frame',
+  kind: 'clean-frame' | 'draft-frame' | 'preview-frame' | 'sheet-frame',
   rev: number,
   authToken: string | null
 ) {
@@ -2115,7 +2147,7 @@ export type DeskProblemState = {
 
 export type DeskCameraCommand = {
   id: string
-  action: 'capture_clean' | 'capture_draft' | 'capture_preview'
+  action: 'capture_clean' | 'capture_draft' | 'capture_preview' | 'capture_sheet'
   ts: number
 }
 

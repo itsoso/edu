@@ -390,6 +390,49 @@ export default function DeskCameraScreen({ navigation }: any) {
     [stopAndEndSession]
   )
 
+  const handleCaptureSheet = useCallback(async () => {
+    const info = pairedRef.current
+    if (!info || remotePausedRef.current || remoteEndedRef.current || captureInFlightRef.current) {
+      return
+    }
+    captureInFlightRef.current = true
+    setStatusText('正在拍摄 2200px 高清四点拉直整页试卷…')
+    let tempUri: string | null = null
+    try {
+      if (deskCameraNative.supportsFileCapture()) {
+        const captured = await deskCameraNative.captureStillFile({
+          deskew: true,
+          maxEdge: 2200,
+          quality: 0.88,
+        })
+        tempUri = captured.uri
+        await api.uploadDeskSheetFrameFile(info.sessionId, captured.uri, info.cameraToken)
+      } else {
+        const b64 = await deskCameraNative.captureStillJpeg({
+          deskew: true,
+          maxEdge: 2200,
+          quality: 0.88,
+        })
+        await api.uploadDeskSheetFrame(info.sessionId, b64, info.cameraToken)
+      }
+      if (mountedRef.current) {
+        setError(null)
+        setStatusText('✓ 高清整页试卷已回传 iPad，可直接点图切题')
+      }
+    } catch (e: any) {
+      if (!mountedRef.current) return
+      const code = String(e?.code || e?.message || '')
+      if (e?.status === 401) {
+        stopAndEndSession('伴学会话已结束，摄像头已自动关闭')
+      } else if (!code.includes('camera_busy') && !code.includes('camera_stopped')) {
+        setError(`整页拍摄失败：${e?.message || '请稍后重试'}`)
+      }
+    } finally {
+      deskCameraNative.cleanupTempFile(tempUri)
+      captureInFlightRef.current = false
+    }
+  }, [stopAndEndSession])
+
   const handleCapturePreview = useCallback(async () => {
     const info = pairedRef.current
     if (!info || remotePausedRef.current || remoteEndedRef.current || captureInFlightRef.current) {
@@ -725,6 +768,8 @@ export default function DeskCameraScreen({ navigation }: any) {
             void handleCaptureDraft(false)
           } else if (cmd.action === 'capture_preview') {
             void handleCapturePreview()
+          } else if (cmd.action === 'capture_sheet') {
+            void handleCaptureSheet()
           }
         }
       } catch (err: any) {
@@ -756,6 +801,7 @@ export default function DeskCameraScreen({ navigation }: any) {
     handleCaptureClean,
     handleCaptureDraft,
     handleCapturePreview,
+    handleCaptureSheet,
     stopAndEndSession,
   ])
 

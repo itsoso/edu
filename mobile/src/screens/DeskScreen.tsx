@@ -25,12 +25,14 @@ import {
   DeskEveningPlan,
   DeskEveningPlanItem,
   DeskExperimentStats,
+  DeskFinishResponse,
   DeskHintResponse,
   deskImageSource,
   DeskLogItem,
   DeskPrereqGap,
   DeskRegion,
   DeskSessionState,
+  DeskSheetItem,
   DeskStuckReason,
   DeskTrustedCameraItem,
   DeskWeekendDrillResponse,
@@ -69,6 +71,7 @@ import DeskLiveStatusStrip from '../components/DeskLiveStatusStrip'
 import DeskMicroBoardCard from '../components/DeskMicroBoardCard'
 import DeskParentWeeklyCard from '../components/DeskParentWeeklyCard'
 import DeskParkModal, { DeskParkSubmitPayload } from '../components/DeskParkModal'
+import DeskSheetMapModal from '../components/DeskSheetMapModal'
 import DeskStartCard from '../components/DeskStartCard'
 import DeskYesterdayReviewCard from '../components/DeskYesterdayReviewCard'
 import ImageLightboxModal from '../components/ImageLightboxModal'
@@ -110,6 +113,8 @@ export default function DeskScreen({ navigation, route }: any) {
   const [eveningPlanBusy, setEveningPlanBusy] = useState(false)
   const [eveningPhotoBusy, setEveningPhotoBusy] = useState(false)
   const [sheetScanBusy, setSheetScanBusy] = useState(false)
+  const [sheetMapOpen, setSheetMapOpen] = useState(false)
+  const [lastFinishSummary, setLastFinishSummary] = useState<DeskFinishResponse | null>(null)
   const [eveningPlanLoadError, setEveningPlanLoadError] = useState<string | null>(null)
   // 轻语音伴学（默认静默，按需开启，绝不保存录音）
   const [voicePrefs, setVoicePrefs] = useState<DeskVoicePrefs>(DEFAULT_DESK_VOICE_PREFS)
@@ -735,7 +740,13 @@ export default function DeskScreen({ navigation, route }: any) {
       void api
         .postDeskObservation(sid, 'idle_tick')
         .then((res) => {
-          if (res?.state) setSession(res.state)
+          if (!res?.state || optimisticInFlightRef.current > 0) return
+          const next = res.state
+          setSession((prev) => {
+            if (!prev || prev.session_id !== sid) return prev
+            if (isDeskSessionVisuallyEqual(prev, next, showClockRef.current)) return prev
+            return next
+          })
         })
         .catch(() => {})
     }, 15000)
@@ -790,6 +801,16 @@ export default function DeskScreen({ navigation, route }: any) {
       authToken
     )
   }, [session?.session_id, session?.has_preview_frame, session?.preview_revision, authToken])
+
+  const sheetImgSource = useMemo(() => {
+    if (!authToken || !session?.session_id || !session?.has_sheet_frame) return undefined
+    return deskImageSource(
+      session.session_id,
+      'sheet-frame',
+      session.sheet_revision || 0,
+      authToken
+    )
+  }, [session?.session_id, session?.has_sheet_frame, session?.sheet_revision, authToken])
 
   // 仅在 clean_revision 变化时更新原题图 URL（写草稿递增 draft_revision 时绝不重复下载原题大图）
   const cleanImgSource = useMemo(() => {
@@ -978,6 +999,8 @@ export default function DeskScreen({ navigation, route }: any) {
     try {
       await api.endDeskSession(session.session_id)
       setSession(null)
+      setSheetMapOpen(false)
+      setLastFinishSummary(null)
       latestElapsedSecRef.current = 0
       latestCameraAgeRef.current = 0
       setActiveHint(null)
@@ -1112,20 +1135,26 @@ export default function DeskScreen({ navigation, route }: any) {
         activeSession.camera_connected && !activeSession.paused && latestCameraAgeRef.current <= 45
       )
       if (camFresh) {
-        // 优先直接用灯杆俯拍机位抓一张最新整页预览图，省去手拿 iPad 拍照
-        const prevRev = activeSession.preview_revision || 0
+        // 优先走 2200px 专用四点拉直高清快门 capture_sheet（避免 960px 预览图切题后上下标偏糊）
+        const prevSheetRev = activeSession.sheet_revision || 0
+        let sheetFresh = false
         try {
-          await api.sendDeskCameraCommand(activeSession.session_id, 'capture_preview')
-          const deadline = Date.now() + 3800
+          await api.sendDeskCameraCommand(activeSession.session_id, 'capture_sheet')
+          const deadline = Date.now() + 5200
           while (Date.now() < deadline) {
             await new Promise((r) => setTimeout(r, 450))
             const polled: DeskSessionState | null = await api
               .getDeskSession(activeSession.session_id)
               .catch(() => null)
             if (polled) {
-              setSession(polled)
+              if (optimisticInFlightRef.current === 0) {
+                setSession((prev) =>
+                  prev && prev.session_id === activeSession.session_id ? polled : prev
+                )
+              }
               activeSession = polled
-              if ((polled.preview_revision || 0) > prevRev && polled.has_preview_frame) {
+              if ((polled.sheet_revision || 0) > prevSheetRev && polled.has_sheet_frame) {
+                sheetFresh = true
                 break
               }
             }
@@ -1133,7 +1162,12 @@ export default function DeskScreen({ navigation, route }: any) {
         } catch {
           /* fallback below */
         }
-        if (activeSession.has_preview_frame) {
+        if (sheetFresh) {
+          res = await api.scanDeskSheet(activeSession.session_id, {
+            use_sheet_frame: true,
+            import_to_plan: true,
+          })
+        } else if (activeSession.has_preview_frame) {
           res = await api.scanDeskSheet(activeSession.session_id, {
             use_preview: true,
             import_to_plan: true,
@@ -1146,9 +1180,9 @@ export default function DeskScreen({ navigation, route }: any) {
           mediaType: 'photo',
           cameraType: 'back',
           includeBase64: true,
-          maxWidth: 1800,
-          maxHeight: 1800,
-          quality: 0.8,
+          maxWidth: 2200,
+          maxHeight: 2200,
+          quality: 0.9,
         })
         if (cap.didCancel) return
         const b64 = cap.assets?.[0]?.base64
@@ -1163,10 +1197,13 @@ export default function DeskScreen({ navigation, route }: any) {
       if (res.plan) setEveningPlan(res.plan)
       if (res.pacing) setEveningPacing(res.pacing)
       const cnt = res.sheet_items?.length || 0
+      if (cnt > 0) {
+        setSheetMapOpen(true)
+      }
       showToastNotice(
         cnt > 0
-          ? `📄 已切出整页 ${cnt} 道题并排入今晚清单，点「切这题」直接裁出原题`
-          : '暂未识别出清晰题框，请调近灯杆机位或手动添题',
+          ? `📄 已高清切出整页 ${cnt} 道题并排入今晚清单，直接点题框即可开题`
+          : '暂未识别出清晰题框，可在题框地图手动点选任意题',
         3800
       )
     } catch (e: any) {
@@ -1176,6 +1213,94 @@ export default function DeskScreen({ navigation, route }: any) {
       setSheetScanBusy(false)
     }
   }, [showToastNotice])
+
+  const handleSelectSheetItem = useCallback(
+    async (item: DeskSheetItem) => {
+      const cur = sessionRef.current
+      if (!cur?.session_id || startingProblemRef.current) return
+      startingProblemRef.current = true
+      setStartingProblem(true)
+      setError(null)
+      try {
+        const base = buildDeskStartProblemPayload(pacingPrefsRef.current.rhythmKey, item.title || item.label)
+        const selected = await api.selectDeskSheetProblem(cur.session_id, {
+          item_id: item.id,
+          label: item.label || item.title,
+          kind: item.kind,
+          bbox: item.sheet_bbox || undefined,
+          plan_item_id: item.id,
+          preset: item.kind === 'hard' ? 'challenge' : base.preset,
+          early_min: base.early_min,
+          late_min: base.late_min,
+        })
+        reqSeqRef.current += 1
+        lastDraftRevRef.current = selected.state.problem?.draft_revision || 0
+        lastDraftSyncedAtRef.current = 0
+        latestElapsedSecRef.current = selected.state.problem?.elapsed_sec ?? 0
+        latestCameraAgeRef.current = selected.state.camera_last_seen_age_sec ?? 0
+        setSession(selected.state)
+        setSheetMapOpen(false)
+        setLastFinishSummary(null)
+        setActiveHint(null)
+        setShowCleanOverlay(false)
+        setShowExtractPreview(false)
+        setShowCorrection(false)
+        setFocusBox(null)
+        setRailFocusBox(null)
+        setRailTab('clean')
+        showToastNotice(`✂️ 已从整页自动裁出「${item.label}」高清原题并后台预解`, 3500)
+      } catch (e: any) {
+        setError(e?.message || '整页切题失败，请重试')
+      } finally {
+        startingProblemRef.current = false
+        setStartingProblem(false)
+      }
+    },
+    [showToastNotice]
+  )
+
+  const handleSelectCustomSheetBox = useCallback(
+    async (bbox: [number, number, number, number]) => {
+      const cur = sessionRef.current
+      if (!cur?.session_id || startingProblemRef.current) return
+      startingProblemRef.current = true
+      setStartingProblem(true)
+      setError(null)
+      try {
+        const base = buildDeskStartProblemPayload(pacingPrefsRef.current.rhythmKey, '')
+        const selected = await api.selectDeskSheetProblem(cur.session_id, {
+          label: '点选题目',
+          kind: 'hard',
+          bbox,
+          preset: base.preset,
+          early_min: base.early_min,
+          late_min: base.late_min,
+        })
+        reqSeqRef.current += 1
+        lastDraftRevRef.current = selected.state.problem?.draft_revision || 0
+        lastDraftSyncedAtRef.current = 0
+        latestElapsedSecRef.current = selected.state.problem?.elapsed_sec ?? 0
+        latestCameraAgeRef.current = selected.state.camera_last_seen_age_sec ?? 0
+        setSession(selected.state)
+        setSheetMapOpen(false)
+        setLastFinishSummary(null)
+        setActiveHint(null)
+        setShowCleanOverlay(false)
+        setShowExtractPreview(false)
+        setShowCorrection(false)
+        setFocusBox(null)
+        setRailFocusBox(null)
+        setRailTab('clean')
+        showToastNotice('✂️ 已按你点选的区域裁出高清原题，正在后台识题预解', 3500)
+      } catch (e: any) {
+        setError(e?.message || '手动点选裁剪失败')
+      } finally {
+        startingProblemRef.current = false
+        setStartingProblem(false)
+      }
+    },
+    [showToastNotice]
+  )
 
   const handleStartFromEveningPlan = useCallback(
     async (item: DeskEveningPlanItem) => {
@@ -1229,6 +1354,7 @@ export default function DeskScreen({ navigation, route }: any) {
         latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
         latestCameraAgeRef.current = st.camera_last_seen_age_sec ?? 0
         setSession(st)
+        setLastFinishSummary(null)
         setActiveHint(null)
         setShowCleanOverlay(false)
         setShowExtractPreview(false)
@@ -1328,6 +1454,7 @@ export default function DeskScreen({ navigation, route }: any) {
         latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
         latestCameraAgeRef.current = st.camera_last_seen_age_sec ?? 0
         setSession(st)
+        setLastFinishSummary(null)
         setActiveHint(null)
         setShowCleanOverlay(false)
         setShowExtractPreview(false)
@@ -1813,6 +1940,7 @@ export default function DeskScreen({ navigation, route }: any) {
         })
         const st = await api.getDeskSession(cur.session_id)
         setSession(st)
+        setLastFinishSummary(fin)
         if (fin.evening_plan) setEveningPlan(fin.evening_plan)
         if (fin.evening_pacing) setEveningPacing(fin.evening_pacing)
         latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
@@ -2219,9 +2347,53 @@ export default function DeskScreen({ navigation, route }: any) {
           </View>
         )}
 
-        {/* 场景 A: 尚未开题 -> 昨晚 2 分钟微复盘 + 开题表单 + iPhone 配对与远程机位校准 */}
+        {/* 场景 A: 尚未开题 -> 上一题收笔小结 + 昨晚 2 分钟微复盘 + 今晚编排 + 开题表单 */}
         {!problem && (
           <View style={{ gap: 16 }}>
+            {lastFinishSummary && (
+              <View style={styles.finishCard}>
+                <View style={styles.finishCardHeader}>
+                  <Text style={styles.finishCardTitle}>
+                    {lastFinishSummary.summary.parked
+                      ? `🔖 已体面收笔：${lastFinishSummary.summary.problem_label}`
+                      : `🎉 收笔利落：${lastFinishSummary.summary.problem_label}`}
+                  </Text>
+                  <Pressable onPress={() => setLastFinishSummary(null)} hitSlop={8}>
+                    <Text style={styles.mutedSmall}>收起</Text>
+                  </Pressable>
+                </View>
+                <Text style={styles.finishCardMeta}>
+                  用时 {formatDuration(lastFinishSummary.summary.duration_sec)} · 用了{' '}
+                  {lastFinishSummary.summary.hints_count} 条启发线索
+                  {lastFinishSummary.knowledge_node
+                    ? ` · 考点：${lastFinishSummary.knowledge_node.name}（${lastFinishSummary.knowledge_node.grade}）`
+                    : ''}
+                </Text>
+                {(lastFinishSummary.fire_outcome?.credited_prereqs?.length || 0) > 0 && (
+                  <Text style={styles.finishFireLine}>
+                    ✨ FIRe 隐式巩固了前置知识：
+                    {lastFinishSummary.fire_outcome!.credited_prereqs
+                      .slice(0, 3)
+                      .map((p) => `${p.grade}·${p.name}`)
+                      .join('、')}
+                    {lastFinishSummary.fire_outcome!.compressed_review_count > 0
+                      ? `（已为复盘减负 ${lastFinishSummary.fire_outcome!.compressed_review_count} 道旧题）`
+                      : ''}
+                  </Text>
+                )}
+                {lastFinishSummary.summary.parked &&
+                  (lastFinishSummary.knowledge_node?.prereqs?.length || 0) > 0 && (
+                    <Text style={styles.finishPrereqLine}>
+                      🔍 关联前置根基：
+                      {lastFinishSummary.knowledge_node!.prereqs
+                        .slice(0, 2)
+                        .map((p) => `${p.grade}·${p.name}`)
+                        .join(' + ')}
+                      （已加入周末 5 分钟破题溯源）
+                    </Text>
+                  )}
+              </View>
+            )}
             <DeskYesterdayReviewCard
               items={yesterdayReview}
               totalPending={yesterdayPendingTotal}
@@ -2239,12 +2411,14 @@ export default function DeskScreen({ navigation, route }: any) {
               busy={eveningPlanBusy}
               photoBusy={eveningPhotoBusy}
               sheetBusy={sheetScanBusy}
+              hasSheetFrame={Boolean(session?.has_sheet_frame && !session?.ended)}
               cameraConnected={Boolean(session?.camera_connected && !session?.ended)}
               loadError={eveningPlanLoadError}
               onRetryLoad={reloadEveningPlan}
               onSavePlan={handleSaveEveningPlan}
               onParsePhoto={handleParseEveningPhoto}
               onScanSheet={handleScanSheet}
+              onOpenSheetMap={() => setSheetMapOpen(true)}
               onStartItemInDesk={handleStartFromEveningPlan}
             />
             <View style={[styles.sceneGrid, isTablet && styles.sceneGridRow]}>
@@ -3759,6 +3933,17 @@ export default function DeskScreen({ navigation, route }: any) {
         onRedoMistake={handleRedoFromDrillModal}
       />
 
+      {/* 整页试卷可视题框地图（点图直接切题 + 手动点选遗漏题） */}
+      <DeskSheetMapModal
+        visible={sheetMapOpen}
+        imageSource={sheetImgSource}
+        items={session?.sheet_items || []}
+        busy={startingProblem}
+        onClose={() => setSheetMapOpen(false)}
+        onSelectItem={(item) => void handleSelectSheetItem(item)}
+        onSelectCustomBox={(bbox) => void handleSelectCustomSheetBox(bbox)}
+      />
+
       {/* 全屏暗色原图/草稿/错题放大查看器（支持无剧透柔光聚焦框） */}
       <ImageLightboxModal
         visible={Boolean(lightbox)}
@@ -3834,6 +4019,24 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   noticeBannerText: { color: '#a7f3d0', fontSize: 13, textAlign: 'center' },
+  finishCard: {
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(110, 231, 183, 0.35)',
+    backgroundColor: 'rgba(16, 58, 48, 0.55)',
+    padding: 14,
+    gap: 6,
+  },
+  finishCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  finishCardTitle: { color: '#e8fbf1', fontSize: 14, fontWeight: '700', flex: 1 },
+  finishCardMeta: { color: '#9fc5b6', fontSize: 12 },
+  finishFireLine: { color: '#6ee7b7', fontSize: 12, fontWeight: '600', lineHeight: 18 },
+  finishPrereqLine: { color: '#fde68a', fontSize: 12, lineHeight: 18 },
   slipCapsule: {
     flexDirection: 'row',
     flexWrap: 'wrap',

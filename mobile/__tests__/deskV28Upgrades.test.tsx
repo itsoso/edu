@@ -1,12 +1,15 @@
 import { describe, expect, it, jest } from '@jest/globals'
 import React from 'react'
 import renderer, { act } from 'react-test-renderer'
-import { Pressable, Text } from 'react-native'
+import { Image, Modal, Pressable, StyleSheet, Text, View } from 'react-native'
+import { SafeAreaInsetsContext } from 'react-native-safe-area-context'
 import DeskMicroBoardCard from '../src/components/DeskMicroBoardCard'
 import DeskYesterdayReviewCard from '../src/components/DeskYesterdayReviewCard'
 import DeskEveningPlanCard from '../src/components/DeskEveningPlanCard'
 import DeskFirstStepDrillModal from '../src/components/DeskFirstStepDrillModal'
+import DeskSheetMapModal from '../src/components/DeskSheetMapModal'
 import { isDeskSessionVisuallyEqual } from '../src/lib/deskPacing'
+import { MODAL_SUPPORTED_ORIENTATIONS } from '../src/lib/responsive'
 import type { DeskMicroBoard, DeskSessionState } from '../src/lib/api'
 
 function allText(root: renderer.ReactTestInstance): string {
@@ -299,5 +302,84 @@ describe('Build 28 combined industry upgrades UI & state contracts', () => {
     expect(isDeskSessionVisuallyEqual(base, withSlip)).toBe(false)
     expect(isDeskSessionVisuallyEqual(base, { ...base, sheet_revision: 1 })).toBe(false)
     expect(isDeskSessionVisuallyEqual(base, { ...base, slip_sentinel_enabled: false })).toBe(false)
+  })
+
+  it('DeskSheetMapModal renders clickable boxes, asymmetric Duo insets, and manual tap crop', () => {
+    const onSelectItem = jest.fn()
+    const onSelectCustomBox = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <SafeAreaInsetsContext.Provider value={{ top: 20, right: 8, bottom: 20, left: 96 }}>
+          <DeskSheetMapModal
+            visible
+            imageSource={{ uri: 'https://edu.executor.life/api/desk/sessions/desk_1/sheet-frame' }}
+            items={[
+              {
+                id: 'sh_22',
+                label: '第22题',
+                title: '第22题 · 圆综合',
+                kind: 'hard',
+                est_min: 12,
+                sheet_bbox: [0.05, 0.2, 0.95, 0.6],
+                status: 'pending',
+              },
+            ]}
+            onClose={jest.fn()}
+            onSelectItem={onSelectItem}
+            onSelectCustomBox={onSelectCustomBox}
+          />
+        </SafeAreaInsetsContext.Provider>
+      )
+    })
+
+    expect(tree.root.findByType(Modal).props.supportedOrientations).toEqual(
+      MODAL_SUPPORTED_ORIENTATIONS
+    )
+    const rootWithInsets = tree.root.findAllByType(View).find((v) => {
+      const s = StyleSheet.flatten(v.props.style)
+      return s?.paddingLeft === 96 && s?.paddingRight === 8
+    })
+    expect(rootWithInsets).toBeDefined()
+
+    // 触发底部快捷题号切题
+    const chip = tree.root
+      .findAllByType(Pressable)
+      .find((p) => allText(p).includes('第22题 · 12m'))
+    expect(chip).toBeDefined()
+    act(() => {
+      chip!.props.onPress()
+    })
+    expect(onSelectItem).toHaveBeenCalledWith(expect.objectContaining({ id: 'sh_22' }))
+
+    // 模拟图片加载与布局后切到手动点选模式点击纸面中心
+    const img = tree.root.findByType(Image)
+    act(() => {
+      img.props.onLoad({ nativeEvent: { source: { width: 1000, height: 1000 } } })
+    })
+    const stagePressable = tree.root
+      .findAllByType(Pressable)
+      .find((p) => typeof p.props.onLayout === 'function')
+    expect(stagePressable).toBeDefined()
+    act(() => {
+      stagePressable!.props.onLayout({ nativeEvent: { layout: { width: 400, height: 400 } } })
+    })
+    const modeBtn = tree.root
+      .findAllByType(Pressable)
+      .find((p) => allText(p).includes('点选遗漏题'))
+    act(() => {
+      modeBtn!.props.onPress()
+    })
+    act(() => {
+      stagePressable!.props.onPress({ nativeEvent: { locationX: 200, locationY: 200 } })
+    })
+    expect(onSelectCustomBox).toHaveBeenCalledTimes(1)
+    const [bx1, by1, bx2, by2] = onSelectCustomBox.mock.calls[0][0] as number[]
+    expect(bx2 - bx1).toBeGreaterThanOrEqual(0.5)
+    expect(by2 - by1).toBeGreaterThanOrEqual(0.25)
+
+    act(() => {
+      tree.unmount()
+    })
   })
 })

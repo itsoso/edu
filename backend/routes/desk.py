@@ -282,6 +282,31 @@ def dismiss_slip_alert(session_id: str):
     return jsonify(s.public_state())
 
 
+@bp.post("/api/desk/sessions/<session_id>/sheet-frame")
+def upload_sheet_frame(session_id: str):
+    """接收头顶相机回传的高清四点拉直整页试卷底图 (仅存 /dev/shm，绝不落盘)."""
+    s, err = _resolve_camera_or_student_session(session_id)
+    if err:
+        return err
+    raw = _read_uploaded_image_bytes()
+    if not raw:
+        return jsonify({"error": "invalid_image"}), 400
+    rev = desk_store.set_raw_sheet_frame(s, raw)
+    if rev is None:
+        return jsonify({"error": "session_not_active_or_paused"}), 409
+    return jsonify({"ok": True, "sheet_revision": rev})
+
+
+@bp.get("/api/desk/sessions/<session_id>/sheet-frame")
+@student_only
+def get_sheet_frame(session_id: str):
+    """仅限学生本人获取内存中的整页试卷底图（供 iPad 可视题框地图点图切题，结束会话即 404）."""
+    raw = desk_store.get_sheet_frame_bytes(session_id, g.owner_id)
+    if not raw:
+        return jsonify({"error": "no_sheet_frame"}), 404
+    return _jpeg_frame_response(raw)
+
+
 @bp.post("/api/desk/sessions/<session_id>/scan-sheet")
 @student_only
 def scan_desk_sheet(session_id: str):
@@ -291,10 +316,13 @@ def scan_desk_sheet(session_id: str):
         return jsonify({"error": "session_not_found"}), 404
 
     payload = request.get_json(silent=True) or {}
+    use_sheet_frame = bool(payload.get("use_sheet_frame", False))
     use_preview = bool(payload.get("use_preview", False))
     import_to_plan = bool(payload.get("import_to_plan", True))
 
     raw = _read_uploaded_image_bytes()
+    if not raw and use_sheet_frame:
+        raw = desk_store.get_sheet_frame_bytes(session_id, g.owner_id)
     if not raw and use_preview:
         raw = desk_store.get_preview_frame_bytes(session_id, g.owner_id)
     if not raw:
@@ -498,10 +526,10 @@ def get_desk_session(session_id: str):
 @bp.post("/api/desk/sessions/<session_id>/camera-command")
 @student_only
 def issue_camera_command(session_id: str):
-    """由 iPad 远程触发头顶 iPhone 拍照 (capture_clean / capture_draft / capture_preview), 避免起身晃动灯杆."""
+    """由 iPad 远程触发头顶 iPhone 拍照 (capture_clean / capture_draft / capture_preview / capture_sheet), 避免起身晃动灯杆."""
     payload = request.get_json(silent=True) or {}
     action = str(payload.get("action", "")).strip()
-    if action not in ("capture_clean", "capture_draft", "capture_preview"):
+    if action not in ("capture_clean", "capture_draft", "capture_preview", "capture_sheet"):
         return jsonify({"error": "invalid_camera_action"}), 400
     cmd = desk_store.issue_camera_command(session_id, g.owner_id, action)
     if not cmd:
@@ -1684,6 +1712,10 @@ def finish_desk_problem(session_id: str):
                 independent_pass=(not parked and int(snap["hints_count"] or 0) == 0),
             )
 
+            if plan_item_id:
+                desk_store.mark_sheet_item_status(
+                    session_id, g.owner_id, plan_item_id, "parked" if parked else "done"
+                )
             # 同步更新今晚作业编排中对应条目状态，并实时返回最新收笔时间预估
             plan_row = conn.execute(
                 """SELECT target_finish_time, items_json

@@ -21,6 +21,7 @@ type Props = {
   busy?: boolean
   photoBusy?: boolean
   sheetBusy?: boolean
+  hasSheetFrame?: boolean
   cameraConnected?: boolean
   loadError?: string | null
   onRetryLoad?: () => void
@@ -31,6 +32,7 @@ type Props = {
   }) => void
   onParsePhoto: () => void
   onScanSheet?: () => void
+  onOpenSheetMap?: () => void
   onStartItemInDesk: (item: DeskEveningPlanItem) => void
 }
 
@@ -52,12 +54,14 @@ const DeskEveningPlanCard = React.memo(function DeskEveningPlanCard({
   busy = false,
   photoBusy = false,
   sheetBusy = false,
+  hasSheetFrame = false,
   cameraConnected = false,
   loadError = null,
   onRetryLoad,
   onSavePlan,
   onParsePhoto,
   onScanSheet,
+  onOpenSheetMap,
   onStartItemInDesk,
 }: Props) {
   const [collapsed, setCollapsed] = useState(false)
@@ -406,6 +410,19 @@ const DeskEveningPlanCard = React.memo(function DeskEveningPlanCard({
               </Pressable>
               {items.length > 0 && (
                 <>
+                  {hasSheetFrame && onOpenSheetMap && (
+                    <Pressable
+                      disabled={busy}
+                      onPress={onOpenSheetMap}
+                      style={({ pressed }) => [
+                        styles.sheetMiniBtn,
+                        busy && styles.disabled,
+                        pressed && styles.pressed,
+                      ]}
+                    >
+                      <Text style={styles.sheetMiniText}>🗺️ 题框地图</Text>
+                    </Pressable>
+                  )}
                   {onScanSheet && (
                     <Pressable
                       disabled={busy || sheetBusy}

@@ -808,8 +808,8 @@ class DeskSessionStore:
     def issue_camera_command(
         self, session_id: str, owner_user_id: int, action: str
     ) -> dict[str, Any] | None:
-        """由 iPad 发出远程快门指令 (capture_clean / capture_draft / capture_preview), 供头顶 iPhone 自动执行."""
-        if action not in ("capture_clean", "capture_draft", "capture_preview"):
+        """由 iPad 发出远程快门指令 (capture_clean / capture_draft / capture_preview / capture_sheet), 供头顶 iPhone 自动执行."""
+        if action not in ("capture_clean", "capture_draft", "capture_preview", "capture_sheet"):
             return None
         now_ts = _now()
         with self._tx(write=True) as conn:
@@ -899,6 +899,30 @@ class DeskSessionStore:
             ).fetchone()
             return bytes(row["data"]) if row else None
 
+    def set_raw_sheet_frame(self, session: DeskSession | str, image_bytes: bytes) -> int | None:
+        """保存头顶相机回传的高清四点拉直整页试卷底图 (/dev/shm 纯内存，供整页分诊与自动裁 T0)."""
+        if not image_bytes or len(image_bytes) > 12 * 1024 * 1024:
+            return None
+        now_ts = _now()
+        sid = self._sid(session)
+        with self._tx(write=True) as conn:
+            s = self._load(conn, sid)
+            if not s or s.ended or s.paused:
+                return None
+            conn.execute("DELETE FROM desk_frames WHERE session_id = ? AND kind = 'sheet'", (sid,))
+            conn.execute(
+                "INSERT INTO desk_frames (session_id, problem_id, kind, seq, data) VALUES (?, '__sheet__', 'sheet', 1, ?)",
+                (sid, sqlite3.Binary(image_bytes)),
+            )
+            s.has_sheet_frame = True
+            s.sheet_revision += 1
+            s.sheet_items = []
+            if s.pending_camera_cmd and s.pending_camera_cmd.get("action") == "capture_sheet":
+                s.pending_camera_cmd = None
+            s.updated_at = now_ts
+            self._save(conn, s, "sheet_frame_ready")
+            return s.sheet_revision
+
     def set_sheet_frame(
         self,
         session_id: str,
@@ -906,7 +930,7 @@ class DeskSessionStore:
         image_bytes: bytes,
         sheet_items: list[dict[str, Any]],
     ) -> DeskSession | None:
-        """保存整页试卷临时帧 (/dev/shm 纯内存，跨切题复用，结束会话即销毁)."""
+        """保存整页试卷临时帧与切题题框列表 (/dev/shm 纯内存，跨切题复用，结束会话即销毁)."""
         now_ts = _now()
         with self._tx(write=True) as conn:
             s = self._load(conn, session_id)
@@ -920,9 +944,31 @@ class DeskSessionStore:
             s.has_sheet_frame = True
             s.sheet_revision += 1
             s.sheet_items = list(sheet_items)
+            if s.pending_camera_cmd and s.pending_camera_cmd.get("action") == "capture_sheet":
+                s.pending_camera_cmd = None
             s.updated_at = now_ts
             self._save(conn, s, "sheet_scanned")
             return s
+
+    def mark_sheet_item_status(
+        self, session_id: str, owner_user_id: int, item_id: str, status: str
+    ) -> None:
+        """做完/止损某题时同步更新整页题图上对应题框状态 (done / parked)."""
+        if not item_id or status not in ("pending", "done", "parked"):
+            return
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended or not s.sheet_items:
+                return
+            changed = False
+            for it in s.sheet_items:
+                if it.get("id") == item_id:
+                    it["status"] = status
+                    changed = True
+                    break
+            if changed:
+                s.updated_at = _now()
+                self._save(conn, s, "sheet_item_updated")
 
     def get_sheet_frame_bytes(self, session_id: str, owner_user_id: int) -> bytes | None:
         with self._tx(write=False) as conn:

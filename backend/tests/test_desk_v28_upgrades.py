@@ -481,3 +481,80 @@ def test_fire_implicit_repetition_compresses_prereq_review_queue(client):
     rev_after = client.get("/api/desk/yesterday-review?limit=3&days=3").get_json()
     assert rev_after["total_pending"] == 0
     assert rev_after["fire_compressed_count"] == 1
+
+
+def test_high_res_capture_sheet_upload_get_etag_and_status_sync(client):
+    sess = client.post("/api/desk/sessions", json={}).get_json()
+    sid = sess["session_id"]
+    pair = client.post("/api/desk/pair", json={"code": sess["pair_code"], "client": "ios-app"}).get_json()
+    cam_tok = pair["camera_token"]
+
+    # 1. iPad 下发专用 2200px 高清整页快门 capture_sheet
+    r_cmd = client.post(f"/api/desk/sessions/{sid}/camera-command", json={"action": "capture_sheet"})
+    assert r_cmd.status_code == 200
+    assert r_cmd.get_json()["command"]["action"] == "capture_sheet"
+
+    # 2. 灯杆相机上传高清拉直整页底图到 /sheet-frame（清除 pending command，递增 sheet_revision）
+    raw_sheet = _make_jpeg_bytes(1200, 1600)
+    r_up = client.post(
+        f"/api/desk/sessions/{sid}/sheet-frame",
+        headers={"X-Desk-Camera-Token": cam_tok},
+        data={"file": (io.BytesIO(raw_sheet), "sheet.jpg")},
+    )
+    assert r_up.status_code == 200
+    assert r_up.get_json()["sheet_revision"] == 1
+
+    st_after_up = client.get(f"/api/desk/sessions/{sid}").get_json()
+    assert st_after_up["has_sheet_frame"] is True
+    assert st_after_up["pending_camera_cmd"] is None
+
+    # 3. GET /sheet-frame 返回私有 JPEG 且支持 ETag/304
+    r_img = client.get(f"/api/desk/sessions/{sid}/sheet-frame")
+    assert r_img.status_code == 200
+    etag = r_img.headers.get("ETag")
+    assert etag
+    r_304 = client.get(f"/api/desk/sessions/{sid}/sheet-frame", headers={"If-None-Match": etag})
+    assert r_304.status_code == 304
+
+    # 4. scan-sheet 直接复用服务端 2200px sheet-frame 分诊，完成后同步回写 sheet_items 状态
+    class FakeVisionSheet:
+        def configured(self):
+            return True
+
+        def triage_exam_sheet(self, raw: bytes):
+            assert len(raw) == len(raw_sheet)
+            return [
+                {
+                    "label": "第22题",
+                    "title": "第22题 · 圆的切线",
+                    "kind": "hard",
+                    "est_min": 12,
+                    "topic_tag": "圆的切线",
+                    "bbox": [0.06, 0.2, 0.94, 0.65],
+                }
+            ]
+
+    with patch("routes.desk.get_desk_vision", return_value=FakeVisionSheet()), patch("routes.desk.bg_submit"):
+        r_scan = client.post(
+            f"/api/desk/sessions/{sid}/scan-sheet",
+            json={"use_sheet_frame": True, "import_to_plan": True},
+        )
+        assert r_scan.status_code == 200
+        sh_item = r_scan.get_json()["sheet_items"][0]
+
+        r_sel = client.post(
+            f"/api/desk/sessions/{sid}/select-sheet-problem",
+            json={"item_id": sh_item["id"], "plan_item_id": sh_item["id"]},
+        )
+        assert r_sel.status_code == 200
+
+        r_fin = client.post(f"/api/desk/sessions/{sid}/finish-problem", json={"parked": False})
+        assert r_fin.status_code == 200
+
+        st_done = client.get(f"/api/desk/sessions/{sid}").get_json()
+        assert st_done["sheet_items"][0]["status"] == "done"
+
+        # 结束会话后 GET /sheet-frame 必须 404
+        assert client.post(f"/api/desk/sessions/{sid}/end").status_code == 200
+        assert client.get(f"/api/desk/sessions/{sid}/sheet-frame").status_code == 404
+
