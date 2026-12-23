@@ -110,6 +110,7 @@ class ProblemState:
     last_tick_at: float = field(default_factory=_now)
 
     has_clean_frame: bool = False
+    clean_revision: int = 0
     draft_frame_count: int = 0
     draft_seq: int = 0
     draft_revision: int = 0
@@ -143,6 +144,7 @@ class ProblemState:
             "active_elapsed_sec": self.active_elapsed_sec,
             "last_tick_at": self.last_tick_at,
             "has_clean_frame": self.has_clean_frame,
+            "clean_revision": self.clean_revision,
             "draft_frame_count": self.draft_frame_count,
             "draft_seq": self.draft_seq,
             "draft_revision": self.draft_revision,
@@ -293,6 +295,7 @@ class DeskSession:
             "effective_late_min": self.effective_late_min(now_dt),
             "elapsed_sec": int(self.effective_elapsed_sec(now_ts)),
             "has_clean_frame": p.has_clean_frame,
+            "clean_revision": p.clean_revision,
             "draft_frame_count": p.draft_frame_count,
             "draft_revision": p.draft_revision,
             "draft_analysis_warm": (
@@ -1037,6 +1040,7 @@ class DeskSessionStore:
                 (sid, p.problem_id, sqlite3.Binary(image_bytes)),
             )
             p.has_clean_frame = True
+            p.clean_revision += 1
             p.blueprint = None
             p.problem_extract = None
             p.blueprint_status = "extracting"

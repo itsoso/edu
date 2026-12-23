@@ -1360,6 +1360,86 @@ def test_desk_frame_etag_304_and_privacy_after_pause(client, helpers, monkeypatc
     )
 
 
+def test_clean_revision_decoupled_from_draft_uploads_and_fast_hint_no_think(client, helpers, monkeypatch):
+    """写草稿递增 draft_revision 时绝不改变 clean_revision；短提示路径对 Qwen 开启 enable_thinking=False."""
+    import routes.desk as desk_routes
+    from desk_models import DeskSolverClient
+
+    monkeypatch.setattr(desk_routes, "_run_t0_presolve_bg", lambda *a, **k: None)
+    monkeypatch.setattr(desk_routes, "_run_draft_analyze_bg", lambda *a, **k: None)
+
+    helpers.register_student(client, username="cleanrev_kid")
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 18 题"})
+
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (200, 150), color=(240, 240, 240)).save(buf, format="JPEG")
+    raw_jpg = buf.getvalue()
+
+    r_clean = client.post(
+        f"/api/desk/sessions/{sid}/clean-frame",
+        data={"file": (BytesIO(raw_jpg), "clean.jpg")},
+        content_type="multipart/form-data",
+    )
+    assert r_clean.status_code == 202
+    assert r_clean.get_json()["clean_revision"] == 1
+
+    # 连续上传 2 帧草稿 -> draft_revision 递增，但 clean_revision 恒定为 1（防止 iPad 重复下载原题图）
+    for _ in range(2):
+        r_d = client.post(
+            f"/api/desk/sessions/{sid}/draft-frame",
+            data={"file": (BytesIO(raw_jpg), "draft.jpg"), "has_new_stroke": "1"},
+            content_type="multipart/form-data",
+        )
+        assert r_d.status_code == 200
+
+    st = client.get(f"/api/desk/sessions/{sid}").get_json()
+    assert st["problem"]["clean_revision"] == 1
+    assert st["problem"]["draft_revision"] >= 3
+
+    # 裁剪单题重拍原题 -> clean_revision 递增为 2
+    r_crop = client.post(
+        f"/api/desk/sessions/{sid}/clean-frame/crop",
+        json={"crop_region": {"x1": 0.1, "y1": 0.1, "x2": 0.8, "y2": 0.8}},
+    )
+    assert r_crop.status_code == 202
+    assert r_crop.get_json()["clean_revision"] == 2
+
+    # 验证 DeskSolverClient 在短提示路径自动带 enable_thinking=False，预解蓝图不带
+    monkeypatch.setenv("DESK_SOLVER_BASE_URL", "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")
+    monkeypatch.setenv("DESK_SOLVER_API_KEY", "test-key")
+    monkeypatch.setenv("DESK_SOLVER_MODEL", "qwen4-max")
+    monkeypatch.setenv("DESK_HINT_MODEL", "qwen4-max")
+    monkeypatch.setenv("DESK_HINT_DISABLE_THINKING", "1")
+    solver = DeskSolverClient()
+
+    seen_payloads: list[dict] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": '{"action": "ask_question", "question": "试试看面积关系？"}'}}]}
+
+    class _FakeClient:
+        def post(self, url, json=None, headers=None, timeout=None):
+            seen_payloads.append(dict(json or {}))
+            return _FakeResp()
+
+    monkeypatch.setattr(solver, "_get_http_client", lambda: _FakeClient())
+    solver.presolve_blueprint({"problem_text": "AB=AC"})
+    solver.generate_hint({"problem_text": "AB=AC"}, {"internal_solution": "..."}, {"stage": "stuck"}, 1, [])
+    assert "enable_thinking" not in seen_payloads[0]
+    assert seen_payloads[1].get("enable_thinking") is False
+
+
 
 
 

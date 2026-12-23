@@ -666,6 +666,8 @@ class DeskSolverClient:
         self.guard_model = os.environ.get("DESK_GUARD_MODEL") or self.hint_model
         self.hint_timeout = float(os.environ.get("DESK_HINT_TIMEOUT_SEC", "12.0"))
         self.use_llm_spoiler_guard = os.environ.get("DESK_LLM_SPOILER_GUARD", "1") != "0"
+        # 在 T0 蓝图和草稿分析已就绪的短提示路径关闭慢思考（经实测 qwen4-max 5.2s -> 1.9s 且零泄题）
+        self.hint_disable_thinking = os.environ.get("DESK_HINT_DISABLE_THINKING", "1") != "0"
 
         # 自动热备降级链路: 当主力 Gemini 遇 429/5xx/网络超时时自动无缝切到 OpenAI 兼容热备 (默认阿里云百炼)
         self.fallback_disabled = os.environ.get("DESK_SOLVER_FALLBACK_DISABLED", "0") == "1"
@@ -749,6 +751,18 @@ class DeskSolverClient:
             return True
         return False
 
+    @staticmethod
+    def _should_disable_thinking(model: str, base_url: str, requested: bool) -> bool:
+        if not requested:
+            return False
+        m = (model or "").lower()
+        u = (base_url or "").lower()
+        if m.startswith("kimi"):
+            return False
+        if "aliyuncs.com" in u or m.startswith(("qwen", "glm")):
+            return True
+        return False
+
     def _call_json(
         self,
         prompt: str,
@@ -756,12 +770,14 @@ class DeskSolverClient:
         temperature: float = 0.2,
         timeout: float = 20.0,
         max_tokens: int = 2400,
+        disable_thinking: bool = False,
     ) -> dict[str, Any]:
         if not self.configured():
             raise LLMError("desk_solver_not_configured")
 
         self._tls.used_fallback = False
         chosen_model = model or self.model
+        extra_kw = {"disable_thinking": True} if disable_thinking else {}
         if not self.api_key and self.fallback_configured():
             raw_fb = self._call_openai_compat(
                 prompt,
@@ -771,6 +787,7 @@ class DeskSolverClient:
                 max_tokens,
                 base_url=self.fallback_base_url,
                 api_key=self.fallback_api_key,
+                **extra_kw,
             )
             parsed_fb = _parse_json_loose(raw_fb)
             if not isinstance(parsed_fb, dict):
@@ -781,7 +798,14 @@ class DeskSolverClient:
             if self.protocol == "gemini_interactions":
                 raw_text = self._call_gemini_interactions(prompt, chosen_model, temperature, timeout, max_tokens)
             else:
-                raw_text = self._call_openai_compat(prompt, chosen_model, temperature, timeout, max_tokens)
+                raw_text = self._call_openai_compat(
+                    prompt,
+                    chosen_model,
+                    temperature,
+                    timeout,
+                    max_tokens,
+                    **extra_kw,
+                )
             parsed = _parse_json_loose(raw_text)
             if not isinstance(parsed, dict):
                 raise LLMError("solver_non_object_json")
@@ -803,6 +827,7 @@ class DeskSolverClient:
                 max_tokens,
                 base_url=self.fallback_base_url,
                 api_key=self.fallback_api_key,
+                **extra_kw,
             )
             parsed_fb = _parse_json_loose(raw_fb)
             if not isinstance(parsed_fb, dict):
@@ -819,6 +844,7 @@ class DeskSolverClient:
         max_tokens: int,
         base_url: str | None = None,
         api_key: str | None = None,
+        disable_thinking: bool = False,
     ) -> str:
         eff_base = (base_url or self.base_url).rstrip("/")
         eff_key = api_key if api_key is not None else self.api_key
@@ -827,8 +853,11 @@ class DeskSolverClient:
             "Content-Type": "application/json",
             "Authorization": f"Bearer {eff_key}",
         }
+        send_no_think = self._should_disable_thinking(model, eff_base, disable_thinking)
 
-        def _post(include_json_mode: bool, include_temp: bool = True) -> dict[str, Any]:
+        def _post(
+            include_json_mode: bool, include_temp: bool = True, include_no_think: bool = True
+        ) -> dict[str, Any]:
             payload: dict[str, Any] = {
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
@@ -839,17 +868,19 @@ class DeskSolverClient:
                 payload["temperature"] = temperature
             if include_json_mode:
                 payload["response_format"] = {"type": "json_object"}
+            if include_no_think and send_no_think:
+                payload["enable_thinking"] = False
             resp = self._get_http_client().post(url, json=payload, headers=headers, timeout=timeout)
             resp.raise_for_status()
             return resp.json()
 
         try:
-            data = _post(True, True)
+            data = _post(True, True, True)
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 400:
-                # 部分代理网关或推理模型不支持 response_format / 自定义 temperature, 降级重试一次
+                # 部分代理网关或推理模型不支持 response_format / 自定义 temperature / enable_thinking, 降级重试一次
                 try:
-                    data = _post(False, False)
+                    data = _post(False, False, False)
                 except httpx.HTTPStatusError as e2:
                     raise LLMError(f"solver_http_{e2.response.status_code}")
                 except httpx.RequestError:
@@ -955,7 +986,12 @@ class DeskSolverClient:
                 "请彻底换一种**完全不出现最终数值、选项、目标等式或考点辅助线名称**的纯启发短问句（≤35字）！"
             )
         return self._call_json(
-            prompt, model=self.hint_model, temperature=0.2, timeout=self.hint_timeout, max_tokens=2048
+            prompt,
+            model=self.hint_model,
+            temperature=0.2,
+            timeout=self.hint_timeout,
+            max_tokens=512 if self.hint_disable_thinking else 2048,
+            disable_thinking=self.hint_disable_thinking,
         )
 
     def check_spoiler_llm(
@@ -1018,7 +1054,12 @@ class DeskSolverClient:
             return _fallback_weekend_drills(compact, focus_reason_label, n)
         try:
             res = self._call_json(
-                prompt, model=self.hint_model, temperature=0.35, timeout=22.0, max_tokens=2048
+                prompt,
+                model=self.hint_model,
+                temperature=0.35,
+                timeout=22.0,
+                max_tokens=2048,
+                disable_thinking=self.hint_disable_thinking,
             )
             raw_list = res.get("drills")
             if not isinstance(raw_list, list) or not raw_list:

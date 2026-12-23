@@ -193,6 +193,7 @@ export function isDeskSessionVisuallyEqual(
     pp.effective_late_min !== np.effective_late_min ||
     (includeElapsed && pp.elapsed_sec !== np.elapsed_sec) ||
     pp.has_clean_frame !== np.has_clean_frame ||
+    (pp.clean_revision ?? 0) !== (np.clean_revision ?? 0) ||
     pp.draft_frame_count !== np.draft_frame_count ||
     pp.draft_revision !== np.draft_revision ||
     Boolean(pp.draft_analysis_warm) !== Boolean(np.draft_analysis_warm) ||

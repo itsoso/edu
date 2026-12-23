@@ -820,11 +820,27 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
   }
   CGRect outRect = CGRectIntegral(ci.extent);
   if (CGRectIsEmpty(outRect) || CGRectIsInfinite(outRect)) return rawData;
-  CGImageRef cgImg = [_photoCiContext createCGImage:ci fromRect:outRect];
+  CIImage *cropped = [ci imageByCroppingToRect:outRect];
+  if (outRect.origin.x != 0.0 || outRect.origin.y != 0.0) {
+    cropped = [cropped
+        imageByApplyingTransform:CGAffineTransformMakeTranslation(-outRect.origin.x,
+                                                                  -outRect.origin.y)];
+  }
+  // 优先走 Metal/CoreImage GPU 直出 JPEG，跳过全尺寸 CPU RGBA CGImage 拷贝（单帧少分配 ~12MB 临时内存）
+  NSData *jpeg = [_photoCiContext
+      JPEGRepresentationOfImage:cropped
+                     colorSpace:_rgbColorSpace
+                        options:@{(id)kCGImageDestinationLossyCompressionQuality : @(quality)}];
+  if (jpeg.length > 0) {
+    return jpeg;
+  }
+  CGImageRef cgImg =
+      [_photoCiContext createCGImage:cropped
+                            fromRect:CGRectMake(0, 0, outRect.size.width, outRect.size.height)];
   if (!cgImg) return rawData;
   UIImage *uiImg = [UIImage imageWithCGImage:cgImg];
   CGImageRelease(cgImg);
-  NSData *jpeg = UIImageJPEGRepresentation(uiImg, quality);
+  jpeg = UIImageJPEGRepresentation(uiImg, quality);
   return jpeg ?: rawData;
 }
 

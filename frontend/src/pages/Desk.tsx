@@ -1061,7 +1061,7 @@ export default function Desk() {
                   )}
                 {problem.has_clean_frame && (
                   <img
-                    src={`/api/desk/sessions/${session?.session_id}/clean-frame?rev=${problem.draft_revision}`}
+                    src={`/api/desk/sessions/${session?.session_id}/clean-frame?rev=${problem.clean_revision ?? problem.draft_revision}`}
                     alt="已定格原题预览"
                     className="max-h-44 rounded-xl border border-[#244a41] object-contain bg-black/40"
                   />
@@ -1191,7 +1191,7 @@ export default function Desk() {
                       {showCleanOverlay && (
                         <div className="relative mx-auto mt-3 max-w-md overflow-hidden rounded-2xl border border-[#316356] bg-black/40">
                           <img
-                            src={`/api/desk/sessions/${session?.session_id}/clean-frame?rev=${problem.draft_revision}`}
+                            src={`/api/desk/sessions/${session?.session_id}/clean-frame?rev=${problem.clean_revision ?? problem.draft_revision}`}
                             alt="干净原题图"
                             className="w-full object-contain"
                           />

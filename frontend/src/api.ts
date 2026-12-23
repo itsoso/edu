@@ -1509,6 +1509,7 @@ export type DeskProblemState = {
   effective_late_min: number
   elapsed_sec: number
   has_clean_frame: boolean
+  clean_revision?: number
   draft_frame_count: number
   draft_revision: number
   draft_analysis_warm?: boolean

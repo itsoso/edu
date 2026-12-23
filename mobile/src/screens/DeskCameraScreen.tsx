@@ -73,7 +73,8 @@ export default function DeskCameraScreen({ navigation }: any) {
   const captureInFlightRef = useRef(false)
   const statusPollInFlightRef = useRef(false)
   const consecutivePollErrorsRef = useRef(0)
-  const idleTickCounterRef = useRef(0)
+  const lastIdleTickTsRef = useRef(0)
+  const appActiveRef = useRef(AppState.currentState === 'active')
 
   useEffect(() => {
     pairedRef.current = paired
@@ -612,6 +613,7 @@ export default function DeskCameraScreen({ navigation }: any) {
   // App 切后台暂停原生采集并通知冻结；切回前台恢复采集与防息屏常亮
   useEffect(() => {
     const sub = AppState.addEventListener('change', (next: AppStateStatus) => {
+      appActiveRef.current = next === 'active'
       const info = pairedRef.current
       if (!info || remoteEndedRef.current) return
       if (next !== 'active') {
@@ -625,82 +627,103 @@ export default function DeskCameraScreen({ navigation }: any) {
     return () => sub.remove()
   }, [])
 
-  // 每 2.5 秒同步 iPad 会话生命周期、远程机位设置、远程快门指令与 idle_tick 心跳（带 inFlight 防并发堆积）
+  // 自适应状态同步：做题态 1.5s 更快拾取 iPad 远程快门/变焦指令，暂停态自动降频至 4s 省电防发热（带 inFlight 防并发堆积）
   useEffect(() => {
     if (!paired || remoteEnded) return
-    const timer = setInterval(() => {
+    let cancelled = false
+    let timerId: ReturnType<typeof setTimeout> | null = null
+
+    const scheduleNext = () => {
+      if (cancelled) return
+      const delayMs = remotePausedRef.current ? 4000 : 1500
+      timerId = setTimeout(() => {
+        void pollOnce()
+      }, delayMs)
+    }
+
+    const pollOnce = async () => {
+      if (cancelled) return
       const info = pairedRef.current
-      if (!info || statusPollInFlightRef.current) return
+      if (!info || !appActiveRef.current || statusPollInFlightRef.current) {
+        scheduleNext()
+        return
+      }
       statusPollInFlightRef.current = true
-      idleTickCounterRef.current += 1
-      if (idleTickCounterRef.current % 6 === 0 && !remotePausedRef.current) {
+      const now = Date.now()
+      if (!remotePausedRef.current && now - lastIdleTickTsRef.current >= 15000) {
+        lastIdleTickTsRef.current = now
         void api.postDeskObservation(info.sessionId, 'idle_tick', info.cameraToken).catch(() => {})
       }
-      void api
-        .getDeskCameraStatus(info.sessionId, info.cameraToken)
-        .then((st) => {
-          if (!mountedRef.current) return
-          consecutivePollErrorsRef.current = 0
-          setNetDegraded(false)
-          if (st.ended) {
-            stopAndEndSession('今晚伴学已结束，摄像头已自动关闭')
-            return
+      try {
+        const st = await api.getDeskCameraStatus(info.sessionId, info.cameraToken)
+        if (cancelled || !mountedRef.current) return
+        consecutivePollErrorsRef.current = 0
+        setNetDegraded(false)
+        if (st.ended) {
+          cancelled = true
+          stopAndEndSession('今晚伴学已结束，摄像头已自动关闭')
+          return
+        }
+        setRemotePaused(st.paused)
+        if (st.camera_settings) {
+          const cs = st.camera_settings
+          const nextKey = `${cs.zoom}:${cs.rotation}:${Boolean(cs.dim_screen)}`
+          if (nextKey !== lastRemoteSettingsKeyRef.current) {
+            lastRemoteSettingsKeyRef.current = nextKey
+            const nz: ZoomPreset = cs.zoom === 1.5 || cs.zoom === 2 ? cs.zoom : 1
+            const nr: RotationDeg =
+              cs.rotation === 90 || cs.rotation === 180 || cs.rotation === 270 ? cs.rotation : 0
+            applyLocalCameraConfig(nz, nr)
+            setDimScreen(Boolean(cs.dim_screen))
           }
-          setRemotePaused(st.paused)
-          if (st.camera_settings) {
-            const cs = st.camera_settings
-            const nextKey = `${cs.zoom}:${cs.rotation}:${Boolean(cs.dim_screen)}`
-            if (nextKey !== lastRemoteSettingsKeyRef.current) {
-              lastRemoteSettingsKeyRef.current = nextKey
-              const nz: ZoomPreset = cs.zoom === 1.5 || cs.zoom === 2 ? cs.zoom : 1
-              const nr: RotationDeg =
-                cs.rotation === 90 || cs.rotation === 180 || cs.rotation === 270 ? cs.rotation : 0
-              applyLocalCameraConfig(nz, nr)
-              setDimScreen(Boolean(cs.dim_screen))
-            }
+        }
+        const pid = st.problem?.problem_id || null
+        setProblemLabel(st.problem?.label || '')
+        if (pid && pid !== remoteProblemIdRef.current) {
+          remoteProblemIdRef.current = pid
+          setCleanLocked(Boolean(st.problem?.has_clean_frame))
+          setDraftCount(st.problem?.draft_frame_count || 0)
+          deskCameraNative.resetDiffState()
+          setStatusText(`已切换到 ${st.problem?.label || '新题'} · 可在 iPad 远程拍原题`)
+        }
+        const cmd = st.pending_command
+        if (!st.paused && cmd && !handledCmdIdsRef.current.has(cmd.id) && !captureInFlightRef.current) {
+          handledCmdIdsRef.current.add(cmd.id)
+          if (handledCmdIdsRef.current.size > 50) {
+            const oldest = handledCmdIdsRef.current.values().next().value
+            if (oldest) handledCmdIdsRef.current.delete(oldest)
           }
-          const pid = st.problem?.problem_id || null
-          setProblemLabel(st.problem?.label || '')
-          if (pid && pid !== remoteProblemIdRef.current) {
-            remoteProblemIdRef.current = pid
-            setCleanLocked(Boolean(st.problem?.has_clean_frame))
-            setDraftCount(st.problem?.draft_frame_count || 0)
-            deskCameraNative.resetDiffState()
-            setStatusText(`已切换到 ${st.problem?.label || '新题'} · 可在 iPad 远程拍原题`)
+          void api.getDeskCameraStatus(info.sessionId, info.cameraToken, cmd.id).catch(() => {})
+          if (cmd.action === 'capture_clean') {
+            void handleCaptureClean()
+          } else if (cmd.action === 'capture_draft') {
+            void handleCaptureDraft(false)
+          } else if (cmd.action === 'capture_preview') {
+            void handleCapturePreview()
           }
-          const cmd = st.pending_command
-          if (!st.paused && cmd && !handledCmdIdsRef.current.has(cmd.id) && !captureInFlightRef.current) {
-            handledCmdIdsRef.current.add(cmd.id)
-            if (handledCmdIdsRef.current.size > 50) {
-              const oldest = handledCmdIdsRef.current.values().next().value
-              if (oldest) handledCmdIdsRef.current.delete(oldest)
-            }
-            void api.getDeskCameraStatus(info.sessionId, info.cameraToken, cmd.id).catch(() => {})
-            if (cmd.action === 'capture_clean') {
-              void handleCaptureClean()
-            } else if (cmd.action === 'capture_draft') {
-              void handleCaptureDraft(false)
-            } else if (cmd.action === 'capture_preview') {
-              void handleCapturePreview()
-            }
-          }
-        })
-        .catch((err: any) => {
-          if (!mountedRef.current) return
-          if (err?.status === 401) {
-            stopAndEndSession('伴学会话已结束，摄像头已自动关闭')
-          } else {
-            consecutivePollErrorsRef.current += 1
-            if (consecutivePollErrorsRef.current >= 2) {
-              setNetDegraded(true)
-            }
-          }
-        })
-        .finally(() => {
-          statusPollInFlightRef.current = false
-        })
-    }, 2500)
-    return () => clearInterval(timer)
+        }
+      } catch (err: any) {
+        if (cancelled || !mountedRef.current) return
+        if (err?.status === 401) {
+          cancelled = true
+          stopAndEndSession('伴学会话已结束，摄像头已自动关闭')
+          return
+        }
+        consecutivePollErrorsRef.current += 1
+        if (consecutivePollErrorsRef.current >= 2) {
+          setNetDegraded(true)
+        }
+      } finally {
+        statusPollInFlightRef.current = false
+        if (!cancelled) scheduleNext()
+      }
+    }
+
+    scheduleNext()
+    return () => {
+      cancelled = true
+      if (timerId) clearTimeout(timerId)
+    }
   }, [
     paired,
     remoteEnded,

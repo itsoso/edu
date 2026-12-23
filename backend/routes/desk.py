@@ -628,12 +628,14 @@ def upload_clean_frame(session_id: str):
     problem_id, revision = res
     fresh = desk_store.get_session_for_student(s.session_id, s.owner_user_id)
     problem_label = fresh.problem.label if (fresh and fresh.problem) else ""
+    clean_rev = fresh.problem.clean_revision if (fresh and fresh.problem) else 1
     bg_submit(_run_t0_presolve_bg, s.session_id, problem_id, raw, problem_label)
     return jsonify(
         {
             "ok": True,
             "problem_id": problem_id,
             "revision": revision,
+            "clean_revision": clean_rev,
             "blueprint_status": "extracting",
         }
     ), 202
@@ -665,12 +667,14 @@ def crop_clean_frame(session_id: str):
     if not fresh or not fresh.problem or fresh.problem.problem_id != problem_id:
         return jsonify({"error": "problem_changed_or_paused"}), 409
     problem_label = fresh.problem.label
+    clean_rev = fresh.problem.clean_revision
     bg_submit(_run_t0_presolve_bg, s.session_id, problem_id, cropped, problem_label)
     return jsonify(
         {
             "ok": True,
             "problem_id": problem_id,
             "revision": revision,
+            "clean_revision": clean_rev,
             "blueprint_status": "extracting",
         }
     ), 202

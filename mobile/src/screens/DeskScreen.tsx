@@ -132,6 +132,8 @@ export default function DeskScreen({ navigation }: any) {
   const latestElapsedSecRef = useRef(0)
   const latestCameraAgeRef = useRef(0)
   const pollFailCountRef = useRef(0)
+  const fastPollUntilRef = useRef(0)
+  const triggerPollNowRef = useRef<(() => void) | null>(null)
   const optimisticInFlightRef = useRef(0)
   const settingsSeqRef = useRef(0)
   const pauseSeqRef = useRef(0)
@@ -258,73 +260,121 @@ export default function DeskScreen({ navigation }: any) {
     }
   }, [session?.session_id, session?.ended, session?.paused])
 
-  // 2.5 秒轻量状态轮询（带 inFlight 防并发重叠 + 断网波动感知 + 可见字段比对）
+  // 自适应轻量状态轮询：正常 2.5s，远程快门/变焦后进入 700ms 快刷突发期（最多 6s），后台自动休眠、切回前台 0ms 立即刷新
   useEffect(() => {
     if (!session?.session_id || session.ended) {
       pollFailCountRef.current = 0
+      fastPollUntilRef.current = 0
+      triggerPollNowRef.current = null
       setNetDegraded(false)
       return
     }
     const sid = session.session_id
     let inFlight = false
     let cancelled = false
-    const timer = setInterval(() => {
-      if (inFlight || optimisticInFlightRef.current > 0) return
+    let appActive = AppState.currentState === 'active'
+    let timerId: ReturnType<typeof setTimeout> | null = null
+
+    const scheduleNext = (delayMs?: number) => {
+      if (cancelled) return
+      if (timerId) {
+        clearTimeout(timerId)
+        timerId = null
+      }
+      if (!appActive) return
+      const isBurst = Date.now() < fastPollUntilRef.current
+      const wait = delayMs !== undefined ? delayMs : isBurst ? 700 : 2500
+      timerId = setTimeout(() => {
+        void runPoll()
+      }, wait)
+    }
+
+    const runPoll = async () => {
+      if (cancelled || !appActive) return
+      if (inFlight || optimisticInFlightRef.current > 0) {
+        scheduleNext()
+        return
+      }
       inFlight = true
-      void api
-        .getDeskSession(sid)
-        .then((next) => {
-          if (cancelled) return
-          pollFailCountRef.current = 0
-          setNetDegraded((prev) => (prev ? false : prev))
-          if (optimisticInFlightRef.current > 0) return
-          confirmedSettingsRef.current = next.camera_settings ?? confirmedSettingsRef.current
-          confirmedPausedRef.current = next.paused
-          latestElapsedSecRef.current = next.problem?.elapsed_sec ?? 0
-          latestCameraAgeRef.current = next.camera_last_seen_age_sec ?? 0
-          setSession((prev) => {
-            if (prev && !prev.camera_connected && next.camera_connected) {
-              showToastNotice('✓ iPhone 观察眼已连接', 3000)
-              void api.listDeskTrustedCameras().then(setTrustedCameras).catch(() => {})
-            }
-            if (
-              prev?.problem &&
-              next.problem &&
-              !prev.problem.has_clean_frame &&
-              next.problem.has_clean_frame
-            ) {
-              showToastNotice('✓ 头顶 iPhone 已定格干净原题，正在后台识题预解', 3000)
-            }
-            if (isDeskSessionVisuallyEqual(prev, next, showClockRef.current)) {
-              return prev
-            }
-            return next
-          })
-          const nextRev = next.problem?.draft_revision || 0
-          if (nextRev > lastDraftRevRef.current) {
-            lastDraftRevRef.current = nextRev
-            lastDraftSyncedAtRef.current = Date.now()
-            if (Date.now() - hintShownAtRef.current >= 12000) {
-              setActiveHint(null)
-              setShowCleanOverlay(false)
-              setShowCorrection(false)
-            }
+      try {
+        const next = await api.getDeskSession(sid)
+        if (cancelled) return
+        pollFailCountRef.current = 0
+        setNetDegraded((prev) => (prev ? false : prev))
+        if (optimisticInFlightRef.current > 0) return
+        confirmedSettingsRef.current = next.camera_settings ?? confirmedSettingsRef.current
+        confirmedPausedRef.current = next.paused
+        latestElapsedSecRef.current = next.problem?.elapsed_sec ?? 0
+        latestCameraAgeRef.current = next.camera_last_seen_age_sec ?? 0
+        setSession((prev) => {
+          // 远程取景/原题/草稿一有新帧落盘，立刻结束快刷突发期，回归 2.5s 省电节拍
+          if (
+            prev &&
+            ((next.preview_revision ?? 0) > (prev.preview_revision ?? 0) ||
+              (next.problem?.clean_revision ?? 0) > (prev.problem?.clean_revision ?? 0) ||
+              (next.problem?.draft_revision ?? 0) > (prev.problem?.draft_revision ?? 0))
+          ) {
+            fastPollUntilRef.current = 0
           }
-        })
-        .catch(() => {
-          if (cancelled) return
-          pollFailCountRef.current += 1
-          if (pollFailCountRef.current >= 2) {
-            setNetDegraded(true)
+          if (prev && !prev.camera_connected && next.camera_connected) {
+            showToastNotice('✓ iPhone 观察眼已连接', 3000)
+            void api.listDeskTrustedCameras().then(setTrustedCameras).catch(() => {})
           }
+          if (
+            prev?.problem &&
+            next.problem &&
+            !prev.problem.has_clean_frame &&
+            next.problem.has_clean_frame
+          ) {
+            showToastNotice('✓ 头顶 iPhone 已定格干净原题，正在后台识题预解', 3000)
+          }
+          if (isDeskSessionVisuallyEqual(prev, next, showClockRef.current)) {
+            return prev
+          }
+          return next
         })
-        .finally(() => {
-          inFlight = false
-        })
-    }, 2500)
+        const nextRev = next.problem?.draft_revision || 0
+        if (nextRev > lastDraftRevRef.current) {
+          lastDraftRevRef.current = nextRev
+          lastDraftSyncedAtRef.current = Date.now()
+          if (Date.now() - hintShownAtRef.current >= 12000) {
+            setActiveHint(null)
+            setShowCleanOverlay(false)
+            setShowCorrection(false)
+          }
+        }
+      } catch {
+        if (cancelled) return
+        pollFailCountRef.current += 1
+        if (pollFailCountRef.current >= 2) {
+          setNetDegraded(true)
+        }
+      } finally {
+        inFlight = false
+        scheduleNext()
+      }
+    }
+
+    triggerPollNowRef.current = () => {
+      scheduleNext(700)
+    }
+
+    const appSub = AppState.addEventListener('change', (nextState: AppStateStatus) => {
+      appActive = nextState === 'active'
+      if (appActive) {
+        scheduleNext(50)
+      } else if (timerId) {
+        clearTimeout(timerId)
+        timerId = null
+      }
+    })
+
+    scheduleNext(2500)
     return () => {
       cancelled = true
-      clearInterval(timer)
+      triggerPollNowRef.current = null
+      appSub.remove()
+      if (timerId) clearTimeout(timerId)
     }
   }, [session?.session_id, session?.ended, showToastNotice])
 
@@ -414,18 +464,19 @@ export default function DeskScreen({ navigation }: any) {
     )
   }, [session?.session_id, session?.has_preview_frame, session?.preview_revision, authToken])
 
+  // 仅在 clean_revision 变化时更新原题图 URL（写草稿递增 draft_revision 时绝不重复下载原题大图）
   const cleanImgSource = useMemo(() => {
     if (!session?.session_id || !session?.problem?.has_clean_frame) return undefined
     return deskImageSource(
       session.session_id,
       'clean-frame',
-      session.problem.draft_revision,
+      session.problem.clean_revision ?? 0,
       authToken
     )
   }, [
     session?.session_id,
     session?.problem?.has_clean_frame,
-    session?.problem?.draft_revision,
+    session?.problem?.clean_revision,
     authToken,
   ])
 
@@ -569,6 +620,9 @@ export default function DeskScreen({ navigation }: any) {
     setRemoteShutterBusy(true)
     try {
       await api.sendDeskCameraCommand(session.session_id, action)
+      // 触发 6 秒 700ms 快刷突发期，缩短头顶相机出图回显延迟
+      fastPollUntilRef.current = Date.now() + 6000
+      triggerPollNowRef.current?.()
       showToastNotice(
         action === 'capture_clean'
           ? '已通知头顶 iPhone 拍摄干净原题，请移开手静止约 2 秒…'
@@ -621,6 +675,8 @@ export default function DeskScreen({ navigation }: any) {
         setSession(st)
       }
       if (triggerPreview) {
+        fastPollUntilRef.current = Date.now() + 6000
+        triggerPollNowRef.current?.()
         showToastNotice('已调整头顶 iPhone 构图，约 2 秒后刷新取景图…', 2800)
       }
     } catch (e: any) {

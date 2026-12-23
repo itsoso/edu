@@ -350,9 +350,13 @@ describe('iPad Pro 性能防卡顿：单 Path 二维码与轮询去重', () => {
     const probB = makeDeskSession({
       problem: { ...probA.problem!, elapsed_sec: 33 },
     })
-    // 隐藏用时（includeElapsed=false）时不触发整页重渲染；展开用时时触发更新
+    // 隐藏用时（includeElapsed=false）时不触发整页重渲染；展开用时或 clean_revision 变化时触发更新
     expect(isDeskSessionVisuallyEqual(probA, probB, false)).toBe(true)
     expect(isDeskSessionVisuallyEqual(probA, probB, true)).toBe(false)
+    const probCleanCrop = makeDeskSession({
+      problem: { ...probA.problem!, clean_revision: 2 },
+    })
+    expect(isDeskSessionVisuallyEqual(probA, probCleanCrop, false)).toBe(false)
   })
 })
 
