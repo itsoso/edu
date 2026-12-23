@@ -28,6 +28,25 @@ from llm import LLMError, _parse_json_loose
 
 logger = logging.getLogger(__name__)
 
+
+def _coerce_json_object(raw_text: str) -> dict[str, Any] | None:
+    """容错解析模型 JSON 对象，兼容部分网关在 enable_thinking=False 时外包单元素数组."""
+    parsed = _parse_json_loose(raw_text)
+    if isinstance(parsed, dict):
+        return parsed
+    if isinstance(parsed, list) and len(parsed) == 1 and isinstance(parsed[0], dict):
+        inner = parsed[0]
+        # 兼容极少数网关返回 [{"role": "assistant", "content": "{...}"}]
+        if (
+            set(inner.keys()) <= {"role", "content"}
+            and isinstance(inner.get("content"), str)
+        ):
+            nested = _parse_json_loose(inner["content"])
+            if isinstance(nested, dict):
+                return nested
+        return inner
+    return None
+
 ENV_FILE = Path(__file__).parent / "data" / ".env"
 load_dotenv(ENV_FILE, override=False)
 
@@ -789,7 +808,7 @@ class DeskSolverClient:
                 api_key=self.fallback_api_key,
                 **extra_kw,
             )
-            parsed_fb = _parse_json_loose(raw_fb)
+            parsed_fb = _coerce_json_object(raw_fb)
             if not isinstance(parsed_fb, dict):
                 raise LLMError("solver_non_object_json")
             self._tls.used_fallback = True
@@ -806,7 +825,7 @@ class DeskSolverClient:
                     max_tokens,
                     **extra_kw,
                 )
-            parsed = _parse_json_loose(raw_text)
+            parsed = _coerce_json_object(raw_text)
             if not isinstance(parsed, dict):
                 raise LLMError("solver_non_object_json")
             return parsed
@@ -829,7 +848,7 @@ class DeskSolverClient:
                 api_key=self.fallback_api_key,
                 **extra_kw,
             )
-            parsed_fb = _parse_json_loose(raw_fb)
+            parsed_fb = _coerce_json_object(raw_fb)
             if not isinstance(parsed_fb, dict):
                 raise LLMError("solver_non_object_json")
             self._tls.used_fallback = True
@@ -875,7 +894,8 @@ class DeskSolverClient:
             return resp.json()
 
         try:
-            data = _post(True, True, True)
+            # 阿里 Token Plan Qwen 在同时传 response_format=json_object 与 enable_thinking=False 时偶发外包数组，关闭思考时省略 json_object
+            data = _post(not send_no_think, True, True)
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 400:
                 # 部分代理网关或推理模型不支持 response_format / 自定义 temperature / enable_thinking, 降级重试一次

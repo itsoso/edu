@@ -1438,6 +1438,18 @@ def test_clean_revision_decoupled_from_draft_uploads_and_fast_hint_no_think(clie
     solver.generate_hint({"problem_text": "AB=AC"}, {"internal_solution": "..."}, {"stage": "stuck"}, 1, [])
     assert "enable_thinking" not in seen_payloads[0]
     assert seen_payloads[1].get("enable_thinking") is False
+    assert "response_format" not in seen_payloads[1]
+
+    # 兼容网关偶发返回单元素数组包装 JSON
+    from desk_models import _coerce_json_object
+
+    assert _coerce_json_object('[{"action": "ask_question", "question": "试试高？"}]') == {
+        "action": "ask_question",
+        "question": "试试高？",
+    }
+    assert _coerce_json_object(
+        '[{"role": "assistant", "content": "{\\"safe\\": true, \\"reason\\": \\"ok\\"}"}]'
+    ) == {"safe": True, "reason": "ok"}
 
 
 
