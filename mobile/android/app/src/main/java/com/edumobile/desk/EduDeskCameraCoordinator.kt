@@ -258,7 +258,7 @@ object EduDeskCameraCoordinator {
     atomicQrScan.set(false)
     atomicPaused.set(true)
     atomicRunning.set(false)
-    pendingLiveRequest.getAndSet(null)?.onError("camera_stopped", "Camera stopped")
+    pendingLiveRequest.getAndSet(null)?.onError?.invoke("camera_stopped", "Camera stopped")
     unregisterThermalListener()
     resetDiffState()
     sweepTempFrames(appContext, removeAll = true)
