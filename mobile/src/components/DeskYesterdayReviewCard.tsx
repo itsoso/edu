@@ -77,7 +77,15 @@ const DeskYesterdayReviewCard = React.memo(function DeskYesterdayReviewCard({
             return (
               <View key={item.id} style={styles.row}>
                 <View style={styles.metaRow}>
-                  <Text style={styles.label}>{item.problem_label}</Text>
+                  <Text style={styles.label}>
+                    {item.subject === '科学' ? '🔬 ' : ''}
+                    {item.problem_label}
+                  </Text>
+                  {item.subject === '科学' ? (
+                    <View style={styles.chip}>
+                      <Text style={styles.chipText}>科学</Text>
+                    </View>
+                  ) : null}
                   {item.topic_tag ? (
                     <View style={styles.chip}>
                       <Text style={styles.chipText}>{item.topic_tag}</Text>

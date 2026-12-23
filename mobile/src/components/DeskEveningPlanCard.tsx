@@ -1,23 +1,25 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import type {
   DeskEveningPacing,
   DeskEveningPlan,
   DeskEveningPlanItem,
+  DeskSubject,
 } from '../lib/api'
 
 const TARGET_TIMES = ['21:30', '22:00', '22:30', '23:00'] as const
 const EST_PRESETS = [10, 15, 25] as const
 
 const DEFAULT_TEMPLATE_ITEMS: DeskEveningPlanItem[] = [
-  { id: 'tpl_base', title: '常规基础作业 / 巩固题', kind: 'base', est_min: 25, status: 'pending' },
-  { id: 'tpl_hard1', title: '数学压轴 / 综合难题 ①', kind: 'hard', est_min: 12, status: 'pending' },
-  { id: 'tpl_hard2', title: '数学压轴 / 综合难题 ②', kind: 'hard', est_min: 12, status: 'pending' },
+  { id: 'tpl_base', title: '常规基础作业 / 巩固题', kind: 'base', subject: '数学', est_min: 25, status: 'pending' },
+  { id: 'tpl_hard1', title: '数学压轴 / 几何综合难题', kind: 'hard', subject: '数学', est_min: 12, status: 'pending' },
+  { id: 'tpl_hard2', title: '科学力电 / 化学综合难题', kind: 'hard', subject: '科学', est_min: 12, status: 'pending' },
 ]
 
 type Props = {
   plan: DeskEveningPlan | null
   pacing: DeskEveningPacing | null
+  defaultSubject?: DeskSubject
   busy?: boolean
   photoBusy?: boolean
   sheetBusy?: boolean
@@ -51,6 +53,7 @@ const KIND_LABEL: Record<DeskEveningPlanItem['kind'], string> = {
 const DeskEveningPlanCard = React.memo(function DeskEveningPlanCard({
   plan,
   pacing,
+  defaultSubject = '数学',
   busy = false,
   photoBusy = false,
   sheetBusy = false,
@@ -67,7 +70,12 @@ const DeskEveningPlanCard = React.memo(function DeskEveningPlanCard({
   const [collapsed, setCollapsed] = useState(false)
   const [draftTitle, setDraftTitle] = useState('')
   const [draftKind, setDraftKind] = useState<'base' | 'hard'>('hard')
+  const [draftSubject, setDraftSubject] = useState<DeskSubject>(defaultSubject)
   const [draftMin, setDraftMin] = useState<number>(15)
+
+  useEffect(() => {
+    setDraftSubject(defaultSubject)
+  }, [defaultSubject])
 
   const targetTime = plan?.target_finish_time || pacing?.target_finish_time || '22:30'
   const items = plan?.items || []
@@ -116,6 +124,7 @@ const DeskEveningPlanCard = React.memo(function DeskEveningPlanCard({
       id: `it_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       title: clean.slice(0, 48),
       kind: draftKind,
+      subject: draftSubject,
       est_min: draftMin,
       status: 'pending',
     }
@@ -302,6 +311,7 @@ const DeskEveningPlanCard = React.memo(function DeskEveningPlanCard({
                         ]}
                         numberOfLines={1}
                       >
+                        {item.subject === '科学' ? '🔬 ' : ''}
                         {item.title}
                       </Text>
                       <View style={styles.itemMetaRow}>
@@ -374,6 +384,18 @@ const DeskEveningPlanCard = React.memo(function DeskEveningPlanCard({
               style={styles.addInput}
             />
             <View style={styles.addControls}>
+              <Pressable
+                onPress={() => setDraftSubject((s) => (s === '数学' ? '科学' : '数学'))}
+                style={({ pressed }) => [
+                  styles.kindToggle,
+                  draftSubject === '科学' && styles.kindToggleScience,
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text style={styles.kindToggleText}>
+                  {draftSubject === '科学' ? '🔬 科学' : '📐 数学'}
+                </Text>
+              </Pressable>
               <Pressable
                 onPress={() => setDraftKind((k) => (k === 'base' ? 'hard' : 'base'))}
                 style={({ pressed }) => [
@@ -763,6 +785,10 @@ const styles = StyleSheet.create({
   kindToggleHard: {
     borderColor: '#b47a1f',
     backgroundColor: '#3f2c12',
+  },
+  kindToggleScience: {
+    borderColor: '#3d8f7d',
+    backgroundColor: '#133d38',
   },
   kindToggleText: {
     color: '#e5f5ec',

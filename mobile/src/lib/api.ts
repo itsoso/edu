@@ -2082,6 +2082,7 @@ export type DeskConfig = {
 export type DeskYesterdayReviewItem = {
   id: number
   study_date: string
+  subject?: DeskSubject
   problem_label: string
   topic_tag: string | null
   duration_sec: number
@@ -2425,6 +2426,7 @@ export type DeskEveningPlanItem = {
   id: string
   title: string
   kind: 'base' | 'hard' | 'redo'
+  subject?: DeskSubject
   est_min: number
   status: 'pending' | 'done' | 'parked'
   actual_sec?: number | null

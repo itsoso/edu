@@ -61,6 +61,41 @@ export function mathTextToSpeech(raw: string): string {
   s = s.replace(/\\sqrt\s*\[3\]\s*\{([^{}]+)\}/g, '三次根号$1')
   s = s.replace(/\\sqrt\s*\{([^{}]+)\}/g, '根号$1')
   s = s.replace(/\\sqrt\s*([a-zA-Z0-9])/g, '根号$1')
+  // 常见物理/化学科学符号与单位（初三浙教版科学高频公式，长式优先 + 边界锚定防子串误吞）
+  const scienceReplacements: [RegExp, string][] = [
+    [/kW\s*[·⋅*]\s*h/gi, '千瓦时'],
+    [/kg\s*\/\s*m\s*(?:\^?3|³)/gi, '千克每立方米'],
+    [/g\s*\/\s*cm\s*(?:\^?3|³)/gi, '克每立方厘米'],
+    [/m\s*\/\s*s\s*(?:\^?2|²)/gi, '米每二次方秒'],
+    [/m\s*\/\s*s(?![a-zA-Z0-9₀-₉²³^])/gi, '米每秒'],
+    [/km\s*\/\s*h(?![a-zA-Z0-9])/gi, '千米每小时'],
+    [/℃|\\circ\s*C/g, '摄氏度'],
+    [/\\Omega(?![a-zA-Z])|Ω/g, '欧姆'],
+    [/\\rho(?![a-zA-Z])|ρ/g, '密度'],
+    [/\\eta(?![a-zA-Z])|η/g, '效率'],
+    [/\\Delta(?![a-zA-Z])|Δ/g, '变化量'],
+    [/H[₂2]O[₂2](?![a-zA-Z0-9₀-₉])/g, '过氧化氢'],
+    [/H[₂2]SO[₄4](?![a-zA-Z0-9₀-₉])/g, '硫酸'],
+    [/Na[₂2]CO[₃3](?![a-zA-Z0-9₀-₉])/g, '碳酸钠'],
+    [/CaCO[₃3](?![a-zA-Z0-9₀-₉])/g, '碳酸钙'],
+    [/Ca\(OH\)[₂2](?![a-zA-Z0-9₀-₉])/g, '氢氧化钙'],
+    [/Cu\(OH\)[₂2](?![a-zA-Z0-9₀-₉])/g, '氢氧化铜'],
+    [/Fe\(OH\)[₃3](?![a-zA-Z0-9₀-₉])/g, '氢氧化铁'],
+    [/CuSO[₄4](?![a-zA-Z0-9₀-₉])/g, '硫酸铜'],
+    [/Fe[₂2]O[₃3](?![a-zA-Z0-9₀-₉])/g, '氧化铁'],
+    [/NaOH(?![a-zA-Z0-9₀-₉])/g, '氢氧化钠'],
+    [/NaCl(?![a-zA-Z0-9₀-₉])/g, '氯化钠'],
+    [/HCl(?![a-zA-Z0-9₀-₉])/g, '盐酸'],
+    [/CO[₂2](?![a-zA-Z0-9₀-₉])/g, '二氧化碳'],
+    [/H[₂2]O(?![a-zA-Z0-9₀-₉])/g, '水'],
+    [/O[₂2](?![a-zA-Z0-9₀-₉])/g, '氧气'],
+    [/H[₂2](?![a-zA-Z0-9₀-₉])/g, '氢气'],
+    [/↑/g, '气体'],
+    [/↓/g, '沉淀'],
+  ]
+  for (const [pat, rep] of scienceReplacements) {
+    s = s.replace(pat, rep)
+  }
   // 常见几何与代数符号
   const replacements: [RegExp, string][] = [
     [/\\triangle(?![a-zA-Z])/g, '三角形'],
@@ -110,13 +145,15 @@ export function mathTextToSpeech(raw: string): string {
 
 export type ParsedVoiceCommand = {
   matched: boolean
-  intent: 'hint' | 'misread' | 'pause' | 'none'
+  intent: 'hint' | 'verify' | 'misread' | 'pause' | 'none'
   studentNote: string
 }
 
 const WAKE_PHRASES = [
   '下一笔',
   '下1笔',
+  '帮我核对一下',
+  '帮我核对',
   '帮我看一下',
   '帮我看下',
   '帮我看看',
@@ -128,10 +165,23 @@ const WAKE_PHRASES = [
   '推不动',
   '卡住了',
   '核对一下',
+  '核对解答',
+  '算对了吗',
+  '写对了吗',
 ] as const
 
 const MISREAD_PATTERNS = [/看错了/, /识别错了/, /认错了/, /读错了/]
 const PAUSE_PATTERNS = [/暂停一下/, /先暂停/, /停一下/]
+const VERIFY_PATTERNS = [
+  /核对/,
+  /检查一下/,
+  /帮我检查/,
+  /算对了吗/,
+  /写对了吗/,
+  /对不对/,
+  /做对了吗/,
+  /答案对不对/,
+]
 
 /**
  * 解析孩子的轻声口述：
@@ -176,6 +226,9 @@ export function parseVoiceCommand(
   }
   if (PAUSE_PATTERNS.some((p) => p.test(body) || p.test(cleaned))) {
     return { matched: true, intent: 'pause', studentNote: '' }
+  }
+  if (VERIFY_PATTERNS.some((p) => p.test(body) || p.test(cleaned))) {
+    return { matched: true, intent: 'verify', studentNote: body.slice(0, 80) }
   }
 
   return {

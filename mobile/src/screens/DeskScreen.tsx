@@ -49,7 +49,6 @@ import {
   DeskSleepGuardHour,
   expandBoxToProblemCrop,
   isDeskSessionVisuallyEqual,
-  isValidBbox,
   loadDeskPacingPrefs,
   saveDeskPacingPrefs,
 } from '../lib/deskPacing'
@@ -78,6 +77,7 @@ import DeskMicroBoardCard from '../components/DeskMicroBoardCard'
 import DeskParentWeeklyCard from '../components/DeskParentWeeklyCard'
 import DeskParkModal, { DeskParkSubmitPayload } from '../components/DeskParkModal'
 import DeskSheetMapModal from '../components/DeskSheetMapModal'
+import DeskSplitRailPanel from '../components/DeskSplitRailPanel'
 import DeskStartCard from '../components/DeskStartCard'
 import DeskVerifyBanner from '../components/DeskVerifyBanner'
 import DeskYesterdayReviewCard from '../components/DeskYesterdayReviewCard'
@@ -172,9 +172,6 @@ export default function DeskScreen({ navigation, route }: any) {
   const [showMidCalibration, setShowMidCalibration] = useState(false)
   const [showSplitRail, setShowSplitRail] = useState(true)
   const [railTab, setRailTab] = useState<'clean' | 'draft' | 'preview' | 'extract'>('clean')
-  const [railImgSize, setRailImgSize] = useState({ width: 0, height: 0 })
-  const [cleanNaturalSize, setCleanNaturalSize] = useState({ width: 0, height: 0 })
-  const [draftNaturalSize, setDraftNaturalSize] = useState({ width: 0, height: 0 })
   const [railFocusBox, setRailFocusBox] = useState<FocusBox | null>(null)
   const [subQuestionFocus, setSubQuestionFocus] = useState<SubQuestionTag>('')
   const [remoteShutterBusy, setRemoteShutterBusy] = useState(false)
@@ -1356,10 +1353,11 @@ export default function DeskScreen({ navigation, route }: any) {
             default_subject: pacingPrefsRef.current.defaultSubject,
           })
         }
+        const effectiveItemSub = item.subject || pacingPrefsRef.current.defaultSubject
         const base = buildDeskStartProblemPayload(
           pacingPrefsRef.current.rhythmKey,
           item.title,
-          pacingPrefsRef.current.defaultSubject
+          effectiveItemSub
         )
         const pacingNow = eveningPacingRef.current
         const rawLate =
@@ -1379,6 +1377,7 @@ export default function DeskScreen({ navigation, route }: any) {
             preset: base.preset,
             early_min: earlyMin,
             late_min: lateMin,
+            subject: effectiveItemSub,
           })
           st = selected.state
           setRailTab('clean')
@@ -1722,13 +1721,17 @@ export default function DeskScreen({ navigation, route }: any) {
     void handleRemoteCameraCapture('capture_preview')
   }, [handleRemoteCameraCapture])
 
-  const handleExportWorksheetPdf = useCallback(async () => {
+  const handleExportWorksheetPdf = useCallback(async (subject?: DeskSubject | '') => {
     if (exportPdfBusyRef.current) return
     exportPdfBusyRef.current = true
     setExportingPdf(true)
     setError(null)
     try {
-      const res = await exportPrintableWorksheetPdf({ days: 14, limit: 10 })
+      const res = await exportPrintableWorksheetPdf({
+        days: 14,
+        subject: subject || undefined,
+        limit: 10,
+      })
       if (!res.ok) {
         if (res.empty) {
           showToastNotice(res.message, 3200)
@@ -1763,6 +1766,7 @@ export default function DeskScreen({ navigation, route }: any) {
       const draftStale =
         cur.problem.draft_frame_count === 0 ||
         Date.now() - lastDraftSyncedAtRef.current > 6000
+      let inlineDraftB64: string | undefined
       if (camFresh && draftStale) {
         const prevRev = cur.problem.draft_revision || 0
         try {
@@ -1784,9 +1788,27 @@ export default function DeskScreen({ navigation, route }: any) {
         } catch {
           /* fallback to existing draft frame */
         }
+      } else if (!camFresh && cur.problem.draft_frame_count === 0) {
+        // 单机模式尚未同步草稿：直接唤起 iPad 后置相机拍下完整解答并原地核对
+        const cap = await launchCamera({
+          mediaType: 'photo',
+          cameraType: 'back',
+          includeBase64: true,
+          maxWidth: 1400,
+          maxHeight: 1400,
+          quality: 0.8,
+        })
+        if (cap.didCancel) return
+        const b64 = cap.assets?.[0]?.base64
+        if (b64) {
+          inlineDraftB64 = `data:image/jpeg;base64,${b64}`
+        }
       }
       if (sessionRef.current?.problem?.problem_id !== probId) return
-      const res = await api.verifyDeskSolution(sid, {})
+      const res = await api.verifyDeskSolution(
+        sid,
+        inlineDraftB64 ? { draft_image_b64: inlineDraftB64 } : {}
+      )
       if (sessionRef.current?.problem?.problem_id !== probId) return
       const vObj: DeskVerificationResult = {
         verdict: res.verdict,
@@ -1881,9 +1903,12 @@ export default function DeskScreen({ navigation, route }: any) {
     },
     [handleGenerateWeekendDrill]
   )
-  const handleExportWorksheetPdfVoid = useCallback(() => {
-    void handleExportWorksheetPdf()
-  }, [handleExportWorksheetPdf])
+  const handleExportWorksheetPdfVoid = useCallback(
+    (subject?: DeskSubject | '') => {
+      void handleExportWorksheetPdf(subject)
+    },
+    [handleExportWorksheetPdf]
+  )
   const handleCloseDrillModal = useCallback(() => setDrillModalOpen(false), [])
   const handleRedoFromDrillModal = useCallback(
     (mistakeId: number, logId: number | null) => {
@@ -2267,45 +2292,6 @@ export default function DeskScreen({ navigation, route }: any) {
     })
   }
 
-  const handleRailImgLayout = (e: LayoutChangeEvent) => {
-    const { width: w, height: h } = e.nativeEvent.layout
-    if (w > 0 && h > 0) {
-      setRailImgSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }))
-    }
-  }
-
-  // 计算 resizeMode="contain" 下图片在容器内的真实绘制矩形（按当前 Tab 独立取自然宽高，避免切栏错位）
-  const activeRailNaturalSize = railTab === 'draft' ? draftNaturalSize : cleanNaturalSize
-  const railRenderRect = useMemo(() => {
-    const bw = railImgSize.width
-    const bh = railImgSize.height
-    if (!bw || !bh) return { offX: 0, offY: 0, renderW: 0, renderH: 0 }
-    const nw = activeRailNaturalSize.width
-    const nh = activeRailNaturalSize.height
-    if (!nw || !nh) return { offX: 0, offY: 0, renderW: bw, renderH: bh }
-    const imgAspect = nw / nh
-    const boxAspect = bw / bh
-    if (imgAspect > boxAspect) {
-      const renderH = bw / imgAspect
-      return { offX: 0, offY: (bh - renderH) / 2, renderW: bw, renderH }
-    }
-    const renderW = bh * imgAspect
-    return { offX: (bw - renderW) / 2, offY: 0, renderW, renderH: bh }
-  }, [railImgSize, activeRailNaturalSize])
-
-  const handleTapRailImage = (e: any) => {
-    const { offX, offY, renderW, renderH } = railRenderRect
-    if (!renderW || !renderH) return
-    const cx = Math.max(0, Math.min(1, (e.nativeEvent.locationX - offX) / renderW))
-    const cy = Math.max(0, Math.min(1, (e.nativeEvent.locationY - offY) / renderH))
-    setRailFocusBox({
-      x1: Math.max(0, cx - 0.2),
-      y1: Math.max(0, cy - 0.14),
-      x2: Math.min(1, cx + 0.2),
-      y2: Math.min(1, cy + 0.14),
-    })
-  }
-
   const handleTransferUpdate = useCallback(
     async (logId: number, status: 'step1_ok' | 'full_ok' | 'skipped') => {
       if (transferInFlightRef.current.has(logId)) return
@@ -2401,6 +2387,13 @@ export default function DeskScreen({ navigation, route }: any) {
     if (cmd.intent === 'misread') {
       if (activeHintRef.current?.action === 'ask_question') {
         void handleMisread()
+      }
+      return
+    }
+    if (cmd.intent === 'verify') {
+      if (!verifyBusyRef.current) {
+        showToastNotice('🎙️ 收到：正在核对你的解答（不扣提示次数）…', 2600)
+        void handleVerifySolution()
       }
       return
     }
@@ -2602,6 +2595,7 @@ export default function DeskScreen({ navigation, route }: any) {
             <DeskEveningPlanCard
               plan={eveningPlan}
               pacing={eveningPacing}
+              defaultSubject={defaultSubject}
               busy={eveningPlanBusy}
               photoBusy={eveningPhotoBusy}
               sheetBusy={sheetScanBusy}
@@ -2900,6 +2894,7 @@ export default function DeskScreen({ navigation, route }: any) {
               <DeskVerifyBanner
                 verification={displayedVerification}
                 hasDraftImage={Boolean(draftImgSource)}
+                canRequestHint={hintsUsed < maxHints && !hintLoading}
                 verifying={verifyLoading}
                 finishBusy={parkBusy}
                 onInspectRegion={(region) => {
@@ -2913,6 +2908,14 @@ export default function DeskScreen({ navigation, route }: any) {
                   )
                 }}
                 onRetryVerify={() => void handleVerifySolution()}
+                onAskHint={() => {
+                  handleDismissVerification()
+                  void handleRequestHint({
+                    studentNote: displayedVerification.first_issue_line
+                      ? `刚核对提示复核「${displayedVerification.first_issue_line}」，我卡住了`
+                      : undefined,
+                  })
+                }}
                 onFinishSolved={() => void handleFinish(false)}
                 onDismiss={handleDismissVerification}
               />
@@ -3478,372 +3481,31 @@ export default function DeskScreen({ navigation, route }: any) {
             )}
           </View>
 
-            {/* 右侧常驻参考与远程机位栏（iPad Pro 横屏 / iPhone Duo 展开态专属） */}
-            {isWideSplit && showSplitRail && (
-              <View style={[styles.sidePanel, { flex: 2 }]}>
-                <View style={styles.calibHeader}>
-                  <Text style={styles.eyebrow}>点图问卡点 · 机位侧栏</Text>
-                  <View style={styles.modeBtns}>
-                    {(
-                      [
-                        ['clean', '干净原题'],
-                        ['draft', '最新草稿'],
-                        ['preview', '实时取景'],
-                        ['extract', '已识题干'],
-                      ] as const
-                    ).map(([tabKey, tabLabel]) => (
-                      <Pressable
-                        key={tabKey}
-                        onPress={() => setRailTab(tabKey)}
-                        style={({ pressed }) => [
-                          styles.miniTab,
-                          railTab === tabKey && styles.miniTabActive,
-                          pressed && styles.btnPressed,
-                        ]}
-                      >
-                        <Text style={styles.miniTabText}>{tabLabel}</Text>
-                      </Pressable>
-                    ))}
-                    {((railTab === 'clean' && cleanImgSource) ||
-                      (railTab === 'draft' && draftImgSource) ||
-                      (railTab === 'preview' && previewImgSource)) && (
-                      <Pressable
-                        onPress={() => {
-                          if (railTab === 'clean' && cleanImgSource) {
-                            openLightboxSource(
-                              cleanImgSource,
-                              '干净原题 (T0)',
-                              activeHint?.region?.label
-                                ? `已标出待核对条件：${activeHint.region.label}`
-                                : '仅核对题干与几何配图',
-                              activeHint?.region ?? null,
-                              'clean'
-                            )
-                          } else if (railTab === 'draft' && draftImgSource) {
-                            openLightboxSource(
-                              draftImgSource,
-                              '最新纸面草稿 (Tn)',
-                              effectiveDraftHighlight?.label
-                                ? `已标出草稿疑点行：${effectiveDraftHighlight.label}`
-                                : '当前已同步的纸面推演',
-                              effectiveDraftHighlight,
-                              'draft'
-                            )
-                          } else if (railTab === 'preview' && previewImgSource) {
-                            openLightboxSource(previewImgSource, '头顶 iPhone 实时取景', '远程机位构图校准图')
-                          }
-                        }}
-                        style={({ pressed }) => [styles.miniTab, pressed && styles.btnPressed]}
-                      >
-                        <Text style={styles.miniTabText}>🔍 放大</Text>
-                      </Pressable>
-                    )}
-                  </View>
-                </View>
-
-                {/* 保活侧栏图像面板（display: none 切换，iPad Pro 切 Tab 0ms 零闪烁零重新下载） */}
-                <View style={[styles.railPane, railTab !== 'clean' && styles.hiddenPane]}>
-                  {cleanImgSource ? (
-                    <Pressable
-                      onLayout={handleRailImgLayout}
-                      onPress={handleTapRailImage}
-                      style={styles.railImageBox}
-                    >
-                      <Image
-                        source={cleanImgSource}
-                        style={styles.railImage}
-                        resizeMode="contain"
-                        onLoad={(e) => {
-                          const s = e.nativeEvent?.source
-                          if (s?.width && s?.height) {
-                            setCleanNaturalSize({ width: s.width, height: s.height })
-                          }
-                        }}
-                      />
-                      {activeHint?.region &&
-                        isValidBbox(activeHint.region.bbox) &&
-                        railRenderRect.renderW > 0 && (
-                        <View
-                          pointerEvents="none"
-                          style={[
-                            styles.amberHighlightBox,
-                            {
-                              left: railRenderRect.offX + activeHint.region.bbox[0] * railRenderRect.renderW,
-                              top: railRenderRect.offY + activeHint.region.bbox[1] * railRenderRect.renderH,
-                              width: Math.max(
-                                24,
-                                (activeHint.region.bbox[2] - activeHint.region.bbox[0]) *
-                                  railRenderRect.renderW
-                              ),
-                              height: Math.max(
-                                18,
-                                (activeHint.region.bbox[3] - activeHint.region.bbox[1]) *
-                                  railRenderRect.renderH
-                              ),
-                            },
-                          ]}
-                        >
-                          {activeHint.region.label ? (
-                            <View
-                              style={[
-                                styles.railHighlightTag,
-                                railRenderRect.offY + activeHint.region.bbox[1] * railRenderRect.renderH <
-                                  24 && { top: 4 },
-                              ]}
-                            >
-                              <Text style={styles.railHighlightTagText} numberOfLines={1}>
-                                🎯 {activeHint.region.label}
-                              </Text>
-                            </View>
-                          ) : null}
-                        </View>
-                      )}
-                      {railFocusBox && railRenderRect.renderW > 0 && (
-                        <View
-                          pointerEvents="none"
-                          style={[
-                            styles.focusOverlay,
-                            {
-                              left: railRenderRect.offX + railFocusBox.x1 * railRenderRect.renderW,
-                              top: railRenderRect.offY + railFocusBox.y1 * railRenderRect.renderH,
-                              width: (railFocusBox.x2 - railFocusBox.x1) * railRenderRect.renderW,
-                              height: (railFocusBox.y2 - railFocusBox.y1) * railRenderRect.renderH,
-                            },
-                          ]}
-                        />
-                      )}
-                    </Pressable>
-                  ) : (
-                    <View style={styles.railEmptyBox}>
-                      <Text style={styles.mutedSmall}>
-                        尚未定格干净原题（T0），点击下方「远程拍原题」后将常驻在此并支持轻点标卡点。
-                      </Text>
-                    </View>
-                  )}
-                </View>
-
-                <View style={[styles.railPane, railTab !== 'draft' && styles.hiddenPane]}>
-                  {draftImgSource ? (
-                    <Pressable
-                      onLayout={handleRailImgLayout}
-                      onPress={handleTapRailImage}
-                      style={styles.railImageBox}
-                    >
-                      <Image
-                        source={draftImgSource}
-                        style={styles.railImage}
-                        resizeMode="contain"
-                        onLoad={(e) => {
-                          const s = e.nativeEvent?.source
-                          if (s?.width && s?.height) {
-                            setDraftNaturalSize({ width: s.width, height: s.height })
-                          }
-                        }}
-                      />
-                      {effectiveDraftHighlight &&
-                        isValidBbox(effectiveDraftHighlight.bbox) &&
-                        railRenderRect.renderW > 0 && (
-                        <View
-                          pointerEvents="none"
-                          style={[
-                            styles.draftHighlightBox,
-                            {
-                              left:
-                                railRenderRect.offX +
-                                effectiveDraftHighlight.bbox[0] * railRenderRect.renderW,
-                              top:
-                                railRenderRect.offY +
-                                effectiveDraftHighlight.bbox[1] * railRenderRect.renderH,
-                              width: Math.max(
-                                24,
-                                (effectiveDraftHighlight.bbox[2] - effectiveDraftHighlight.bbox[0]) *
-                                  railRenderRect.renderW
-                              ),
-                              height: Math.max(
-                                18,
-                                (effectiveDraftHighlight.bbox[3] - effectiveDraftHighlight.bbox[1]) *
-                                  railRenderRect.renderH
-                              ),
-                            },
-                          ]}
-                        >
-                          {effectiveDraftHighlight.label ? (
-                            <View
-                              style={[
-                                styles.railHighlightTag,
-                                styles.railHighlightTagDraft,
-                                railRenderRect.offY +
-                                  effectiveDraftHighlight.bbox[1] * railRenderRect.renderH <
-                                  24 && { top: 4 },
-                              ]}
-                            >
-                              <Text style={styles.railHighlightTagText} numberOfLines={1}>
-                                🎯 {effectiveDraftHighlight.label}
-                              </Text>
-                            </View>
-                          ) : null}
-                        </View>
-                      )}
-                      {railFocusBox && railRenderRect.renderW > 0 && (
-                        <View
-                          pointerEvents="none"
-                          style={[
-                            styles.focusOverlay,
-                            {
-                              left: railRenderRect.offX + railFocusBox.x1 * railRenderRect.renderW,
-                              top: railRenderRect.offY + railFocusBox.y1 * railRenderRect.renderH,
-                              width: (railFocusBox.x2 - railFocusBox.x1) * railRenderRect.renderW,
-                              height: (railFocusBox.y2 - railFocusBox.y1) * railRenderRect.renderH,
-                            },
-                          ]}
-                        />
-                      )}
-                    </Pressable>
-                  ) : (
-                    <View style={styles.railEmptyBox}>
-                      <Text style={styles.mutedSmall}>
-                        落笔停顿 2 秒或点「远程同步草稿」后将显示最新草稿，支持用手指/Apple Pencil 点哪里问哪里。
-                      </Text>
-                    </View>
-                  )}
-                </View>
-
-                {(railTab === 'clean' || railTab === 'draft') && (
-                  <View style={styles.zoomRow}>
-                    {railFocusBox ? (
-                      <>
-                        {railTab === 'clean' && problem.has_clean_frame && (
-                          <Pressable
-                            disabled={cropBusy}
-                            onPress={() => void handleCropCleanProblem()}
-                            style={({ pressed }) => [
-                              styles.secondaryBtn,
-                              cropBusy && { opacity: 0.5 },
-                              pressed && styles.btnPressed,
-                            ]}
-                          >
-                            <Text style={styles.secondaryBtnText}>
-                              {cropBusy ? '裁剪重识中…' : '✂️ 裁出单题重识'}
-                            </Text>
-                          </Pressable>
-                        )}
-                        {hintsUsed < maxHints && (
-                          <Pressable
-                            disabled={hintLoading}
-                            onPress={() => void handleRequestHint({ focusRegion: railFocusBox })}
-                            style={({ pressed }) => [
-                              styles.primarySmallBtn,
-                              hintLoading && { opacity: 0.5 },
-                              pressed && styles.btnPressed,
-                            ]}
-                          >
-                            <Text style={styles.primarySmallBtnText}>📍 针对标出位置给提示</Text>
-                          </Pressable>
-                        )}
-                        <Pressable
-                          onPress={() => setRailFocusBox(null)}
-                          style={({ pressed }) => [styles.outlineChip, pressed && styles.btnPressed]}
-                        >
-                          <Text style={styles.outlineChipText}>清除标点</Text>
-                        </Pressable>
-                      </>
-                    ) : (
-                      <Text style={styles.mutedSmall}>
-                        {railTab === 'clean'
-                          ? '💡 一页多题？轻点目标题目可「裁出单题重识」，或直接针对标点提问'
-                          : '💡 用手指或 Apple Pencil 轻点图上卡壳处，即可点哪里问哪里'}
-                      </Text>
-                    )}
-                  </View>
-                )}
-
-                <View style={[styles.railPane, railTab !== 'preview' && styles.hiddenPane]}>
-                  {previewImgSource ? (
-                    <View style={styles.railImageBox}>
-                      <Image
-                        source={previewImgSource}
-                        style={styles.railImage}
-                        resizeMode="contain"
-                      />
-                    </View>
-                  ) : (
-                    <View style={styles.railEmptyBox}>
-                      <Text style={styles.mutedSmall}>
-                        点下方「🔭 看一眼取景」实时检查头顶 iPhone 画面构图（零 AI 费用）。
-                      </Text>
-                    </View>
-                  )}
-                </View>
-
-                <View style={[styles.extractDrawer, railTab !== 'extract' && styles.hiddenPane]}>
-                  {problem.problem_extract?.problem_text ? (
-                    <MathText
-                      text={problem.problem_extract.problem_text}
-                      style={{ fontSize: 15, color: '#ecf4ee', lineHeight: 22 }}
-                    />
-                  ) : (
-                    <Text style={styles.mutedSmall}>定格原题后，此处将显示不剧透的已识别题干供核对。</Text>
-                  )}
-                </View>
-
-                {session?.camera_connected && !session?.paused && (
-                  <View style={styles.calibControls}>
-                    <View style={styles.zoomRow}>
-                      <Pressable
-                        disabled={remoteShutterBusy}
-                        onPress={() => {
-                          setRailTab('preview')
-                          void handleRemoteCameraCapture('capture_preview')
-                        }}
-                        style={[styles.primarySmallBtn, remoteShutterBusy && { opacity: 0.5 }]}
-                      >
-                        <Text style={styles.primarySmallBtnText}>🔭 看一眼取景</Text>
-                      </Pressable>
-                      {([1, 1.5, 2] as const).map((z) => {
-                        const active = (session.camera_settings?.zoom ?? 1) === z
-                        return (
-                          <Pressable
-                            key={z}
-                            onPress={() => void handleUpdateCameraSettings({ zoom: z }, true)}
-                            style={[styles.zoomChip, active && styles.zoomChipActive]}
-                          >
-                            <Text style={[styles.zoomChipText, active && styles.zoomChipTextActive]}>
-                              {z}×
-                            </Text>
-                          </Pressable>
-                        )
-                      })}
-                    </View>
-                    <View style={styles.zoomRow}>
-                      <Pressable
-                        onPress={() => {
-                          const cur = session.camera_settings?.rotation ?? 0
-                          const next = (((cur + 90) % 360) as 0 | 90 | 180 | 270)
-                          void handleUpdateCameraSettings({ rotation: next }, true)
-                        }}
-                        style={styles.outlineChip}
-                      >
-                        <Text style={styles.outlineChipText}>
-                          🔄 旋转 90° ({session.camera_settings?.rotation ?? 0}°)
-                        </Text>
-                      </Pressable>
-                      <Pressable
-                        onPress={() =>
-                          void handleUpdateCameraSettings(
-                            { dim_screen: !session.camera_settings?.dim_screen },
-                            false
-                          )
-                        }
-                        style={styles.outlineChip}
-                      >
-                        <Text style={styles.outlineChipText}>
-                          {session.camera_settings?.dim_screen ? '☀️ 亮起手机屏' : '🌙 熄暗手机屏'}
-                        </Text>
-                      </Pressable>
-                    </View>
-                  </View>
-                )}
-              </View>
+            {/* 右侧常驻参考与远程机位栏（iPad Pro 横屏 / iPhone Duo 展开态专属，React.memo 隔离渲染） */}
+            {isWideSplit && showSplitRail && session && (
+              <DeskSplitRailPanel
+                problem={problem}
+                session={session}
+                railTab={railTab}
+                cleanImgSource={cleanImgSource}
+                draftImgSource={draftImgSource}
+                previewImgSource={previewImgSource}
+                cleanHighlight={activeHint?.region ?? null}
+                draftHighlight={effectiveDraftHighlight}
+                railFocusBox={railFocusBox}
+                cropBusy={cropBusy}
+                hintLoading={hintLoading}
+                remoteShutterBusy={remoteShutterBusy}
+                hintsUsed={hintsUsed}
+                maxHints={maxHints}
+                onChangeRailTab={setRailTab}
+                onChangeRailFocusBox={setRailFocusBox}
+                onOpenLightbox={openLightboxSource}
+                onCropCleanProblem={() => void handleCropCleanProblem()}
+                onRequestFocusedHint={(box) => void handleRequestHint({ focusRegion: box })}
+                onCapturePreview={handleCapturePreviewFromPanel}
+                onUpdateCameraSettings={handleUpdateCameraSettingsVoid}
+              />
             )}
           </View>
         )}
@@ -3876,6 +3538,7 @@ export default function DeskScreen({ navigation, route }: any) {
       {/* 体面止损弹窗（独立持有输入状态，打字不重绘整页） */}
       <DeskParkModal
         visible={showParkModal}
+        subject={problem?.subject ?? defaultSubject}
         busy={parkBusy}
         onClose={handleCloseParkModal}
         onSubmit={handleSubmitParkModal}
@@ -4064,35 +3727,6 @@ const styles = StyleSheet.create({
   sceneGridRow: { flexDirection: 'row', alignItems: 'flex-start' },
   activeSplitGrid: { gap: 16 },
   activeSplitGridRow: { flexDirection: 'row', alignItems: 'stretch' },
-  railImageBox: {
-    width: '100%',
-    height: 260,
-    borderRadius: 14,
-    overflow: 'hidden',
-    borderWidth: 1,
-    borderColor: '#2c5d51',
-    backgroundColor: 'rgba(0,0,0,0.45)',
-  },
-  railImage: { width: '100%', height: '100%' },
-  railEmptyBox: {
-    minHeight: 160,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderStyle: 'dashed',
-    borderColor: '#29564b',
-    backgroundColor: '#0e231f',
-    padding: 16,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  sidePanel: {
-    borderRadius: 24,
-    borderWidth: 1,
-    borderColor: '#21473f',
-    backgroundColor: '#102823',
-    padding: 20,
-    gap: 14,
-  },
   eyebrow: { color: '#89b5a2', fontSize: 11, letterSpacing: 1.4, fontWeight: '600' },
   input: {
     minHeight: 44,
@@ -4282,45 +3916,6 @@ const styles = StyleSheet.create({
   quietText: { color: '#a6c4b7', fontSize: 14, textAlign: 'center' },
   hintWrap: { width: '100%', maxWidth: 560, alignItems: 'center', gap: 14 },
   clarifyRow: { flexDirection: 'row', width: '100%', gap: 8, alignItems: 'center' },
-  cleanOverlayBox: {
-    width: '100%',
-    maxWidth: 420,
-    height: 210,
-    borderRadius: 14,
-    overflow: 'hidden',
-    borderWidth: 1,
-    borderColor: '#316356',
-    backgroundColor: 'rgba(0,0,0,0.45)',
-  },
-  cleanOverlayImg: { width: '100%', height: '100%' },
-  amberHighlightBox: {
-    position: 'absolute',
-    borderRadius: 8,
-    borderWidth: 2,
-    borderColor: '#fcd34d',
-    backgroundColor: 'rgba(252,211,77,0.18)',
-  },
-  draftHighlightBox: {
-    position: 'absolute',
-    borderRadius: 10,
-    borderWidth: 2,
-    borderColor: '#fb923c',
-    backgroundColor: 'rgba(251,146,60,0.2)',
-  },
-  railHighlightTag: {
-    position: 'absolute',
-    top: -20,
-    left: 0,
-    backgroundColor: 'rgba(180,83,9,0.92)',
-    borderRadius: 5,
-    paddingHorizontal: 6,
-    paddingVertical: 1,
-    maxWidth: 160,
-  },
-  railHighlightTagDraft: {
-    backgroundColor: 'rgba(194,65,12,0.92)',
-  },
-  railHighlightTagText: { color: '#fef3c7', fontSize: 10, fontWeight: '700' },
   highlightActionsRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -4383,8 +3978,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 12,
   },
-  railPane: { gap: 10 },
-  hiddenPane: { display: 'none' },
   btnPressed: { opacity: 0.72, transform: [{ scale: 0.98 }] },
   voiceChipActive: {
     borderColor: '#6ee7b7',

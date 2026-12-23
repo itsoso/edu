@@ -669,7 +669,7 @@ def start_desk_problem_from_mistake(session_id: str):
     with db() as conn:
         if review_log_id:
             log_row = conn.execute(
-                """SELECT id, problem_label, topic_tag, saved_mistake_id
+                """SELECT id, problem_label, subject, topic_tag, saved_mistake_id
                    FROM desk_problem_logs
                    WHERE id = ? AND owner_user_id = ?""",
                 (review_log_id, g.owner_id),
@@ -698,6 +698,13 @@ def start_desk_problem_from_mistake(session_id: str):
     else:
         base_label = "错题重做"
 
+    raw_redo_sub = str(
+        (mistake_row["subject"] if mistake_row and mistake_row["subject"] else None)
+        or (log_row["subject"] if log_row and log_row["subject"] else None)
+        or "数学"
+    ).strip()
+    redo_subject = "科学" if raw_redo_sub == "科学" else "数学"
+
     prob_label = base_label if base_label.startswith("重做") else f"重做 · {base_label}"
     prob_label = prob_label[:24]
 
@@ -712,6 +719,7 @@ def start_desk_problem_from_mistake(session_id: str):
         source_mistake_id=int(mistake_row["id"]) if mistake_row else None,
         source_log_id=int(log_row["id"]) if log_row else None,
         redo_mode=scaffold_mode,
+        subject=redo_subject,
     )
     if not s or not s.problem:
         return jsonify({"error": "session_not_found"}), 404
@@ -746,7 +754,8 @@ def start_desk_problem_from_mistake(session_id: str):
                 pid,
                 {
                     "legible": True,
-                    "topic_tag": topic_tag or "初三数学",
+                    "subject": redo_subject,
+                    "topic_tag": topic_tag or f"初三{redo_subject}",
                     "difficulty_tier": "standard",
                     "problem_text": q_text[:2000],
                     "given_conditions": [],
@@ -1598,6 +1607,23 @@ def verify_desk_solution(session_id: str):
     if not solver.configured():
         return jsonify({"error": "solver_not_configured"}), 503
 
+    # 若后台 T0 识题/预解正在进行中，最多短暂等待几秒以拿到完整蓝图与防泄题词表
+    cur_extract = p.problem_extract or {}
+    cur_blueprint = p.blueprint
+    if p.blueprint_status in ("extracting", "solving") and T0_BLUEPRINT_WAIT_SEC > 0:
+        wait_deadline = time.monotonic() + T0_BLUEPRINT_WAIT_SEC
+        while time.monotonic() < wait_deadline:
+            time.sleep(T0_BLUEPRINT_POLL_SEC)
+            bp_status, latest_ext, latest_bp = desk_store.get_problem_presolve_state(
+                session_id, g.owner_id, problem_id
+            )
+            if latest_ext:
+                cur_extract = latest_ext
+            if latest_bp:
+                cur_blueprint = latest_bp
+            if bp_status not in ("extracting", "solving"):
+                break
+
     draft_analysis = (
         dict(p.last_draft_analysis)
         if (p.last_draft_analysis and p.cached_draft_revision == p.draft_revision and not inline_draft_bytes)
@@ -1610,7 +1636,7 @@ def verify_desk_solution(session_id: str):
             draft_analysis = vision.analyze_draft(
                 clean_image_bytes=clean_bytes,
                 draft_images=draft_frames,
-                problem_summary=p.problem_extract or {},
+                problem_summary=cur_extract,
             )
         except LLMError as e:
             logger.warning("verify_solution vision failed: %s", e)
@@ -1633,8 +1659,8 @@ def verify_desk_solution(session_id: str):
 
     try:
         raw_v = solver.verify_solution(
-            problem_extract=p.problem_extract or {},
-            blueprint=p.blueprint,
+            problem_extract=cur_extract,
+            blueprint=cur_blueprint,
             draft_analysis=draft_analysis,
         )
     except LLMError as e:
@@ -1650,7 +1676,7 @@ def verify_desk_solution(session_id: str):
     # 严格防泄题守卫：非 correct 时对整段 feedback 与 first_issue_line 全文校验，绝不泄露答案或构造
     if verdict != "correct":
         ok_fb, _ = deterministic_spoiler_check(
-            feedback, [], p.blueprint, action="ask_question", max_len=80
+            feedback, [], cur_blueprint, action="ask_question", max_len=80
         )
         if not ok_fb or not feedback:
             feedback = (
@@ -1660,7 +1686,7 @@ def verify_desk_solution(session_id: str):
             )
         if first_issue_line:
             ok_line, _ = deterministic_spoiler_check(
-                first_issue_line, [], p.blueprint, action="ask_question", max_len=32
+                first_issue_line, [], cur_blueprint, action="ask_question", max_len=32
             )
             if not ok_line:
                 first_issue_line = ""
@@ -1958,6 +1984,7 @@ def finish_desk_problem(session_id: str):
             ),
             "summary": {
                 "problem_label": snap["problem_label"],
+                "subject": str(snap.get("subject") or "数学"),
                 "topic_tag": snap["topic_tag"],
                 "duration_sec": snap["duration_sec"],
                 "hints_count": snap["hints_count"],
@@ -2233,7 +2260,7 @@ def desk_yesterday_review():
             (g.owner_id, cutoff, today_str, today_str),
         ).fetchone()
         rows = conn.execute(
-            """SELECT l.id, l.study_date, l.problem_label, l.topic_tag, l.duration_sec,
+            """SELECT l.id, l.study_date, l.problem_label, l.subject, l.topic_tag, l.duration_sec,
                       l.hints_count, l.parked, l.park_note, l.stuck_reason, l.transfer_prompt,
                       l.transfer_status, l.saved_mistake_id, l.knowledge_node_id,
                       m.image_path AS _mistake_image_path
@@ -2342,6 +2369,7 @@ def _sanitize_evening_items(raw_items: Any) -> list[dict[str, Any]]:
         src_mid = _safe_int(raw.get("source_mistake_id"), 0) or None
         sheet_bbox = _sanitize_bbox(raw.get("sheet_bbox"))
         topic_tag = str(raw.get("topic_tag") or "").strip()[:24]
+        raw_sub = str(raw.get("subject") or "").strip()
         item_out: dict[str, Any] = {
             "id": item_id,
             "title": title,
@@ -2351,6 +2379,8 @@ def _sanitize_evening_items(raw_items: Any) -> list[dict[str, Any]]:
             "actual_sec": actual_val,
             "source_mistake_id": src_mid,
         }
+        if raw_sub in ("数学", "科学"):
+            item_out["subject"] = raw_sub
         if sheet_bbox:
             item_out["sheet_bbox"] = sheet_bbox
         if topic_tag:
@@ -2639,10 +2669,21 @@ def _build_parent_weekly_summary(
         else ""
     )
 
+    subjects_seen = {
+        str(r.get("subject") or "数学").strip()
+        for r in this_week_rows
+        if str(r.get("subject") or "").strip() in ("数学", "科学")
+    }
+    subj_phrase = (
+        "数学与科学"
+        if len(subjects_seen) >= 2
+        else (next(iter(subjects_seen)) if subjects_seen else "数学/科学")
+    )
+
     # 严格生成 3 句温和、具体、零监控感的周度总结
     if total_problems == 0:
-        s1 = "这周还没有在「下一笔」开启晚间数学伴学，说明常规作业她自己就能顺畅搞定。"
-        s2 = "遇到几何压轴或二次函数卡壳时再打开灯杆陪练即可，平时不需要刻意打卡。"
+        s1 = "这周还没有在「下一笔」开启晚间数理伴学，说明常规作业她自己就能顺畅搞定。"
+        s2 = "遇到数学压轴或科学力电化学综合卡壳时再打开灯杆陪练即可，平时不需要刻意打卡。"
         s3 = "今晚聊学习之外的话题时，可以顺口说一句：“最近写作业节奏由你自己掌控就好，需要帮忙随时叫我。”"
     else:
         if avg_finish_time and finish_delta_min is not None:
@@ -2661,7 +2702,7 @@ def _build_parent_weekly_summary(
         elif avg_finish_time:
             s1 = f"本周伴学共 {active_days} 天，晚间平均在 {avg_finish_time} 稳稳收笔 🌙"
         else:
-            s1 = f"本周共在 {active_days} 天里使用「下一笔」专注攻克了 {total_problems} 道数学难题。"
+            s1 = f"本周共在 {active_days} 天里使用「下一笔」专注攻克了 {total_problems} 道{subj_phrase}难题。"
 
         if transfer_pass_rate is not None:
             pct = int(round(transfer_pass_rate * 100))
@@ -2718,7 +2759,7 @@ def parent_weekly_summary():
     prev_cutoff = (today - dt.timedelta(days=13)).isoformat()
     with db() as conn:
         rows = conn.execute(
-            """SELECT study_date, duration_sec, hints_count, parked,
+            """SELECT study_date, subject, duration_sec, hints_count, parked,
                       stuck_reason, transfer_status, created_at
                FROM desk_problem_logs
                WHERE owner_user_id = ? AND study_date >= ?
@@ -2801,7 +2842,7 @@ def _select_printable_mistakes(
         )
 
     selected.sort(key=lambda x: x["_priority"])
-    out = selected[: max(1, min(8, limit))]
+    out = selected[: max(1, min(12, limit))]
     for it in out:
         it.pop("_priority", None)
     return out, top_gaps

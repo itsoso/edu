@@ -1,10 +1,11 @@
-import React from 'react'
+import React, { useState } from 'react'
 import { Image, Pressable, StyleSheet, Text, View } from 'react-native'
 import {
   authedImageSource,
   DeskExperimentStats,
   DeskLogItem,
   DeskStuckReason,
+  DeskSubject,
   DeskWeekendDrillResponse,
 } from '../lib/api'
 import MathText from './MathText'
@@ -25,7 +26,7 @@ type Props = {
   onCloseWeekendDrill: () => void
   onToggleRevealDrill: (idx: number) => void
   onToggleStats: () => void
-  onExportWorksheetPdf?: () => void
+  onExportWorksheetPdf?: (subject?: DeskSubject | '') => void
   onOpenImage: (url: string, title: string, subtitle?: string) => void
   onTransferUpdate: (logId: number, status: 'step1_ok' | 'full_ok' | 'skipped') => void
 }
@@ -54,7 +55,15 @@ const DeskHistorySection = React.memo(function DeskHistorySection({
   onOpenImage,
   onTransferUpdate,
 }: Props) {
+  const [subjectFilter, setSubjectFilter] = useState<'' | DeskSubject>('')
+
   if (logs.length === 0 && !weekendDrill && !(stats && stats.overall.count > 0)) return null
+
+  const hasScienceLogs = logs.some((it) => it.subject === '科学')
+  const effectiveSubjectFilter: '' | DeskSubject = hasScienceLogs ? subjectFilter : ''
+  const visibleLogs = effectiveSubjectFilter
+    ? logs.filter((it) => (it.subject || '数学') === effectiveSubjectFilter)
+    : logs
 
   return (
     <View style={styles.historyPanel}>
@@ -76,11 +85,15 @@ const DeskHistorySection = React.memo(function DeskHistorySection({
           {onExportWorksheetPdf && (
             <Pressable
               disabled={exportingPdf}
-              onPress={onExportWorksheetPdf}
+              onPress={() => onExportWorksheetPdf(effectiveSubjectFilter)}
               style={[styles.outlineChip, exportingPdf && { opacity: 0.5 }]}
             >
               <Text style={styles.outlineChipText}>
-                {exportingPdf ? '排版 PDF 中…' : '🖨️ 导出本周纯净重做卷'}
+                {exportingPdf
+                  ? '排版 PDF 中…'
+                  : effectiveSubjectFilter
+                    ? `🖨️ 导出${effectiveSubjectFilter}纯净重做卷`
+                    : '🖨️ 导出本周纯净重做卷'}
               </Text>
             </Pressable>
           )}
@@ -99,6 +112,30 @@ const DeskHistorySection = React.memo(function DeskHistorySection({
           )}
         </View>
       </View>
+
+      {hasScienceLogs && (
+        <View style={styles.zoomRow}>
+          <Text style={styles.mutedSmall}>按科目筛选/导卷：</Text>
+          {(
+            [
+              ['', '全部'],
+              ['数学', '📐 数学'],
+              ['科学', '🔬 科学'],
+            ] as const
+          ).map(([key, label]) => {
+            const active = subjectFilter === key
+            return (
+              <Pressable
+                key={key || 'all'}
+                onPress={() => setSubjectFilter(key)}
+                style={[styles.miniTab, active && styles.miniTabActive]}
+              >
+                <Text style={styles.miniTabText}>{label}</Text>
+              </Pressable>
+            )
+          })}
+        </View>
+      )}
 
       {stats?.stuck_breakdown && stats.stuck_breakdown.length > 0 && (
         <View style={styles.zoomRow}>
@@ -174,7 +211,7 @@ const DeskHistorySection = React.memo(function DeskHistorySection({
         </View>
       )}
 
-      {logs.slice(0, 10).map((item) => (
+      {visibleLogs.slice(0, 10).map((item) => (
         <View key={item.id} style={styles.logItem}>
           {item.clean_image_url ? (
             <Pressable
@@ -297,6 +334,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 5,
   },
+  miniTabActive: { backgroundColor: '#225849', borderColor: '#4c8f7b' },
   miniTabText: { color: '#e6f3ec', fontSize: 12 },
   drillWrap: {
     borderRadius: 16,

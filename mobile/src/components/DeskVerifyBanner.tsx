@@ -5,10 +5,12 @@ import type { DeskRegion, DeskVerificationResult } from '../lib/api'
 type Props = {
   verification: DeskVerificationResult
   hasDraftImage: boolean
+  canRequestHint?: boolean
   verifying?: boolean
   finishBusy?: boolean
   onInspectRegion?: (region: DeskRegion) => void
   onRetryVerify: () => void
+  onAskHint?: () => void
   onFinishSolved: () => void
   onDismiss: () => void
 }
@@ -32,10 +34,12 @@ const VERDICT_META: Record<
 const DeskVerifyBanner = React.memo(function DeskVerifyBanner({
   verification,
   hasDraftImage,
+  canRequestHint = false,
   verifying = false,
   finishBusy = false,
   onInspectRegion,
   onRetryVerify,
+  onAskHint,
   onFinishSolved,
   onDismiss,
 }: Props) {
@@ -104,6 +108,19 @@ const DeskVerifyBanner = React.memo(function DeskVerifyBanner({
                 {verifying ? '核对中…' : '改完再核对一次'}
               </Text>
             </Pressable>
+            {canRequestHint && onAskHint && isWarn ? (
+              <Pressable
+                disabled={verifying}
+                onPress={onAskHint}
+                style={({ pressed }) => [
+                  styles.hintBtn,
+                  verifying && { opacity: 0.5 },
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text style={styles.hintBtnText}>💡 卡住了？给一句提示</Text>
+              </Pressable>
+            ) : null}
           </>
         )}
       </View>
@@ -191,5 +208,14 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
   },
   retryBtnText: { color: '#e4f4ec', fontSize: 12, fontWeight: '600' },
+  hintBtn: {
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#4c947f',
+    backgroundColor: 'rgba(20, 75, 62, 0.6)',
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+  },
+  hintBtnText: { color: '#d1fae5', fontSize: 12, fontWeight: '600' },
   pressed: { opacity: 0.72, transform: [{ scale: 0.985 }] },
 })

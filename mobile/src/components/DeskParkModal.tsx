@@ -11,15 +11,23 @@ import {
   TextInput,
   View,
 } from 'react-native'
-import type { DeskStuckReason } from '../lib/api'
+import type { DeskStuckReason, DeskSubject } from '../lib/api'
 import { MODAL_SUPPORTED_ORIENTATIONS, useSafeInsetsSafe } from '../lib/responsive'
 
-const STUCK_REASON_CHOICES: Array<{ key: DeskStuckReason; label: string }> = [
+const MATH_STUCK_REASON_CHOICES: Array<{ key: DeskStuckReason; label: string }> = [
   { key: 'read_miss', label: '读题漏条件' },
   { key: 'aux_line', label: '辅助线/模型卡壳' },
   { key: 'algebra_slip', label: '代数变形/计算卡壳' },
   { key: 'case_split', label: '分类讨论漏解' },
   { key: 'concept_gap', label: '思路无从下手' },
+]
+
+const SCIENCE_STUCK_REASON_CHOICES: Array<{ key: DeskStuckReason; label: string }> = [
+  { key: 'read_miss', label: '审题漏状态/单位' },
+  { key: 'aux_line', label: '受力/电路/实验建模' },
+  { key: 'algebra_slip', label: '公式换算/配平算错' },
+  { key: 'case_split', label: '多档位/过量分类漏解' },
+  { key: 'concept_gap', label: '原理概念不清' },
 ]
 
 export type DeskParkSubmitPayload = {
@@ -31,6 +39,7 @@ export type DeskParkSubmitPayload = {
 
 type Props = {
   visible: boolean
+  subject?: DeskSubject
   busy?: boolean
   onClose: () => void
   onSubmit: (payload: DeskParkSubmitPayload) => void
@@ -41,10 +50,13 @@ type Props = {
  */
 const DeskParkModal = React.memo(function DeskParkModal({
   visible,
+  subject = '数学',
   busy = false,
   onClose,
   onSubmit,
 }: Props) {
+  const isScience = subject === '科学'
+  const reasonChoices = isScience ? SCIENCE_STUCK_REASON_CHOICES : MATH_STUCK_REASON_CHOICES
   const insets = useSafeInsetsSafe()
   const [parkKnown, setParkKnown] = useState('')
   const [parkStuck, setParkStuck] = useState('')
@@ -94,7 +106,7 @@ const DeskParkModal = React.memo(function DeskParkModal({
           </Text>
           <Text style={styles.label}>这次主要卡在哪里？（可选，用于周末针对微练）</Text>
           <View style={styles.zoomRow}>
-            {STUCK_REASON_CHOICES.map((r) => {
+            {reasonChoices.map((r) => {
               const active = parkReason === r.key
               return (
                 <Pressable
@@ -115,7 +127,11 @@ const DeskParkModal = React.memo(function DeskParkModal({
           <TextInput
             value={parkKnown}
             onChangeText={setParkKnown}
-            placeholder="例如：两个三角形相似 / 已经配完方"
+            placeholder={
+              isScience
+                ? '例如：已经画出受力图 / 列出欧姆定律与电路等效图'
+                : '例如：两个三角形相似 / 已经配完方'
+            }
             placeholderTextColor="#628679"
             style={styles.input}
           />
@@ -123,7 +139,11 @@ const DeskParkModal = React.memo(function DeskParkModal({
           <TextInput
             value={parkStuck}
             onChangeText={setParkStuck}
-            placeholder="例如：怎样用上梯形面积 / 取值范围"
+            placeholder={
+              isScience
+                ? '例如：排开体积 V排 怎么求 / 滤渣成分如何判断'
+                : '例如：怎样用上梯形面积 / 取值范围'
+            }
             placeholderTextColor="#628679"
             style={styles.input}
           />
