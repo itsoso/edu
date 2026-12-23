@@ -1570,9 +1570,9 @@ static NSString *const kDeskVoiceEventName = @"EduDeskVoiceEvent";
                             dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayMs * NSEC_PER_MSEC),
                             DISPATCH_TIME_FOREVER,
                             80 * NSEC_PER_MSEC);
-  __weak typeof(self) weakSelf = self;
+  __weak __typeof__(self) weakSelf = self;
   dispatch_source_set_event_handler(timer, ^{
-    __strong typeof(self) strongSelf = weakSelf;
+    __strong __typeof__(self) strongSelf = weakSelf;
     if (!strongSelf || !strongSelf->_listening || strongSelf->_listenGen != gen) {
       return;
     }
@@ -1613,9 +1613,9 @@ static NSString *const kDeskVoiceEventName = @"EduDeskVoiceEvent";
                             dispatch_time(DISPATCH_TIME_NOW, (int64_t)limitMs * NSEC_PER_MSEC),
                             DISPATCH_TIME_FOREVER,
                             200 * NSEC_PER_MSEC);
-  __weak typeof(self) weakSelf = self;
+  __weak __typeof__(self) weakSelf = self;
   dispatch_source_set_event_handler(timer, ^{
-    __strong typeof(self) strongSelf = weakSelf;
+    __strong __typeof__(self) strongSelf = weakSelf;
     if (!strongSelf || !strongSelf->_listening || strongSelf->_listenGen != gen) {
       return;
     }
@@ -1668,12 +1668,12 @@ static NSString *const kDeskVoiceEventName = @"EduDeskVoiceEvent";
   }
   self.activeRequest = req;
 
-  __weak typeof(self) weakSelf = self;
+  __weak __typeof__(self) weakSelf = self;
   _recognitionTask = [_recognizer
       recognitionTaskWithRequest:req
                    resultHandler:^(SFSpeechRecognitionResult *_Nullable result,
                                    NSError *_Nullable error) {
-                     __strong typeof(self) strongSelf = weakSelf;
+                     __strong __typeof__(self) strongSelf = weakSelf;
                      if (!strongSelf) return;
                      dispatch_async(strongSelf->_voiceQueue, ^{
                        if (!strongSelf->_listening || strongSelf->_listenGen != gen) {
@@ -1828,12 +1828,12 @@ static NSString *const kDeskVoiceEventName = @"EduDeskVoiceEvent";
           return;
         }
 
-        __weak typeof(self) weakSelf = self;
+        __weak __typeof__(self) weakSelf = self;
         [inputNode installTapOnBus:0
                         bufferSize:1024
                             format:format
                              block:^(AVAudioPCMBuffer *buffer, AVAudioTime *when) {
-                               __strong typeof(self) strongSelf = weakSelf;
+                               __strong __typeof__(self) strongSelf = weakSelf;
                                if (!strongSelf) return;
                                SFSpeechAudioBufferRecognitionRequest *req = strongSelf.activeRequest;
                                if (req) {
@@ -1900,9 +1900,9 @@ RCT_EXPORT_MODULE(EduDeskVoiceModule)
 
 - (void)startObserving {
   _hasListeners = YES;
-  __weak typeof(self) weakSelf = self;
+  __weak __typeof__(self) weakSelf = self;
   [EduDeskVoiceCoordinator shared].eventSink = ^(NSDictionary *payload) {
-    __strong typeof(self) strongSelf = weakSelf;
+    __strong __typeof__(self) strongSelf = weakSelf;
     if (strongSelf && strongSelf->_hasListeners) {
       [strongSelf sendEventWithName:kDeskVoiceEventName body:payload];
     }
