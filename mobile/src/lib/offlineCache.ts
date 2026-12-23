@@ -99,6 +99,6 @@ export async function clearCache(key?: string): Promise<void> {
   } else {
     const keys = await AsyncStorage.getAllKeys()
     const ours = keys.filter((k) => k.startsWith(ownerPrefix))
-    if (ours.length) await AsyncStorage.removeMany(ours)
+    if (ours.length) await AsyncStorage.multiRemove(ours)
   }
 }
