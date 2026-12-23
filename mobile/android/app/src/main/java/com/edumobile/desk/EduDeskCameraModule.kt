@@ -135,6 +135,25 @@ class EduDeskCameraModule(private val reactCtx: ReactApplicationContext) :
   }
 
   @ReactMethod
+  fun grabLiveFrameFile(options: ReadableMap?, promise: Promise) {
+    val maxEdge = if (options?.hasKey("maxEdge") == true) options.getInt("maxEdge") else 720
+    val quality = if (options?.hasKey("quality") == true) options.getDouble("quality") else 0.58
+    EduDeskCameraCoordinator.grabLiveFrameFile(
+      appContext = reactCtx.applicationContext,
+      maxEdge = maxEdge,
+      quality = quality,
+      onSuccess = { uri, bytes ->
+        val res = Arguments.createMap().apply {
+          putString("uri", uri)
+          putInt("bytes", bytes)
+        }
+        promise.resolve(res)
+      },
+      onError = { code, msg -> promise.reject(code, msg) }
+    )
+  }
+
+  @ReactMethod
   fun cleanupTempFile(uri: String?) {
     EduDeskCameraCoordinator.cleanupTempFileUri(reactCtx.applicationContext, uri)
   }

@@ -196,6 +196,29 @@ class DeskFrameProcessor:
         img.convert("RGB").save(buf, format="JPEG", quality=max(35, min(95, int(quality))), optimize=True)
         return buf.getvalue()
 
+    @staticmethod
+    def compute_sharpness_score(image: Image.Image) -> float:
+        """128x96 灰度梯度平均能量（越高越清晰，用于防对焦虚化抓拍）."""
+        w, h = 128, 96
+        small = image.convert("L").resize((w, h), Image.Resampling.BILINEAR)
+        buf = small.tobytes()
+        grad_sum = 0
+        count = 0
+        for y in range(1, h - 1):
+            row = y * w
+            for x in range(1, w - 1):
+                idx = row + x
+                grad_sum += abs(buf[idx + 1] - buf[idx - 1]) + abs(buf[idx + w] - buf[idx - w])
+                count += 1
+        return grad_sum / float(max(1, count))
+
+    @classmethod
+    def pick_sharpest_frame(cls, frames: list[Image.Image]) -> Image.Image:
+        """从连采的多帧中挑出清晰度最高的一帧（避开 USB/RTSP 自动对焦抖动）."""
+        if len(frames) == 1:
+            return frames[0]
+        return max(frames, key=cls.compute_sharpness_score)
+
     def analyze_motion(self, image: Image.Image, now_ts: float | None = None) -> MotionAnalysisResult:
         """48x36 灰度网格帧差分析：检测落笔、手部大面积遮挡、2s 停笔结算与 6x4 局部反复擦改."""
         ts = float(now_ts if now_ts is not None else time.monotonic())
@@ -606,8 +629,24 @@ class DeskCameraBridgeClient:
             self._last_ack_cmd_id = cmd_id
         return ok
 
+    def upload_live_frame_raw(self, jpeg_bytes: bytes) -> bool:
+        """以裸二进制 image/jpeg 直传实时预览帧，省去 33% Base64 膨胀与编解码 CPU."""
+        if not self.session_id or not self.camera_token or not jpeg_bytes:
+            return False
+        hdrs = {
+            "Content-Type": "image/jpeg",
+            "X-Desk-Camera-Token": self.camera_token,
+        }
+        status, _rh, _body = self._http(
+            "POST",
+            f"{self.server_url}/api/desk/sessions/{self.session_id}/live-frame",
+            headers=hdrs,
+            body=jpeg_bytes,
+        )
+        return status == 200
+
     def push_live_frame_if_enabled(self, raw_image: Image.Image) -> bytes | None:
-        """仅当观测台打开实时取景时，推送 720p 轻量 JPEG 到 /live-frame 并返回字节供局域网复用."""
+        """仅当观测台打开实时取景时，推送 720p 轻量裸 JPEG 到 /live-frame 并返回字节供局域网复用."""
         if self.paused or self.ended or not self.session_id:
             return None
         if not bool(self.camera_settings.get("live_view", False)):
@@ -622,13 +661,94 @@ class DeskCameraBridgeClient:
             pencil_boost=False,
             max_edge=720,
         )
-        jpg = self.processor.encode_jpeg(img, quality=62)
-        self.upload_frame("live-frame", jpg)
+        jpg = self.processor.encode_jpeg(img, quality=60)
+        self.upload_live_frame_raw(jpg)
         return jpg
 
 
+class LatestFrameGrabber:
+    """独立低延迟后台抽帧线程：持续排空 OpenCV USB/RTSP 内部缓冲队列，确保每次读取都是实时最新帧（消除 3~8 秒延迟）."""
+
+    def __init__(self, source: str) -> None:
+        self.source = source
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._latest_pil: Image.Image | None = None
+        self._frame_seq = 0
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="desk-frame-grabber", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        with self._lock:
+            self._latest_pil = None
+
+    def get_latest(self, wait_timeout: float = 1.0) -> Image.Image | None:
+        deadline = time.monotonic() + max(0.0, wait_timeout)
+        while True:
+            with self._lock:
+                if self._latest_pil is not None:
+                    return self._latest_pil
+            if time.monotonic() >= deadline or self._stop.is_set():
+                return None
+            time.sleep(0.03)
+
+    def sample_sharpest(self, samples: int = 3, interval_sec: float = 0.12) -> Image.Image | None:
+        """连采多帧并按清晰度择优，用于 T0 原题与整页切题防虚化."""
+        collected: list[Image.Image] = []
+        last_seq = -1
+        for i in range(max(1, samples)):
+            if i > 0:
+                time.sleep(interval_sec)
+            with self._lock:
+                if self._latest_pil is not None and self._frame_seq != last_seq:
+                    collected.append(self._latest_pil)
+                    last_seq = self._frame_seq
+        if not collected:
+            return self.get_latest(wait_timeout=2.0)
+        return DeskFrameProcessor.pick_sharpest_frame(collected)
+
+    def _run(self) -> None:
+        backoff = 1.0
+        cap = None
+        try:
+            while not self._stop.is_set():
+                if cap is None:
+                    try:
+                        cap = _open_video_source(self.source)
+                        backoff = 1.0
+                        logger.info("低延迟采集线程已接入: %s", self.source)
+                    except Exception as e:
+                        logger.warning("打开摄像头失败（%.1fs 后重试）: %s", backoff, e)
+                        self._stop.wait(backoff)
+                        backoff = min(8.0, backoff * 1.8)
+                        continue
+                img = _read_pil_frame(cap)
+                if img is None:
+                    logger.warning("采集帧中断，重连摄像头...")
+                    cap.release()
+                    cap = None
+                    self._stop.wait(0.8)
+                    continue
+                with self._lock:
+                    self._latest_pil = img
+                    self._frame_seq += 1
+        finally:
+            if cap is not None:
+                cap.release()
+
+
 def _open_video_source(source: str) -> Any:
-    """打开 USB (usb:0 / 0) 或 RTSP (rtsp://...) 摄像头流."""
+    """打开 USB (usb:0 / 0) 或 RTSP (rtsp://...) 摄像头流（启用低延迟单帧缓冲）."""
     try:
         import cv2  # type: ignore
     except ImportError as e:
@@ -644,6 +764,10 @@ def _open_video_source(source: str) -> Any:
     cap = cv2.VideoCapture(src)
     if not cap.isOpened():
         raise RuntimeError(f"无法打开摄像头采集源: {source}")
+    try:
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    except Exception:
+        pass
     if isinstance(src, int):
         # 优先请求 4K / 1080p MJPG 自动对焦模式，清晰识别 2B 铅笔细字
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
@@ -700,7 +824,7 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
             return 1
         logger.info("配对成功，已绑定固定书桌机位 (%s)", client.state_path)
 
-    cap = None
+    grabber: LatestFrameGrabber | None = None
     live_interval = 1.0 / max(0.5, min(3.0, float(args.live_fps)))
     last_status_ts = 0.0
     last_live_ts = 0.0
@@ -712,9 +836,9 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
             if not client.session_id:
                 if lan_srv:
                     lan_srv.set_frame(None, active=False)
-                if cap is not None:
-                    cap.release()
-                    cap = None
+                if grabber is not None:
+                    grabber.stop()
+                    grabber = None
                 if not client.device_token:
                     logger.error("尚未绑定设备，请使用 --code <6位配对码> 完成首次配对。")
                     return 1
@@ -724,28 +848,30 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
                     time.sleep(3.0)
                     continue
 
-            if cap is None:
-                try:
-                    cap = _open_video_source(args.source)
-                    logger.info("摄像头采集源已开启: %s", args.source)
-                except Exception as e:
-                    logger.warning("打开摄像头失败，3s 后重试: %s", e)
-                    time.sleep(3.0)
-                    continue
+            if grabber is None:
+                grabber = LatestFrameGrabber(args.source)
+                grabber.start()
 
             now = time.monotonic()
-            if (now - last_status_ts) >= 0.8:
+            if (now - last_status_ts) >= 0.65:
                 last_status_ts = now
                 cmd = client.poll_status()
                 if not client.session_id:
                     logger.info("伴学会话已结束，进入静默待机（摄像头已关闭）。")
                     continue
                 if cmd and not client.paused:
-                    img = _read_pil_frame(cap)
+                    action = str(cmd.get("action") or "")
+                    img = (
+                        grabber.sample_sharpest(samples=3, interval_sec=0.12)
+                        if action in ("capture_clean", "capture_sheet")
+                        else grabber.get_latest(wait_timeout=1.0)
+                    )
                     if img is not None:
                         ok = client.execute_command(cmd, img)
-                        logger.info("执行远程快门指令 %s -> %s", cmd.get("action"), "成功" if ok else "失败")
+                        logger.info("执行远程快门指令 %s -> %s", action, "成功" if ok else "失败")
                         continue
+                    logger.warning("远程快门 %s 暂未取到摄像头画面，等待下次轮询重试", action)
+                    continue
 
             if client.paused:
                 if lan_srv:
@@ -753,16 +879,13 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
                 time.sleep(0.5)
                 continue
 
-            img = _read_pil_frame(cap)
+            img = grabber.get_latest(wait_timeout=0.5)
             if img is None:
-                logger.warning("读取帧失败，重连采集源...")
-                cap.release()
-                cap = None
-                time.sleep(1.0)
+                time.sleep(0.2)
                 continue
 
             now = time.monotonic()
-            # 1. 按需推送实时预览帧（仅在观测台展开实时画面时消耗带宽）
+            # 1. 按需推送实时预览帧（裸 JPEG 直传，仅观测台展开实时画面时消耗带宽）
             if bool(client.camera_settings.get("live_view", False)) and (now - last_live_ts) >= live_interval:
                 last_live_ts = now
                 jpg = client.push_live_frame_if_enabled(img)
@@ -779,8 +902,9 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
                     client.send_observation(ev)
                 if mres.settled_stroke:
                     cfg = client.camera_settings
+                    sharp_img = grabber.sample_sharpest(samples=2, interval_sec=0.1) or img
                     draft_img = client.processor.apply_camera_settings(
-                        img,
+                        sharp_img,
                         zoom=float(cfg.get("zoom") or 1.0),
                         rotation=int(cfg.get("rotation") or 0),
                         exposure=str(cfg.get("exposure") or "standard"),
@@ -798,10 +922,10 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
                     last_idle_ts = now
                     client.send_observation("idle_tick")
 
-            time.sleep(0.08)
+            time.sleep(0.06)
     finally:
-        if cap is not None:
-            cap.release()
+        if grabber is not None:
+            grabber.stop()
         if lan_srv is not None:
             lan_srv.stop()
     return 0

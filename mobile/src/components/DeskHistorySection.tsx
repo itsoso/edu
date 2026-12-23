@@ -21,7 +21,7 @@ type Props = {
   showStats: boolean
   revealedDrillIdx: Record<number, boolean>
   formatDuration: (sec: number) => string
-  onGenerateWeekendDrill: (reason?: DeskStuckReason | '') => void
+  onGenerateWeekendDrill: (reason?: DeskStuckReason | '', subject?: DeskSubject | '') => void
   onOpenDrillModal: () => void
   onCloseWeekendDrill: () => void
   onToggleRevealDrill: (idx: number) => void
@@ -75,11 +75,15 @@ const DeskHistorySection = React.memo(function DeskHistorySection({
         <View style={[styles.modeBtns, { flexWrap: 'wrap' }]}>
           <Pressable
             disabled={drillLoading}
-            onPress={() => onGenerateWeekendDrill()}
+            onPress={() => onGenerateWeekendDrill('', effectiveSubjectFilter)}
             style={[styles.primarySmallBtn, drillLoading && { opacity: 0.5 }]}
           >
             <Text style={styles.primarySmallBtnText}>
-              {drillLoading ? '组卡中…' : '⚡ 5 分钟第一步破题卡'}
+              {drillLoading
+                ? '组卡中…'
+                : effectiveSubjectFilter
+                  ? `⚡ ${effectiveSubjectFilter}第一步破题卡`
+                  : '⚡ 5 分钟第一步破题卡'}
             </Text>
           </Pressable>
           {onExportWorksheetPdf && (
@@ -143,7 +147,7 @@ const DeskHistorySection = React.memo(function DeskHistorySection({
           {stats.stuck_breakdown.map((b) => (
             <Pressable
               key={b.reason}
-              onPress={() => onGenerateWeekendDrill(b.reason as DeskStuckReason)}
+              onPress={() => onGenerateWeekendDrill(b.reason as DeskStuckReason, effectiveSubjectFilter)}
               style={styles.miniTab}
             >
               <Text style={styles.miniTabText}>

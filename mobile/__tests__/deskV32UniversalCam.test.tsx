@@ -4,6 +4,9 @@ import renderer, { act } from 'react-test-renderer'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import DeskLiveCameraView from '../src/components/DeskLiveCameraView'
 import DeskCameraPairingPanel from '../src/components/DeskCameraPairingPanel'
+import DeskPhoneThumbBar from '../src/components/DeskPhoneThumbBar'
+import DeskHistorySection from '../src/components/DeskHistorySection'
+import { parseVoiceCommand } from '../src/lib/deskVoice'
 import {
   clearDeskDeviceRole,
   DESK_EXPOSURE_BIAS,
@@ -221,6 +224,186 @@ describe('Build 32 双角色持久化、实时画面窗与硬件摄像头桥接�
     })
     expect(findByText(tree.root, 'desk_cam_bridge.py').length).toBeGreaterThan(0)
     expect(findByText(tree.root, 'XY98ZW').length).toBeGreaterThan(0)
+    act(() => tree.unmount())
+  })
+
+  it('parseVoiceCommand 支持定格原题/写完了下一题/先跳过全链路免触控语音指令且防误触', () => {
+    expect(parseVoiceCommand('下一笔，定格原题', true).intent).toBe('capture_clean')
+    expect(parseVoiceCommand('拍一下原题', true).intent).toBe('capture_clean')
+    expect(parseVoiceCommand('下一笔，先跳过', true).intent).toBe('park')
+    expect(parseVoiceCommand('写完了下一题', true).intent).toBe('finish')
+    expect(parseVoiceCommand('下一笔，写完了', true).intent).toBe('finish')
+    // 唤醒监听态下随口说“写完了”不误触，必须带唤醒词或明确“写完了下一题”
+    expect(parseVoiceCommand('写完了', true).matched).toBe(false)
+    // 疑问句“下一题怎么写”“这题写完了吗”绝不误触发收笔 finish
+    expect(parseVoiceCommand('下一题怎么写', false).intent).toBe('hint')
+    expect(parseVoiceCommand('这题写完了吗', false).intent).toBe('hint')
+    // 主动轻点麦克风 oneshot 模式下明确命令直接识别
+    expect(parseVoiceCommand('写完了', false).intent).toBe('finish')
+  })
+
+  it('DeskPhoneThumbBar 按拍题前/做题中/暂停态切换单手拇指操作按钮', () => {
+    const onCaptureClean = jest.fn()
+    const onVoiceAsk = jest.fn()
+    const onRequestHint = jest.fn()
+    const onVerify = jest.fn()
+    const onFinish = jest.fn()
+    const onTogglePause = jest.fn()
+    const onOpenPark = jest.fn()
+
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskPhoneThumbBar
+          paused={false}
+          hasCleanFrame={false}
+          cameraConnected
+          voiceSupported
+          voiceListening={false}
+          hintsUsed={0}
+          maxHints={2}
+          hintLoading={false}
+          verifyLoading={false}
+          finishBusy={false}
+          remoteBusy={false}
+          onVoiceAsk={onVoiceAsk}
+          onCaptureClean={onCaptureClean}
+          onCaptureDraft={jest.fn()}
+          onRequestHint={onRequestHint}
+          onVerifySolution={onVerify}
+          onFinishSolved={onFinish}
+          onTogglePause={onTogglePause}
+          onOpenPark={onOpenPark}
+        />
+      )
+    })
+
+    act(() => {
+      findPressableWithText(tree.root, '拍原题').props.onPress()
+      findPressableWithText(tree.root, '提示(2)').props.onPress()
+      findPressableWithText(tree.root, '核对').props.onPress()
+      findPressableWithText(tree.root, '写完').props.onPress()
+    })
+    expect(onCaptureClean).toHaveBeenCalledTimes(1)
+    expect(onRequestHint).toHaveBeenCalledTimes(1)
+    expect(onVerify).toHaveBeenCalledTimes(1)
+    expect(onFinish).toHaveBeenCalledTimes(1)
+
+    act(() => {
+      tree.update(
+        <DeskPhoneThumbBar
+          paused={false}
+          hasCleanFrame
+          cameraConnected
+          voiceSupported
+          voiceListening={false}
+          hintsUsed={1}
+          maxHints={2}
+          hintLoading={false}
+          verifyLoading={false}
+          finishBusy={false}
+          remoteBusy={false}
+          onVoiceAsk={onVoiceAsk}
+          onCaptureClean={onCaptureClean}
+          onCaptureDraft={jest.fn()}
+          onRequestHint={onRequestHint}
+          onVerifySolution={onVerify}
+          onFinishSolved={onFinish}
+          onTogglePause={onTogglePause}
+          onOpenPark={onOpenPark}
+        />
+      )
+    })
+    act(() => {
+      findPressableWithText(tree.root, '轻声问').props.onPress()
+    })
+    expect(onVoiceAsk).toHaveBeenCalledTimes(1)
+
+    act(() => {
+      tree.update(
+        <DeskPhoneThumbBar
+          paused
+          hasCleanFrame
+          cameraConnected
+          voiceSupported
+          voiceListening={false}
+          hintsUsed={1}
+          maxHints={2}
+          hintLoading={false}
+          verifyLoading={false}
+          finishBusy={false}
+          remoteBusy={false}
+          onVoiceAsk={onVoiceAsk}
+          onCaptureClean={onCaptureClean}
+          onCaptureDraft={jest.fn()}
+          onRequestHint={onRequestHint}
+          onVerifySolution={onVerify}
+          onFinishSolved={onFinish}
+          onTogglePause={onTogglePause}
+          onOpenPark={onOpenPark}
+        />
+      )
+    })
+    act(() => {
+      findPressableWithText(tree.root, '继续写').props.onPress()
+      findPressableWithText(tree.root, '先跳过').props.onPress()
+    })
+    expect(onTogglePause).toHaveBeenCalledTimes(1)
+    expect(onOpenPark).toHaveBeenCalledTimes(1)
+    act(() => tree.unmount())
+  })
+
+  it('DeskHistorySection 筛选科学后生成周末破题卡会透传 subject="科学"', () => {
+    const onGen = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskHistorySection
+          isTablet={false}
+          logs={[
+            {
+              id: 1,
+              study_date: '2026-12-23',
+              experiment_mode: 'B_vision',
+              subject: '科学',
+              problem_label: '浮力综合',
+              topic_tag: '浮力与压强',
+              duration_sec: 300,
+              hints_count: 1,
+              misread_count: 0,
+              parked: 0,
+              park_note: null,
+              transfer_prompt: null,
+              transfer_status: 'pending',
+              saved_mistake_id: null,
+              created_at: '2026-12-23T12:00:00Z',
+            },
+          ]}
+          stats={null}
+          authToken="tok"
+          weekendDrill={null}
+          drillLoading={false}
+          showStats={false}
+          revealedDrillIdx={{}}
+          formatDuration={(s) => `${s}s`}
+          onGenerateWeekendDrill={onGen}
+          onOpenDrillModal={jest.fn()}
+          onCloseWeekendDrill={jest.fn()}
+          onToggleRevealDrill={jest.fn()}
+          onToggleStats={jest.fn()}
+          onOpenImage={jest.fn()}
+          onTransferUpdate={jest.fn()}
+        />
+      )
+    })
+
+    act(() => {
+      findPressableWithText(tree.root, '🔬 科学').props.onPress()
+    })
+    act(() => {
+      findPressableWithText(tree.root, '科学第一步破题卡').props.onPress()
+    })
+    expect(onGen).toHaveBeenCalledWith('', '科学')
     act(() => tree.unmount())
   })
 })

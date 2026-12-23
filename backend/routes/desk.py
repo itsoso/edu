@@ -156,11 +156,19 @@ def _resolve_camera_or_student_session(session_id: str) -> tuple[DeskSession | N
     return s, None
 
 
-def _read_uploaded_image_bytes() -> bytes | None:
-    """支持 multipart/form-data file 或 JSON image_b64 (支持 data URL 前缀)."""
+def _read_uploaded_image_bytes(max_bytes: int = MAX_FRAME_BYTES) -> bytes | None:
+    """支持裸二进制 image/jpeg、multipart/form-data file 或 JSON image_b64 (支持 data URL 前缀)."""
     if "file" in request.files:
-        raw = request.files["file"].read(MAX_FRAME_BYTES + 1)
-        if not raw or len(raw) > MAX_FRAME_BYTES:
+        raw = request.files["file"].read(max_bytes + 1)
+        if not raw or len(raw) > max_bytes:
+            return None
+        return raw
+    ctype = (request.content_type or "").split(";", 1)[0].strip().lower()
+    if ctype in ("image/jpeg", "image/jpg", "application/octet-stream"):
+        if request.content_length and request.content_length > max_bytes:
+            return None
+        raw = request.stream.read(max_bytes + 1)
+        if not raw or len(raw) > max_bytes:
             return None
         return raw
     payload = request.get_json(silent=True) or {}
@@ -173,7 +181,7 @@ def _read_uploaded_image_bytes() -> bytes | None:
         raw = base64.b64decode(b64, validate=False)
     except Exception:
         return None
-    if not raw or len(raw) > MAX_FRAME_BYTES:
+    if not raw or len(raw) > max_bytes:
         return None
     return raw
 
@@ -1112,12 +1120,12 @@ def upload_preview_frame(session_id: str):
 
 @bp.post("/api/desk/sessions/<session_id>/live-frame")
 def upload_live_frame(session_id: str):
-    """接收摄像头/边缘桥接器推送的轻量实时预览帧 (单槽循环覆盖 /dev/shm，上限 2MB，零 AI 开销)."""
+    """接收摄像头/边缘桥接器推送的轻量实时预览帧 (支持裸 JPEG / multipart / base64，单槽覆盖 /dev/shm，上限 2MB)."""
     s, err = _resolve_camera_or_student_session(session_id)
     if err:
         return err
-    raw = _read_uploaded_image_bytes()
-    if not raw or len(raw) > 2 * 1024 * 1024:
+    raw = _read_uploaded_image_bytes(max_bytes=2 * 1024 * 1024)
+    if not raw:
         return jsonify({"error": "invalid_live_image"}), 400
     rev = desk_store.set_live_frame(s, raw)
     if rev is None:

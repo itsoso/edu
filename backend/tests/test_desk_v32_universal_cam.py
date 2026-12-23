@@ -273,3 +273,40 @@ def test_hardware_camera_bridge_processor_and_client(client, helpers, tmp_path: 
     )
     assert bridge2.auto_connect() is True
     assert bridge2.session_id == sid
+
+
+def test_raw_jpeg_live_upload_and_bridge_sharpness_gate(client, helpers):
+    helpers.register_student(client, username="raw_live_kid")
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    pair = client.post("/api/desk/pair", json={"code": sess["pair_code"]}).get_json()
+    cam_token = pair["camera_token"]
+
+    jpg = _make_jpeg((180, 210, 195))
+    r_raw = client.post(
+        f"/api/desk/sessions/{sid}/live-frame",
+        data=jpg,
+        content_type="image/jpeg",
+        headers={"X-Desk-Camera-Token": cam_token},
+    )
+    assert r_raw.status_code == 200
+    assert r_raw.get_json()["live_revision"] == 1
+    assert client.get(f"/api/desk/sessions/{sid}/live-frame").data == jpg
+
+    # Oversized raw live frame (>2MB) is rejected cleanly with 400
+    r_big = client.post(
+        f"/api/desk/sessions/{sid}/live-frame",
+        data=b"x" * (2 * 1024 * 1024 + 16),
+        content_type="image/jpeg",
+        headers={"X-Desk-Camera-Token": cam_token},
+    )
+    assert r_big.status_code == 400
+
+    # Sharpness gate: crisp high-contrast lines beat flat blurry frame
+    flat = Image.new("RGB", (320, 240), (200, 200, 200))
+    crisp = Image.new("RGB", (320, 240), (245, 245, 245))
+    d = ImageDraw.Draw(crisp)
+    for y in range(20, 220, 16):
+        d.line((20, y, 300, y), fill=(20, 20, 20), width=2)
+    assert DeskFrameProcessor.compute_sharpness_score(crisp) > DeskFrameProcessor.compute_sharpness_score(flat) + 10.0
+    assert DeskFrameProcessor.pick_sharpest_frame([flat, crisp, flat]) is crisp

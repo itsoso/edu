@@ -827,28 +827,40 @@ export default function DeskCameraScreen({ navigation }: any) {
     return () => sub.remove()
   }, [])
 
-  // 按需实时推流：仅在观测台开启 live_view 且未暂停/未执行高清抓拍时，每秒推一帧 720p 轻量图到 /dev/shm
+  // 按需实时推流：优先走零快门原生预览帧直出（2fps、零快门声、零对焦干扰），老桥接回退至轻拍
   useEffect(() => {
     if (!paired || remoteEnded || remotePaused || !remoteLiveView || !cameraReady) return
     if (!deskCameraNative.isSupported) return
     let cancelled = false
     let timerId: ReturnType<typeof setTimeout> | null = null
+    const useZeroShutter = deskCameraNative.supportsLiveFrameGrab()
+    const intervalMs = useZeroShutter ? 500 : 950
 
     const pushOnce = async () => {
       if (cancelled) return
       const info = pairedRef.current
+      const busyBlocked = !useZeroShutter && captureInFlightRef.current
       if (
         info &&
         appActiveRef.current &&
         !remotePausedRef.current &&
         !remoteEndedRef.current &&
-        !captureInFlightRef.current &&
+        !busyBlocked &&
         !livePushInFlightRef.current
       ) {
         livePushInFlightRef.current = true
         let tempUri: string | null = null
         try {
-          if (deskCameraNative.supportsFileCapture()) {
+          if (useZeroShutter) {
+            const cap = await deskCameraNative.grabLiveFrameFile({
+              maxEdge: 720,
+              quality: 0.58,
+            })
+            tempUri = cap.uri
+            if (!cancelled) {
+              await api.uploadDeskLiveFrameFile(info.sessionId, cap.uri, info.cameraToken)
+            }
+          } else if (deskCameraNative.supportsFileCapture()) {
             const cap = await deskCameraNative.captureStillFile({
               deskew: false,
               maxEdge: 720,
@@ -882,7 +894,7 @@ export default function DeskCameraScreen({ navigation }: any) {
       if (!cancelled) {
         timerId = setTimeout(() => {
           void pushOnce()
-        }, 950)
+        }, intervalMs)
       }
     }
 

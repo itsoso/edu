@@ -11,8 +11,11 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.YuvImage
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -25,11 +28,13 @@ import androidx.annotation.OptIn
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
@@ -52,7 +57,9 @@ import java.util.UUID
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.regex.Pattern
 import kotlin.math.abs
 import kotlin.math.max
@@ -77,6 +84,18 @@ object EduDeskCameraCoordinator {
   @Volatile private var requestedZoom: Float = 1.0f
   @Volatile private var rotationDeg: Int = 0
   @Volatile private var requestedExposureBias: Float = -0.25f
+
+  private data class LiveFrameRequest(
+    val appContext: Context,
+    val maxEdge: Int,
+    val quality: Int,
+    val onSuccess: (uri: String, bytes: Int) -> Unit,
+    val onError: (code: String, msg: String) -> Unit
+  )
+
+  private val pendingLiveRequest = AtomicReference<LiveFrameRequest?>(null)
+  private var thermalListenerRef: Any? = null
+  private var thermalPowerManager: PowerManager? = null
 
   private var cameraProvider: ProcessCameraProvider? = null
   private var boundCamera: Camera? = null
@@ -225,6 +244,8 @@ object EduDeskCameraCoordinator {
           preview.setSurfaceProvider(pv.surfaceProvider)
         }
         applyZoomAndExposureLocked()
+        refocusCenterLocked()
+        registerThermalListener(appContext)
         onResult(true, null)
       } catch (e: Exception) {
         atomicRunning.set(false)
@@ -237,6 +258,8 @@ object EduDeskCameraCoordinator {
     atomicQrScan.set(false)
     atomicPaused.set(true)
     atomicRunning.set(false)
+    pendingLiveRequest.getAndSet(null)?.onError("camera_stopped", "Camera stopped")
+    unregisterThermalListener()
     resetDiffState()
     sweepTempFrames(appContext, removeAll = true)
     mainHandler.post {
@@ -290,6 +313,192 @@ object EduDeskCameraCoordinator {
         pv.rotation = normRot.toFloat()
       }
       applyZoomAndExposureLocked()
+      if (changed) {
+        refocusCenterLocked()
+      }
+    }
+  }
+
+  private fun refocusCenterLocked() {
+    val cam = boundCamera ?: return
+    try {
+      val factory = SurfaceOrientedMeteringPointFactory(1f, 1f)
+      val centerPt = factory.createPoint(0.5f, 0.5f)
+      val action = FocusMeteringAction.Builder(
+        centerPt,
+        FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+      ).setAutoCancelDuration(4, TimeUnit.SECONDS).build()
+      cam.cameraControl.startFocusAndMetering(action)
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun registerThermalListener(appContext: Context) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+    if (thermalListenerRef != null) return
+    try {
+      val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+      val listener = PowerManager.OnThermalStatusChangedListener { status ->
+        val level = when (status) {
+          PowerManager.THERMAL_STATUS_LIGHT -> "fair"
+          PowerManager.THERMAL_STATUS_MODERATE, PowerManager.THERMAL_STATUS_SEVERE -> "serious"
+          PowerManager.THERMAL_STATUS_CRITICAL,
+          PowerManager.THERMAL_STATUS_EMERGENCY,
+          PowerManager.THERMAL_STATUS_SHUTDOWN -> "critical"
+          else -> "nominal"
+        }
+        emit { m ->
+          m.putString("type", "thermal_state")
+          m.putString("level", level)
+        }
+      }
+      pm.addThermalStatusListener(ContextCompat.getMainExecutor(appContext), listener)
+      thermalPowerManager = pm
+      thermalListenerRef = listener
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun unregisterThermalListener() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+    val listener = thermalListenerRef as? PowerManager.OnThermalStatusChangedListener
+    val pm = thermalPowerManager
+    thermalListenerRef = null
+    thermalPowerManager = null
+    if (listener != null && pm != null) {
+      try {
+        pm.removeThermalStatusListener(listener)
+      } catch (_: Exception) {
+      }
+    }
+  }
+
+  fun grabLiveFrameFile(
+    appContext: Context,
+    maxEdge: Int,
+    quality: Double,
+    onSuccess: (uri: String, bytes: Int) -> Unit,
+    onError: (code: String, msg: String) -> Unit
+  ) {
+    if (!atomicRunning.get() || atomicPaused.get()) {
+      onError("camera_not_running", "Camera is not active")
+      return
+    }
+    val req = LiveFrameRequest(
+      appContext = appContext,
+      maxEdge = max(240, min(1280, maxEdge)),
+      quality = (quality * 100.0).roundToInt().coerceIn(35, 90),
+      onSuccess = onSuccess,
+      onError = onError
+    )
+    if (!pendingLiveRequest.compareAndSet(null, req)) {
+      onError("live_busy", "Live frame grab already in progress")
+      return
+    }
+    mainHandler.postDelayed({
+      if (pendingLiveRequest.compareAndSet(req, null)) {
+        req.onError("live_timeout", "No live analysis frame received")
+      }
+    }, 1500L)
+  }
+
+  private fun yuv420ToNv21(imageProxy: ImageProxy): ByteArray? {
+    if (imageProxy.planes.size < 3) return null
+    val w = imageProxy.width
+    val h = imageProxy.height
+    if (w < 2 || h < 2) return null
+    val nv21 = ByteArray(w * h + ((w + 1) / 2) * ((h + 1) / 2) * 2)
+
+    val yPlane = imageProxy.planes[0]
+    val yBuf = yPlane.buffer.duplicate()
+    val yLimit = yBuf.limit()
+    val yRowStride = yPlane.rowStride
+    val yPixStride = yPlane.pixelStride
+    var pos = 0
+    for (row in 0 until h) {
+      val rowStart = row * yRowStride
+      if (yPixStride == 1 && rowStart + w <= yLimit) {
+        yBuf.position(rowStart)
+        yBuf.get(nv21, pos, w)
+        pos += w
+      } else {
+        for (col in 0 until w) {
+          val idx = rowStart + col * yPixStride
+          nv21[pos++] = if (idx in 0 until yLimit) yBuf.get(idx) else 0
+        }
+      }
+    }
+
+    val uPlane = imageProxy.planes[1]
+    val vPlane = imageProxy.planes[2]
+    val uBuf = uPlane.buffer.duplicate()
+    val vBuf = vPlane.buffer.duplicate()
+    val uLimit = uBuf.limit()
+    val vLimit = vBuf.limit()
+    val uRowStride = uPlane.rowStride
+    val vRowStride = vPlane.rowStride
+    val uPixStride = uPlane.pixelStride
+    val vPixStride = vPlane.pixelStride
+    val halfH = h / 2
+    val halfW = w / 2
+    for (row in 0 until halfH) {
+      val uRowStart = row * uRowStride
+      val vRowStart = row * vRowStride
+      for (col in 0 until halfW) {
+        val vIdx = vRowStart + col * vPixStride
+        val uIdx = uRowStart + col * uPixStride
+        nv21[pos++] = if (vIdx in 0 until vLimit) vBuf.get(vIdx) else 128.toByte()
+        nv21[pos++] = if (uIdx in 0 until uLimit) uBuf.get(uIdx) else 128.toByte()
+      }
+    }
+    return nv21
+  }
+
+  private fun encodeLiveNv21ToFile(
+    nv21: ByteArray,
+    srcW: Int,
+    srcH: Int,
+    sensorRotDeg: Int,
+    req: LiveFrameRequest
+  ) {
+    try {
+      val rawOut = ByteArrayOutputStream()
+      val yuv = YuvImage(nv21, ImageFormat.NV21, srcW, srcH, null)
+      yuv.compressToJpeg(Rect(0, 0, srcW, srcH), 80, rawOut)
+      val rawBytes = rawOut.toByteArray()
+
+      var sample = 1
+      val srcMax = max(srcW, srcH)
+      while (srcMax / (sample * 2) >= req.maxEdge) {
+        sample *= 2
+      }
+      val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+      var bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts)
+        ?: throw IllegalStateException("Decode live frame failed")
+
+      val totalRot = (sensorRotDeg + rotationDeg) % 360
+      val longEdge = max(bmp.width, bmp.height)
+      val scale = if (longEdge > req.maxEdge) req.maxEdge.toFloat() / longEdge.toFloat() else 1.0f
+      if (totalRot != 0 || scale < 0.999f) {
+        val m = Matrix().apply {
+          if (scale < 0.999f) postScale(scale, scale)
+          if (totalRot != 0) postRotate(totalRot.toFloat())
+        }
+        val transformed = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        if (transformed !== bmp) {
+          bmp.recycle()
+          bmp = transformed
+        }
+      }
+      val finalOut = ByteArrayOutputStream()
+      bmp.compress(Bitmap.CompressFormat.JPEG, req.quality, finalOut)
+      bmp.recycle()
+      val jpg = finalOut.toByteArray()
+      val outFile = File(req.appContext.cacheDir, "edu_desk_live_${UUID.randomUUID().toString().take(8)}.jpg")
+      FileOutputStream(outFile).use { it.write(jpg) }
+      req.onSuccess("file://${outFile.absolutePath}", jpg.size)
+    } catch (e: Exception) {
+      req.onError("live_encode_failed", e.message ?: "Live frame encode failed")
     }
   }
 
@@ -357,6 +566,28 @@ object EduDeskCameraCoordinator {
           imageProxy.close()
         }
       return
+    }
+
+    // 1.5. Zero-shutter live frame grab (bypasses ImageCapture shutter & 1fps motion throttle)
+    if (!atomicPaused.get()) {
+      val liveReq = pendingLiveRequest.getAndSet(null)
+      if (liveReq != null) {
+        val nv21 = try {
+          yuv420ToNv21(imageProxy)
+        } catch (_: Exception) {
+          null
+        }
+        val w = imageProxy.width
+        val h = imageProxy.height
+        val sRot = imageProxy.imageInfo.rotationDegrees
+        if (nv21 != null) {
+          processingExecutor.execute {
+            encodeLiveNv21ToFile(nv21, w, h, sRot, liveReq)
+          }
+        } else {
+          liveReq.onError("live_invalid_frame", "YUV buffer unavailable")
+        }
+      }
     }
 
     // 2. Active observation mode: 1fps lightweight Y-plane 48x36 luma diff

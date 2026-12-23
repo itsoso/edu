@@ -45,6 +45,10 @@ type NativeCameraModuleType = {
     maxEdge?: number
     quality?: number
   }) => Promise<CapturedStillFile>
+  grabLiveFrameFile?: (options: {
+    maxEdge?: number
+    quality?: number
+  }) => Promise<CapturedStillFile>
   cleanupTempFile?: (uri: string) => void
   getDeviceTelemetry?: () => Promise<DeskDeviceTelemetry>
   saveBase64TempFile?: (b64: string, filename: string) => Promise<CapturedStillFile>
@@ -149,6 +153,21 @@ export const deskCameraNative = {
       deskew: opts?.deskew ?? true,
       maxEdge: opts?.maxEdge ?? 1600,
       quality: opts?.quality ?? 0.84,
+    })
+  },
+
+  supportsLiveFrameGrab(): boolean {
+    return typeof rawModule?.grabLiveFrameFile === 'function'
+  },
+
+  async grabLiveFrameFile(opts?: {
+    maxEdge?: number
+    quality?: number
+  }): Promise<CapturedStillFile> {
+    if (!rawModule?.grabLiveFrameFile) throw new Error('native_live_grab_unavailable')
+    return rawModule.grabLiveFrameFile({
+      maxEdge: opts?.maxEdge ?? 720,
+      quality: opts?.quality ?? 0.58,
     })
   },
 

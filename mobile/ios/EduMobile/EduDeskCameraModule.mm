@@ -47,6 +47,10 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
                     returnFile:(BOOL)returnFile
                        resolve:(RCTPromiseResolveBlock)resolve
                         reject:(RCTPromiseRejectBlock)reject;
+- (void)grabLiveFrameWithMaxEdge:(CGFloat)maxEdge
+                         quality:(CGFloat)quality
+                         resolve:(RCTPromiseResolveBlock)resolve
+                          reject:(RCTPromiseRejectBlock)reject;
 - (void)cleanupTempFileUri:(NSString *)uri;
 @end
 
@@ -139,9 +143,17 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
   std::atomic<bool> _atomicPaused;
   std::atomic<double> _atomicVisionIntervalSec;
   std::atomic<bool> _visionBusy;
+  std::atomic<NSInteger> _atomicRotationDeg;
   NSInteger _rotationDeg;
   CGFloat _requestedZoom;
   float _requestedExposureBias;
+
+  // _visionQueue-exclusive zero-shutter live frame promise state
+  RCTPromiseResolveBlock _pendingLiveResolve;
+  RCTPromiseRejectBlock _pendingLiveReject;
+  NSUUID *_pendingLiveToken;
+  CGFloat _pendingLiveMaxEdge;
+  CGFloat _pendingLiveQuality;
 
   // _visionQueue-exclusive state (zero ObjC NSNumber allocations per tick)
   NSTimeInterval _lastSampleTs;
@@ -203,6 +215,7 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
     _requestedZoom = 1.0;
     _requestedExposureBias = -0.25f;
     _rotationDeg = 0;
+    _atomicRotationDeg.store(0);
     _atomicQrScan.store(false);
     _atomicPaused.store(false);
     _atomicVisionIntervalSec.store(1.0);
@@ -561,10 +574,54 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
   }
 }
 
+- (void)cancelPendingLiveFrameOnVisionQueueWithCode:(NSString *)code message:(NSString *)msg {
+  if (_pendingLiveReject) {
+    RCTPromiseRejectBlock reject = _pendingLiveReject;
+    _pendingLiveResolve = nil;
+    _pendingLiveReject = nil;
+    _pendingLiveToken = nil;
+    reject(code, msg, nil);
+  }
+}
+
+- (void)grabLiveFrameWithMaxEdge:(CGFloat)maxEdge
+                         quality:(CGFloat)quality
+                         resolve:(RCTPromiseResolveBlock)resolve
+                          reject:(RCTPromiseRejectBlock)reject {
+  CGFloat clampedEdge = MAX(240.0, MIN(1280.0, maxEdge));
+  CGFloat clampedQuality = MAX(0.35, MIN(0.9, quality));
+  dispatch_async(_visionQueue, ^{
+    if (self->_atomicPaused.load()) {
+      reject(@"camera_paused", @"Camera is paused", nil);
+      return;
+    }
+    if (self->_pendingLiveReject) {
+      reject(@"live_busy", @"Live frame grab already in progress", nil);
+      return;
+    }
+    NSUUID *token = [NSUUID UUID];
+    self->_pendingLiveResolve = [resolve copy];
+    self->_pendingLiveReject = [reject copy];
+    self->_pendingLiveToken = token;
+    self->_pendingLiveMaxEdge = clampedEdge;
+    self->_pendingLiveQuality = clampedQuality;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   self->_visionQueue, ^{
+                     if ([self->_pendingLiveToken isEqual:token]) {
+                       [self cancelPendingLiveFrameOnVisionQueueWithCode:@"live_timeout"
+                                                                 message:@"No video frame received"];
+                     }
+                   });
+  });
+}
+
 - (void)stop {
   _atomicQrScan.store(false);
   _atomicPaused.store(true);
   [self scheduleResetDiffState];
+  dispatch_async(_visionQueue, ^{
+    [self cancelPendingLiveFrameOnVisionQueueWithCode:@"camera_stopped" message:@"Camera stopped"];
+  });
   dispatch_async(_processingQueue, ^{
     [self sweepTempFramesOnProcessingQueueRemoveAll:YES];
   });
@@ -623,6 +680,7 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
     BOOL changed =
         (fabs(zoom - self->_requestedZoom) > 0.01) || (norm != self->_rotationDeg) || exposureChanged;
     self->_rotationDeg = norm;
+    self->_atomicRotationDeg.store(norm);
     [self applyZoomOnQueue:zoom];
     if (exposureBias != nil) {
       [self applyExposureBiasOnQueue:[exposureBias floatValue]];
@@ -639,6 +697,10 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
 }
 
 - (void)handleSessionInterrupted:(NSNotification *)note {
+  dispatch_async(_visionQueue, ^{
+    [self cancelPendingLiveFrameOnVisionQueueWithCode:@"camera_interrupted"
+                                              message:@"Camera interrupted"];
+  });
   dispatch_async(_sessionQueue, ^{
     [self cancelPendingPhotoOnQueueWithCode:@"camera_interrupted" message:@"Camera interrupted"];
     [self emitEvent:@{@"type" : @"interrupted"}];
@@ -1158,6 +1220,74 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
            fromConnection:(AVCaptureConnection *)connection {
   if (_atomicPaused.load() || _atomicQrScan.load()) return;
+
+  // 零快门实时抽帧：在 1fps Vision 节流之前直接消费活体 CVPixelBuffer，毫秒级 Metal 编码，彻底绕过 AVCapturePhotoOutput
+  if (_pendingLiveResolve != nil) {
+    RCTPromiseResolveBlock liveResolve = _pendingLiveResolve;
+    RCTPromiseRejectBlock liveReject = _pendingLiveReject;
+    CGFloat maxEdge = _pendingLiveMaxEdge;
+    CGFloat quality = _pendingLiveQuality;
+    _pendingLiveResolve = nil;
+    _pendingLiveReject = nil;
+    _pendingLiveToken = nil;
+
+    CVPixelBufferRef livePb = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (livePb) {
+      CVPixelBufferRetain(livePb);
+      NSInteger rotDeg = _atomicRotationDeg.load();
+      dispatch_async(_processingQueue, ^{
+        @autoreleasepool {
+          CIImage *ci = [CIImage imageWithCVPixelBuffer:livePb];
+          // 后置摄像头视频缓冲原生为横屏向右，先转正为竖屏再叠加用户旋转角
+          ci = [ci imageByApplyingOrientation:kCGImagePropertyOrientationRight];
+          ci = [self applyExtraRotation:rotDeg toImage:ci];
+          CGRect ext = ci.extent;
+          if (CGRectIsEmpty(ext) || CGRectIsInfinite(ext)) {
+            CVPixelBufferRelease(livePb);
+            liveReject(@"live_invalid_frame", @"Empty live video frame", nil);
+            return;
+          }
+          CGFloat longEdge = MAX(ext.size.width, ext.size.height);
+          if (longEdge > maxEdge && longEdge > 1.0) {
+            CGFloat scale = maxEdge / longEdge;
+            ci = [ci imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+          }
+          CGRect outRect = CGRectIntegral(ci.extent);
+          CIImage *cropped = [ci imageByCroppingToRect:outRect];
+          if (outRect.origin.x != 0.0 || outRect.origin.y != 0.0) {
+            cropped = [cropped
+                imageByApplyingTransform:CGAffineTransformMakeTranslation(-outRect.origin.x,
+                                                                          -outRect.origin.y)];
+          }
+          NSData *jpeg = [self->_photoCiContext
+              JPEGRepresentationOfImage:cropped
+                             colorSpace:self->_rgbColorSpace
+                                options:@{
+                                  (id)kCGImageDestinationLossyCompressionQuality : @(quality)
+                                }];
+          CVPixelBufferRelease(livePb);
+          if (!jpeg.length) {
+            liveReject(@"live_encode_failed", @"Failed to encode live JPEG", nil);
+            return;
+          }
+          NSString *name = [NSString
+              stringWithFormat:@"edu_desk_live_%@.jpg",
+                               [[NSUUID UUID].UUIDString substringToIndex:8]];
+          NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+          NSError *wErr = nil;
+          if (![jpeg writeToFile:path options:NSDataWritingAtomic error:&wErr]) {
+            liveReject(@"live_write_failed", wErr.localizedDescription ?: @"Write failed", wErr);
+            return;
+          }
+          NSString *uri = [NSURL fileURLWithPath:path].absoluteString;
+          liveResolve(@{@"uri" : uri, @"bytes" : @(jpeg.length)});
+        }
+      });
+    } else if (liveReject) {
+      liveReject(@"live_invalid_buffer", @"No pixel buffer available", nil);
+    }
+  }
+
   NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
   if (now - _lastSampleTs < _atomicVisionIntervalSec.load()) return;
   bool expected = false;
@@ -1337,6 +1467,17 @@ RCT_EXPORT_METHOD(captureStillFile:(NSDictionary *)options
                                                  returnFile:YES
                                                     resolve:resolve
                                                      reject:reject];
+}
+
+RCT_EXPORT_METHOD(grabLiveFrameFile:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+  CGFloat maxEdge = options[@"maxEdge"] ? [options[@"maxEdge"] doubleValue] : 720.0;
+  CGFloat quality = options[@"quality"] ? [options[@"quality"] doubleValue] : 0.58;
+  [[EduDeskCameraCoordinator shared] grabLiveFrameWithMaxEdge:maxEdge
+                                                      quality:quality
+                                                      resolve:resolve
+                                                       reject:reject];
 }
 
 RCT_EXPORT_METHOD(cleanupTempFile:(NSString *)uri) {

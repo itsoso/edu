@@ -35,6 +35,7 @@ type Props = {
     triggerPreview?: boolean
   ) => void
   onCaptureClean?: () => void
+  onCaptureDraft?: () => void
   onScanSheet?: () => void
   onOpenLightbox?: (source: ImageSourcePropType, title: string, subtitle?: string) => void
 }
@@ -55,6 +56,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   onToggleLiveView,
   onUpdateCameraSettings,
   onCaptureClean,
+  onCaptureDraft,
   onScanSheet,
   onOpenLightbox,
 }: Props) {
@@ -67,19 +69,48 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   const [frontSlot, setFrontSlot] = useState<0 | 1>(0)
   const [liveReady, setLiveReady] = useState(false)
   const [liveError, setLiveError] = useState<string | null>(null)
+  const [shownRev, setShownRev] = useState(0)
   const latestRevRef = useRef(0)
   const slotsRef = useRef<[number, number]>([0, 0])
   const frontSlotRef = useRef<0 | 1>(0)
   const appActiveRef = useRef(AppState.currentState !== 'background')
+  const liveViewOnRef = useRef(liveViewOn)
+  const onToggleLiveViewRef = useRef(onToggleLiveView)
+  const bgSleepTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   slotsRef.current = slots
   frontSlotRef.current = frontSlot
+  liveViewOnRef.current = liveViewOn
+  onToggleLiveViewRef.current = onToggleLiveView
 
   useEffect(() => {
+    let unmounted = false
     const sub = AppState.addEventListener('change', (next: AppStateStatus) => {
-      appActiveRef.current = next !== 'background'
+      const active = next !== 'background'
+      appActiveRef.current = active
+      if (!active) {
+        // 观测台切入后台超过 3 秒自动关掉实时流，替灯杆摄像头省电降温
+        if (liveViewOnRef.current && !bgSleepTimerRef.current) {
+          bgSleepTimerRef.current = setTimeout(() => {
+            bgSleepTimerRef.current = null
+            if (!unmounted && !appActiveRef.current && liveViewOnRef.current) {
+              onToggleLiveViewRef.current(false)
+            }
+          }, 3000)
+        }
+      } else if (bgSleepTimerRef.current) {
+        clearTimeout(bgSleepTimerRef.current)
+        bgSleepTimerRef.current = null
+      }
     })
-    return () => sub.remove()
+    return () => {
+      unmounted = true
+      sub.remove()
+      if (bgSleepTimerRef.current) {
+        clearTimeout(bgSleepTimerRef.current)
+        bgSleepTimerRef.current = null
+      }
+    }
   }, [])
 
   // sessionId 切换时无条件清零，防止新会话 revision 从 1 开始被旧 latestRevRef 拦截
@@ -88,6 +119,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
     slotsRef.current = [0, 0]
     setSlots([0, 0])
     setFrontSlot(0)
+    setShownRev(0)
     setLiveReady(false)
     setLiveError(null)
   }, [sessionId])
@@ -98,6 +130,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
       latestRevRef.current = 0
       slotsRef.current = [0, 0]
       setSlots([0, 0])
+      setShownRev(0)
       setLiveReady(false)
       setLiveError(null)
     }
@@ -112,7 +145,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
 
     const tick = async () => {
       if (cancelled) return
-      let nextDelayMs = 750
+      let nextDelayMs = 500
       if (!inFlight && appActiveRef.current) {
         inFlight = true
         try {
@@ -140,7 +173,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
             return
           }
           failCount += 1
-          nextDelayMs = Math.min(5000, 750 * Math.pow(2, Math.min(failCount, 3)))
+          nextDelayMs = Math.min(5000, 500 * Math.pow(2, Math.min(failCount, 3)))
           if (failCount >= 2) {
             setLiveError('网络波动，正在自动重连…')
           }
@@ -209,7 +242,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
               : liveError
                 ? liveError
                 : liveReady
-                  ? '实时摄像头画面'
+                  ? `实时画面${shownRev > 0 ? ` · #${shownRev}` : ''}`
                   : '连接实时画面中…'}
           </Text>
         </View>
@@ -247,7 +280,10 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
             onLoad={() => {
               setLiveReady(true)
               const [r0, r1] = slotsRef.current
-              if (r0 > r1) setFrontSlot(0)
+              if (r0 > r1) {
+                setFrontSlot(0)
+                setShownRev(r0)
+              }
             }}
           />
         )}
@@ -260,7 +296,10 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
             onLoad={() => {
               setLiveReady(true)
               const [r0, r1] = slotsRef.current
-              if (r1 > r0) setFrontSlot(1)
+              if (r1 > r0) {
+                setFrontSlot(1)
+                setShownRev(r1)
+              }
             }}
           />
         )}
@@ -315,6 +354,19 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
               ]}
             >
               <Text style={styles.captureBtnText}>📸 定格原题</Text>
+            </Pressable>
+          )}
+          {onCaptureDraft && (
+            <Pressable
+              disabled={remoteShutterBusy || paused}
+              onPress={onCaptureDraft}
+              style={({ pressed }) => [
+                styles.miniChip,
+                (remoteShutterBusy || paused) && { opacity: 0.45 },
+                pressed && styles.pressed,
+              ]}
+            >
+              <Text style={styles.miniChipText}>📝 同步草稿</Text>
             </Pressable>
           )}
           {onScanSheet && (

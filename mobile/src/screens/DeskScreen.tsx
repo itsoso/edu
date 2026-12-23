@@ -84,6 +84,7 @@ import DeskLiveStatusStrip from '../components/DeskLiveStatusStrip'
 import DeskMicroBoardCard from '../components/DeskMicroBoardCard'
 import DeskParentWeeklyCard from '../components/DeskParentWeeklyCard'
 import DeskParkModal, { DeskParkSubmitPayload } from '../components/DeskParkModal'
+import DeskPhoneThumbBar from '../components/DeskPhoneThumbBar'
 import DeskSheetMapModal from '../components/DeskSheetMapModal'
 import DeskSplitRailPanel from '../components/DeskSplitRailPanel'
 import DeskStartCard from '../components/DeskStartCard'
@@ -1851,29 +1852,33 @@ export default function DeskScreen({ navigation, route }: any) {
     }
   }, [])
 
-  const handleGenerateWeekendDrill = useCallback(async (focusReason?: DeskStuckReason | '') => {
-    if (drillLoadingRef.current) return
-    drillLoadingRef.current = true
-    setDrillLoading(true)
-    setError(null)
-    try {
-      const res = await api.generateDeskWeekendDrill({
-        days: 14,
-        focus_reason: focusReason || '',
-        count: 3,
-      })
-      setWeekendDrill(res)
-      setRevealedDrillIdx({})
-      if ((res.real_photo_cards?.length || 0) + (res.drills?.length || 0) > 0) {
-        setDrillModalOpen(true)
+  const handleGenerateWeekendDrill = useCallback(
+    async (focusReason?: DeskStuckReason | '', subject?: DeskSubject | '') => {
+      if (drillLoadingRef.current) return
+      drillLoadingRef.current = true
+      setDrillLoading(true)
+      setError(null)
+      try {
+        const res = await api.generateDeskWeekendDrill({
+          days: 14,
+          focus_reason: focusReason || '',
+          count: 3,
+          subject: subject || 'all',
+        })
+        setWeekendDrill(res)
+        setRevealedDrillIdx({})
+        if ((res.real_photo_cards?.length || 0) + (res.drills?.length || 0) > 0) {
+          setDrillModalOpen(true)
+        }
+      } catch (e: any) {
+        setError(e?.message || '生成周末破题卡失败，请稍后重试')
+      } finally {
+        drillLoadingRef.current = false
+        setDrillLoading(false)
       }
-    } catch (e: any) {
-      setError(e?.message || '生成周末破题卡失败，请稍后重试')
-    } finally {
-      drillLoadingRef.current = false
-      setDrillLoading(false)
-    }
-  }, [])
+    },
+    []
+  )
 
   const handleCloseWeekendDrill = useCallback(() => setWeekendDrill(null), [])
   const handleOpenDrillModal = useCallback(() => setDrillModalOpen(true), [])
@@ -1914,8 +1919,8 @@ export default function DeskScreen({ navigation, route }: any) {
     [handleRevokeTrustedCamera]
   )
   const handleGenerateWeekendDrillVoid = useCallback(
-    (r?: DeskStuckReason | '') => {
-      void handleGenerateWeekendDrill(r)
+    (r?: DeskStuckReason | '', subject?: DeskSubject | '') => {
+      void handleGenerateWeekendDrill(r, subject)
     },
     [handleGenerateWeekendDrill]
   )
@@ -2413,6 +2418,31 @@ export default function DeskScreen({ navigation, route }: any) {
       }
       return
     }
+    if (cmd.intent === 'capture_clean') {
+      if (cur.camera_connected && !remoteShutterBusyRef.current) {
+        showToastNotice('🎙️ 收到：正在拍干净原题，请移开手稍等 2 秒…', 2800)
+        if (voicePrefsRef.current.ttsEnabled && deskVoiceNative.isSupported) {
+          deskVoiceNative.speak('好的，正在拍干净原题，请移开手稍等两秒。')
+        }
+        void handleRemoteCameraCapture('capture_clean')
+      }
+      return
+    }
+    if (cmd.intent === 'park') {
+      showToastNotice('🎙️ 收到：留个记号先做下一题，选一下卡点就好', 2600)
+      setShowParkModal(true)
+      return
+    }
+    if (cmd.intent === 'finish') {
+      if (!parkBusyRef.current && !verifyBusyRef.current && !hintLoadingRef.current) {
+        showToastNotice('🎙️ 收到：这一题收笔完成！', 2400)
+        if (voicePrefsRef.current.ttsEnabled && deskVoiceNative.isSupported) {
+          deskVoiceNative.speak('太棒了，这一题已收笔，准备下一题吧。')
+        }
+        void handleFinish(false)
+      }
+      return
+    }
     if (cmd.intent === 'hint') {
       if (hintLoadingRef.current) return
       const isClarifying = activeHintRef.current?.action === 'clarify_reading'
@@ -2831,6 +2861,7 @@ export default function DeskScreen({ navigation, route }: any) {
                   onToggleLiveView={handleToggleLiveView}
                   onUpdateCameraSettings={handleUpdateCameraSettingsVoid}
                   onCaptureClean={triggerCaptureCleanFromStrip}
+                  onCaptureDraft={triggerCaptureDraftFromStrip}
                   onOpenLightbox={openLightboxSource}
                 />
               )}
@@ -3612,6 +3643,31 @@ export default function DeskScreen({ navigation, route }: any) {
           />
         )}
       </ScrollView>
+
+      {/* 单手机立式伴学底部固定拇指盲操栏（窄屏/竖屏做题态常驻，一指即达免滚屏） */}
+      {!isWideSplit && problem && !showCorrection && (
+        <DeskPhoneThumbBar
+          paused={Boolean(session?.paused)}
+          hasCleanFrame={Boolean(problem.has_clean_frame)}
+          cameraConnected={Boolean(session?.camera_connected)}
+          voiceSupported={deskVoiceNative.isSupported}
+          voiceListening={voiceListeningMode === 'oneshot'}
+          hintsUsed={hintsUsed}
+          maxHints={maxHints}
+          hintLoading={hintLoading}
+          verifyLoading={verifyLoading}
+          finishBusy={parkBusy}
+          remoteBusy={remoteShutterBusy}
+          onVoiceAsk={() => void handleTapOneShotVoice()}
+          onCaptureClean={triggerCaptureCleanFromStrip}
+          onCaptureDraft={triggerCaptureDraftFromStrip}
+          onRequestHint={() => void handleRequestHint()}
+          onVerifySolution={() => void handleVerifySolution()}
+          onFinishSolved={() => void handleFinish(false)}
+          onTogglePause={() => void handleTogglePause()}
+          onOpenPark={() => setShowParkModal(true)}
+        />
+      )}
 
       {/* 体面止损弹窗（独立持有输入状态，打字不重绘整页） */}
       <DeskParkModal

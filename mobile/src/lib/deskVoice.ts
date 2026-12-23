@@ -147,7 +147,7 @@ export function mathTextToSpeech(raw: string): string {
 
 export type ParsedVoiceCommand = {
   matched: boolean
-  intent: 'hint' | 'verify' | 'misread' | 'pause' | 'none'
+  intent: 'hint' | 'verify' | 'capture_clean' | 'finish' | 'park' | 'misread' | 'pause' | 'none'
   studentNote: string
 }
 
@@ -170,10 +170,22 @@ const WAKE_PHRASES = [
   '核对解答',
   '算对了吗',
   '写对了吗',
+  '定格原题',
+  '拍一下原题',
+  '拍原题',
+  '重拍原题',
+  '写完了下一题',
+  '做完了下一题',
 ] as const
 
 const MISREAD_PATTERNS = [/看错了/, /识别错了/, /认错了/, /读错了/]
 const PAUSE_PATTERNS = [/暂停一下/, /先暂停/, /停一下/]
+const CAPTURE_CLEAN_PATTERNS = [/定格原题/, /拍一下原题/, /重拍原题/, /重新拍题/, /^拍原题$/]
+const PARK_PATTERNS = [/先跳过/, /留个记号/, /留记号/]
+const FINISH_PATTERNS = [
+  /^(?:这题|这道题)?(?:写完了|做完了)[，,、]?(?:下一题)?$/,
+  /^(?:换|切|做)?下一题$/,
+]
 const VERIFY_PATTERNS = [
   /核对/,
   /检查一下/,
@@ -228,6 +240,15 @@ export function parseVoiceCommand(
   }
   if (PAUSE_PATTERNS.some((p) => p.test(body) || p.test(cleaned))) {
     return { matched: true, intent: 'pause', studentNote: '' }
+  }
+  if (CAPTURE_CLEAN_PATTERNS.some((p) => p.test(body) || p.test(cleaned))) {
+    return { matched: true, intent: 'capture_clean', studentNote: '' }
+  }
+  if (PARK_PATTERNS.some((p) => p.test(body) || p.test(cleaned))) {
+    return { matched: true, intent: 'park', studentNote: '' }
+  }
+  if (FINISH_PATTERNS.some((p) => p.test(body))) {
+    return { matched: true, intent: 'finish', studentNote: '' }
   }
   if (VERIFY_PATTERNS.some((p) => p.test(body) || p.test(cleaned))) {
     return { matched: true, intent: 'verify', studentNote: body.slice(0, 80) }
