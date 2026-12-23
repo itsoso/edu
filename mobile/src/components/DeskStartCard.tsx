@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
+import type { DeskSubject } from '../lib/api'
 import {
   DESK_RHYTHM_PRESETS,
   DESK_SLEEP_HOURS,
@@ -9,11 +10,13 @@ import {
 
 type Props = {
   isTablet: boolean
+  subject?: DeskSubject
   rhythmKey: DeskRhythmKey
   experimentMode: 'A_timer' | 'B_vision'
   sleepGuard: boolean
   sleepGuardHour: DeskSleepGuardHour
   starting?: boolean
+  onChangeSubject?: (subject: DeskSubject) => void
   onChangeRhythm: (key: DeskRhythmKey) => void
   onChangeExperimentMode: (mode: 'A_timer' | 'B_vision') => void
   onChangeSleepGuard: (enabled: boolean) => void
@@ -27,11 +30,13 @@ type Props = {
  */
 const DeskStartCard = React.memo(function DeskStartCard({
   isTablet,
+  subject = '数学',
   rhythmKey,
   experimentMode,
   sleepGuard,
   sleepGuardHour,
   starting = false,
+  onChangeSubject,
   onChangeRhythm,
   onChangeExperimentMode,
   onChangeSleepGuard,
@@ -39,6 +44,7 @@ const DeskStartCard = React.memo(function DeskStartCard({
   onStartProblem,
 }: Props) {
   const [problemLabel, setProblemLabel] = useState('')
+  const isScience = subject === '科学'
 
   const triggerStart = () => {
     if (starting) return
@@ -47,10 +53,36 @@ const DeskStartCard = React.memo(function DeskStartCard({
 
   return (
     <View style={[styles.panel, isTablet && { flex: 3 }]}>
-      <Text style={styles.eyebrow}>难题陪练模式</Text>
-      <Text style={styles.heroTitle}>挑一道想认真啃的数学题</Text>
+      <View style={styles.topRow}>
+        <Text style={styles.eyebrow}>难题陪练模式</Text>
+        <View style={styles.subjectSwitch}>
+          {(['数学', '科学'] as const).map((sub) => {
+            const active = subject === sub
+            return (
+              <Pressable
+                key={sub}
+                onPress={() => onChangeSubject?.(sub)}
+                style={({ pressed }) => [
+                  styles.subjectPill,
+                  active && styles.subjectPillActive,
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text style={[styles.subjectPillText, active && styles.subjectPillTextActive]}>
+                  {sub === '科学' ? '🔬 科学' : '📐 数学'}
+                </Text>
+              </Pressable>
+            )
+          })}
+        </View>
+      </View>
+      <Text style={styles.heroTitle}>
+        {isScience ? '挑一道想啃透的初三科学题' : '挑一道想认真啃的数学题'}
+      </Text>
       <Text style={styles.heroDesc}>
-        普通基础题照常写就好。遇到几何综合或二次函数难题再开陪练，一次最多给 2 句短问句，绝不剧透答案。
+        {isScience
+          ? '覆盖浙教版初三物理力学/电学与化学酸碱盐综合题，支持不剧透启发提示与写完秒核对解答。'
+          : '普通基础题照常写就好。遇到几何综合或二次函数难题再开陪练，一次最多给 2 句短问句，绝不剧透答案。'}
       </Text>
 
       <View style={styles.formRow}>
@@ -170,6 +202,39 @@ const styles = StyleSheet.create({
     gap: 14,
   },
   eyebrow: { color: '#89b5a2', fontSize: 11, letterSpacing: 1.4, fontWeight: '600' },
+  topRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  subjectSwitch: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  subjectPill: {
+    borderRadius: 99,
+    borderWidth: 1,
+    borderColor: '#2a544b',
+    backgroundColor: '#0e231f',
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+  },
+  subjectPillActive: {
+    backgroundColor: '#daf1ce',
+    borderColor: '#b9e6b2',
+  },
+  subjectPillText: {
+    color: '#b9d3c7',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  subjectPillTextActive: {
+    color: '#11392e',
+    fontWeight: '700',
+  },
   heroTitle: { color: '#f5f6ee', fontSize: 22, fontWeight: '700' },
   heroDesc: { color: '#9dbab0', fontSize: 13, lineHeight: 20 },
   formRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },

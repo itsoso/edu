@@ -147,6 +147,7 @@ describe('loadDeskPacingPrefs / saveDeskPacingPrefs', () => {
       sleepGuardEnabled: false,
       sleepGuardHour: 21 as const,
       slipSentinelEnabled: false,
+      defaultSubject: '科学' as const,
     }
     await saveDeskPacingPrefs(prefs)
     expect(await loadDeskPacingPrefs()).toEqual(prefs)

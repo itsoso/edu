@@ -1,0 +1,228 @@
+"""纯净 A4 错题重做卷 PDF 生成器（纯 Pillow 实现，零额外系统依赖）.
+
+设计原则：
+- 仅排版「未掌握且高优先级（按 FIRe / 跨年级前驱漏洞排序）」的原题纯净图或纯题干；
+- 绝不印刷任何参考答案、旧草稿笔迹或解析步骤，并留出充足纸面演算留白；
+- 150 DPI A4 规格（1240 × 1754 px），每页最多 2 题，支持黑白省墨激光/喷墨打印机直接输出。
+"""
+from __future__ import annotations
+
+import io
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+A4_W = 1240
+A4_H = 1754
+MARGIN_X = 72
+MARGIN_TOP = 64
+MARGIN_BOTTOM = 64
+
+_FONT_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+)
+
+_BOLD_FONT_CANDIDATES = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+)
+
+
+def _load_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
+    paths = _BOLD_FONT_CANDIDATES if bold else _FONT_CANDIDATES
+    for fp in paths:
+        if Path(fp).is_file():
+            try:
+                return ImageFont.truetype(fp, size=size)
+            except Exception:
+                continue
+    return ImageFont.load_default()
+
+
+def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, max_w: int) -> list[str]:
+    lines: list[str] = []
+    for para in (text or "").splitlines():
+        para = para.strip()
+        if not para:
+            continue
+        cur = ""
+        for ch in para:
+            cand = cur + ch
+            bbox = draw.textbbox((0, 0), cand, font=font)
+            if (bbox[2] - bbox[0]) > max_w and cur:
+                lines.append(cur)
+                cur = ch
+            else:
+                cur = cand
+        if cur:
+            lines.append(cur)
+    return lines
+
+
+def build_printable_worksheet_pdf(
+    problems: list[dict[str, Any]],
+    title: str = "下一笔 · 本周错题纯净重做卷",
+    subtitle: str = "",
+    prereq_focus: str = "",
+) -> bytes:
+    """将精选错题渲染为可直接打印的纯净多页 A4 PDF（不含答案与旧草稿）."""
+    f_title = _load_font(34, bold=True)
+    f_sub = _load_font(20, bold=False)
+    f_head = _load_font(23, bold=True)
+    f_body = _load_font(21, bold=False)
+    f_small = _load_font(17, bold=False)
+
+    per_page = 2
+    total = len(problems)
+    chunks = [problems[i : i + per_page] for i in range(0, max(1, total), per_page)]
+    pages: list[Image.Image] = []
+    content_w = A4_W - MARGIN_X * 2
+
+    for page_idx, chunk in enumerate(chunks):
+        page = Image.new("RGB", (A4_W, A4_H), (255, 255, 255))
+        draw = ImageDraw.Draw(page)
+        y = MARGIN_TOP
+
+        if page_idx == 0:
+            draw.text((MARGIN_X, y), title[:48], fill=(20, 24, 28), font=f_title)
+            y += 48
+            if subtitle:
+                draw.text((MARGIN_X, y), subtitle[:72], fill=(75, 85, 95), font=f_sub)
+                y += 32
+            if prereq_focus:
+                draw.rectangle(
+                    [MARGIN_X, y, A4_W - MARGIN_X, y + 40],
+                    fill=(245, 247, 250),
+                    outline=(180, 190, 200),
+                    width=1,
+                )
+                draw.text((MARGIN_X + 14, y + 9), prereq_focus[:68], fill=(40, 50, 60), font=f_small)
+                y += 52
+            draw.text(
+                (MARGIN_X, y),
+                "日期：____________    开始时间：________    收笔时间：________    盖住旧稿独立写出第一步！",
+                fill=(90, 100, 110),
+                font=f_small,
+            )
+            y += 34
+            draw.line([(MARGIN_X, y), (A4_W - MARGIN_X, y)], fill=(45, 55, 65), width=2)
+            y += 22
+        else:
+            draw.text(
+                (MARGIN_X, y),
+                f"{title[:36]}（第 {page_idx + 1} / {len(chunks)} 页）",
+                fill=(80, 90, 100),
+                font=f_small,
+            )
+            y += 32
+            draw.line([(MARGIN_X, y), (A4_W - MARGIN_X, y)], fill=(190, 196, 204), width=1)
+            y += 20
+
+        if not chunk:
+            draw.text(
+                (MARGIN_X, y + 80),
+                "近两周暂无待重做错题，太棒了！保持现在的晚间节奏。",
+                fill=(60, 70, 80),
+                font=f_head,
+            )
+            pages.append(page)
+            continue
+
+        avail_h = A4_H - MARGIN_BOTTOM - y
+        slot_h = avail_h // max(1, len(chunk))
+
+        for slot_i, item in enumerate(chunk):
+            slot_top = y + slot_i * slot_h
+            slot_bottom = slot_top + slot_h - 18
+            prob_no = page_idx * per_page + slot_i + 1
+            subj = str(item.get("subject") or "数学")
+            topic = str(item.get("knowledge_point") or "").strip()[:20]
+            prereq = str(item.get("prereq_label") or "").strip()[:28]
+            header_txt = f"第 {prob_no} 题  [{subj}]"
+            if topic:
+                header_txt += f"  {topic}"
+            if prereq:
+                header_txt += f"  （前置根基：{prereq}）"
+            draw.text((MARGIN_X, slot_top), header_txt[:66], fill=(15, 23, 32), font=f_head)
+            cur_y = slot_top + 36
+
+            img_path = item.get("image_abs_path")
+            embedded_img = False
+            if img_path and Path(img_path).is_file():
+                try:
+                    with Image.open(img_path) as raw_im:
+                        if raw_im.width * raw_im.height > 40_000_000:
+                            raise ValueError("image_too_large")
+                        im = ImageOps.exif_transpose(raw_im).convert("RGB")
+                        max_img_w = content_w
+                        max_img_h = min(410, max(200, int(slot_h * 0.50)))
+                        ratio = min(max_img_w / max(1, im.width), max_img_h / max(1, im.height), 1.0)
+                        nw = max(1, int(im.width * ratio))
+                        nh = max(1, int(im.height * ratio))
+                        if ratio < 1.0:
+                            im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+                        page.paste(im, (MARGIN_X, cur_y))
+                        draw.rectangle(
+                            [MARGIN_X, cur_y, MARGIN_X + nw, cur_y + nh],
+                            outline=(210, 215, 220),
+                            width=1,
+                        )
+                        cur_y += nh + 14
+                        embedded_img = True
+                except Exception:
+                    embedded_img = False
+
+            if not embedded_img:
+                q_text = str(item.get("question_text") or "（原题待补录）").strip()[:420]
+                wrapped = _wrap_text(draw, q_text, f_body, content_w - 16)
+                for line in wrapped[:10]:
+                    draw.text((MARGIN_X + 8, cur_y), line, fill=(25, 32, 40), font=f_body)
+                    cur_y += 30
+                cur_y += 10
+
+            # 留白作答区（温和浅灰虚线底边框 + 独立复盘自检小栏）
+            if slot_bottom - cur_y >= 60:
+                draw.rectangle(
+                    [MARGIN_X, cur_y, A4_W - MARGIN_X, slot_bottom - 26],
+                    outline=(220, 224, 230),
+                    width=1,
+                )
+                draw.text(
+                    (MARGIN_X + 10, cur_y + 6),
+                    "独立推演区（先写第一步关系式 / 受力图 / 辅助线）：",
+                    fill=(155, 165, 175),
+                    font=f_small,
+                )
+            draw.text(
+                (MARGIN_X, slot_bottom - 20),
+                "自评：[  ] 零提示独立写完    [  ] 写出第一步    [  ] 还需回看",
+                fill=(110, 120, 130),
+                font=f_small,
+            )
+
+        # 页脚
+        draw.text(
+            (A4_W - MARGIN_X - 180, A4_H - 42),
+            f"第 {page_idx + 1} / {len(chunks)} 页 · 下一笔",
+            fill=(140, 148, 156),
+            font=f_small,
+        )
+        pages.append(page)
+
+    buf = io.BytesIO()
+    pages[0].save(
+        buf,
+        format="PDF",
+        resolution=150.0,
+        save_all=True,
+        append_images=pages[1:],
+    )
+    return buf.getvalue()

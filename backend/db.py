@@ -803,6 +803,8 @@ def _run_migrations(conn):
             conn.execute("ALTER TABLE desk_problem_logs ADD COLUMN fire_snoozed_until TEXT")
         if not _column_exists(conn, "desk_problem_logs", "fire_implicit_count"):
             conn.execute("ALTER TABLE desk_problem_logs ADD COLUMN fire_implicit_count INTEGER DEFAULT 0")
+        if not _column_exists(conn, "desk_problem_logs", "subject"):
+            conn.execute("ALTER TABLE desk_problem_logs ADD COLUMN subject TEXT DEFAULT '数学'")
 
 
 def init_db():

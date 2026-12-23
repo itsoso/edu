@@ -57,6 +57,7 @@ export default function DeskCameraScreen({ navigation }: any) {
   const [trustedCamera, setTrustedCamera] = useState<TrustedCameraInfo | null>(null)
   const [rememberDevice, setRememberDevice] = useState(true)
   const [standbyMode, setStandbyMode] = useState(false)
+  const [standbyDimmed, setStandbyDimmed] = useState(false)
   const [scanMode, setScanMode] = useState(deskCameraNative.isSupported)
   const [codeInput, setCodeInput] = useState('')
   const [cameraReady, setCameraReady] = useState(false)
@@ -89,6 +90,12 @@ export default function DeskCameraScreen({ navigation }: any) {
   const consecutivePollErrorsRef = useRef(0)
   const lastIdleTickTsRef = useRef(0)
   const appActiveRef = useRef(AppState.currentState === 'active')
+  const lastReportedTelemetryRef = useRef<{
+    batteryPct: number | null
+    charging: boolean
+    thermal: string
+  } | null>(null)
+  const standbyDimTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
     pairedRef.current = paired
@@ -150,6 +157,43 @@ export default function DeskCameraScreen({ navigation }: any) {
     }
   }, [])
 
+  const reportDeviceTelemetry = useCallback(
+    async (
+      force = false,
+      overrideThermal?: 'nominal' | 'fair' | 'serious' | 'critical'
+    ) => {
+      const info = pairedRef.current
+      if (!info || remoteEndedRef.current) return
+      const tel = await deskCameraNative.getDeviceTelemetry()
+      const batteryPct = tel ? tel.batteryPct : null
+      const charging = tel ? Boolean(tel.charging) : false
+      const thermal = overrideThermal || tel?.thermal || 'nominal'
+      const prev = lastReportedTelemetryRef.current
+      const batChanged =
+        prev === null ||
+        (batteryPct !== null &&
+          (prev.batteryPct === null ||
+            Math.abs(batteryPct - prev.batteryPct) >= 5 ||
+            (batteryPct <= 20 && prev.batteryPct > 20)))
+      const changed =
+        force ||
+        prev === null ||
+        prev.thermal !== thermal ||
+        prev.charging !== charging ||
+        batChanged
+      if (!changed) return
+      lastReportedTelemetryRef.current = { batteryPct, charging, thermal }
+      await api
+        .postDeskCameraTelemetry(
+          info.sessionId,
+          { battery_pct: batteryPct, charging, thermal },
+          info.cameraToken
+        )
+        .catch(() => {})
+    },
+    []
+  )
+
   const enterConnectedSession = useCallback(
     async (
       info: PairedInfo,
@@ -183,10 +227,12 @@ export default function DeskCameraScreen({ navigation }: any) {
       setCleanLocked(Boolean(problem?.has_clean_frame))
       setDraftCount(problem?.draft_frame_count || 0)
       deskCameraNative.setQrScanEnabled(false)
+      lastReportedTelemetryRef.current = null
       await startNativeCamera(false)
+      void reportDeviceTelemetry(true)
       if (mountedRef.current) setStatusText(readyMsg)
     },
-    [applyLocalCameraConfig, startNativeCamera]
+    [applyLocalCameraConfig, reportDeviceTelemetry, startNativeCamera]
   )
 
   const doPair = useCallback(
@@ -279,15 +325,18 @@ export default function DeskCameraScreen({ navigation }: any) {
     void AsyncStorage.removeItem(CAM_SESSION_KEY).catch(() => {})
     setRemoteEnded(true)
     setDimScreen(false)
-    deskCameraNative.setIdleTimerDisabled(false)
     deskCameraNative.stopCamera()
     setStatusText(message)
     if (trustedRef.current) {
-      // 固定灯杆机位：关闭摄像头并回到纯黑低功耗待机，等下次 iPad 开会话自动连入
+      // 固定灯杆机位：关闭摄像头并回到纯黑低功耗 OLED 待机（保持常亮免锁屏断开轮询），等下次 iPad 开会话自动连入
       setPaired(null)
       pairedRef.current = null
       setRemoteEnded(false)
       setStandbyMode(true)
+      setStandbyDimmed(false)
+      deskCameraNative.setIdleTimerDisabled(true)
+    } else {
+      deskCameraNative.setIdleTimerDisabled(false)
     }
   }, [])
 
@@ -549,7 +598,9 @@ export default function DeskCameraScreen({ navigation }: any) {
             return
           }
           deskCameraNative.stopCamera()
+          deskCameraNative.setIdleTimerDisabled(true)
           setStandbyMode(true)
+          setStandbyDimmed(false)
           setStatusText('灯杆机位已就绪（摄像头已关闭）· 等待 iPad 开启今晚伴学')
           return
         } catch (err: any) {
@@ -572,6 +623,48 @@ export default function DeskCameraScreen({ navigation }: any) {
       deskCameraNative.stopCamera()
     }
   }, [startNativeCamera, applyLocalCameraConfig, enterConnectedSession])
+
+  // 灯杆待机 15 秒无操作自动转入纯黑 OLED 省电罩，轻触任意处唤醒
+  const armStandbyDimTimer = useCallback(() => {
+    if (standbyDimTimerRef.current) {
+      clearTimeout(standbyDimTimerRef.current)
+      standbyDimTimerRef.current = null
+    }
+    standbyDimTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setStandbyDimmed(true)
+    }, 15000)
+  }, [])
+
+  useEffect(() => {
+    if (!standbyMode || paired || !trustedCamera) {
+      if (standbyDimTimerRef.current) {
+        clearTimeout(standbyDimTimerRef.current)
+        standbyDimTimerRef.current = null
+      }
+      setStandbyDimmed(false)
+      return
+    }
+    if (!standbyDimmed) {
+      armStandbyDimTimer()
+    }
+    return () => {
+      if (standbyDimTimerRef.current) {
+        clearTimeout(standbyDimTimerRef.current)
+        standbyDimTimerRef.current = null
+      }
+    }
+  }, [standbyMode, paired, trustedCamera, standbyDimmed, armStandbyDimTimer])
+
+  // 已连接期间每 60 秒静默采样一次电量/温控（仅状态明显变化时上报，零噪声）
+  useEffect(() => {
+    if (!paired || remoteEnded) return
+    const timer = setInterval(() => {
+      if (appActiveRef.current) {
+        void reportDeviceTelemetry(false)
+      }
+    }, 60000)
+    return () => clearInterval(timer)
+  }, [paired, remoteEnded, reportDeviceTelemetry])
 
   // 固定灯杆机位待机轮询：每 4 秒探测 iPad 是否开启新会话（期间摄像头完全关闭，零发热零隐私暴露）
   useEffect(() => {
@@ -656,6 +749,7 @@ export default function DeskCameraScreen({ navigation }: any) {
       } else if (ev.type === 'low_sharpness') {
         setStatusText('⚠️ 画面略偏糊，建议稳定灯杆或调整纸面反光')
       } else if (ev.type === 'thermal_state') {
+        void reportDeviceTelemetry(true, ev.level)
         if (ev.level === 'critical') {
           setDimScreen(true)
           setStatusText('🌡 机身偏热 · 已自动熄屏并降频至 0.2fps')
@@ -665,7 +759,7 @@ export default function DeskCameraScreen({ navigation }: any) {
       }
     })
     return unsub
-  }, [doPair, handleCaptureDraft])
+  }, [doPair, handleCaptureDraft, reportDeviceTelemetry])
 
   // App 切后台暂停原生采集并通知冻结；切回前台恢复采集与防息屏常亮
   useEffect(() => {
@@ -825,14 +919,34 @@ export default function DeskCameraScreen({ navigation }: any) {
       )}
 
       {!paired && standbyMode && trustedCamera ? (
+        standbyDimmed ? (
+          <Pressable
+            style={styles.dimOverlay}
+            onPress={() => {
+              setStandbyDimmed(false)
+              armStandbyDimTimer()
+            }}
+          >
+            <Text style={styles.dimTitle}>🌙 灯杆固定机位 · 纯黑省电待机中</Text>
+            <Text style={styles.dimSub}>
+              摄像头已关闭 · 等 iPad 开启今晚伴学将自动连入（轻触任意处显示操作）
+            </Text>
+          </Pressable>
+        ) : (
         <View style={styles.endedWrap}>
           <Text style={{ fontSize: 44 }}>📌</Text>
           <Text style={styles.endedTitle}>灯杆固定机位 · 静默待机中</Text>
           <Text style={styles.endedSub}>
-            已绑定「{trustedCamera.deviceName}」。当前后置摄像头已完全关闭，女儿在 iPad 点「开始伴学」后本机将免扫码自动连入。
+            已绑定「{trustedCamera.deviceName}」。当前后置摄像头已完全关闭，女儿在 iPad 点「开始伴学」后本机将免扫码自动连入（15 秒后自动熄黑 OLED 屏省电）。
           </Text>
           {error && <Text style={styles.errText}>{error}</Text>}
           <View style={styles.endedBtns}>
+            <Pressable
+              onPress={() => setStandbyDimmed(true)}
+              style={styles.secondaryBtn}
+            >
+              <Text style={styles.secondaryBtnText}>🌙 立即息屏省电</Text>
+            </Pressable>
             <Pressable
               onPress={() => {
                 setStandbyMode(false)
@@ -848,6 +962,7 @@ export default function DeskCameraScreen({ navigation }: any) {
             </Pressable>
           </View>
         </View>
+        )
       ) : !paired ? (
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}

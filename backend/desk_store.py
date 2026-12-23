@@ -102,6 +102,7 @@ def default_runtime_db_path() -> Path:
 class ProblemState:
     problem_id: str
     label: str = "第 1 题"
+    subject: str = "数学"
     preset: str = "standard"
     early_min: int = 4
     late_min: int = 10
@@ -134,6 +135,7 @@ class ProblemState:
     invite_count: int = 0
     pending_invite: dict[str, Any] | None = None
     slip_alert: dict[str, Any] | None = None
+    last_verification: dict[str, Any] | None = None
     last_slip_key: str = ""
     cooldown_until: float = 0.0
     late_reminded: bool = False
@@ -144,6 +146,7 @@ class ProblemState:
         return {
             "problem_id": self.problem_id,
             "label": self.label,
+            "subject": self.subject,
             "preset": self.preset,
             "early_min": self.early_min,
             "late_min": self.late_min,
@@ -173,6 +176,7 @@ class ProblemState:
             "invite_count": self.invite_count,
             "pending_invite": self.pending_invite,
             "slip_alert": self.slip_alert,
+            "last_verification": self.last_verification,
             "last_slip_key": self.last_slip_key,
             "cooldown_until": self.cooldown_until,
             "late_reminded": self.late_reminded,
@@ -192,6 +196,7 @@ class ProblemState:
         self.cached_draft_revision = -1
         self.pending_invite = None
         self.slip_alert = None
+        self.last_verification = None
 
 
 @dataclass
@@ -199,6 +204,7 @@ class DeskSession:
     session_id: str
     owner_user_id: int
     experiment_mode: str = "A_timer"
+    default_subject: str = "数学"
     sleep_guard_enabled: bool = True
     sleep_guard_hour: int = SLEEP_GUARD_HOUR
     slip_sentinel_enabled: bool = True
@@ -214,6 +220,7 @@ class DeskSession:
     camera_settings: dict[str, Any] = field(
         default_factory=lambda: {"zoom": 1, "rotation": 0, "dim_screen": False}
     )
+    camera_telemetry: dict[str, Any] | None = None
     has_preview_frame: bool = False
     preview_revision: int = 0
     has_sheet_frame: bool = False
@@ -234,6 +241,7 @@ class DeskSession:
             "session_id": self.session_id,
             "owner_user_id": self.owner_user_id,
             "experiment_mode": self.experiment_mode,
+            "default_subject": self.default_subject,
             "sleep_guard_enabled": self.sleep_guard_enabled,
             "sleep_guard_hour": self.sleep_guard_hour,
             "slip_sentinel_enabled": self.slip_sentinel_enabled,
@@ -246,6 +254,7 @@ class DeskSession:
             "camera_last_seen": self.camera_last_seen,
             "camera_client": self.camera_client,
             "camera_settings": dict(self.camera_settings),
+            "camera_telemetry": dict(self.camera_telemetry) if self.camera_telemetry else None,
             "has_preview_frame": self.has_preview_frame,
             "preview_revision": self.preview_revision,
             "has_sheet_frame": self.has_sheet_frame,
@@ -301,6 +310,7 @@ class DeskSession:
         extract_pub = None
         if p.problem_extract:
             extract_pub = {
+                "subject": p.problem_extract.get("subject", p.subject),
                 "topic_tag": p.problem_extract.get("topic_tag", ""),
                 "difficulty_tier": p.problem_extract.get("difficulty_tier", p.preset),
                 "problem_text": p.problem_extract.get("problem_text", ""),
@@ -312,6 +322,7 @@ class DeskSession:
         return {
             "problem_id": p.problem_id,
             "label": p.label,
+            "subject": p.subject,
             "preset": p.preset,
             "early_min": p.early_min,
             "late_min": p.late_min,
@@ -336,6 +347,7 @@ class DeskSession:
             "misread_count": p.misread_count,
             "pending_invite": p.pending_invite,
             "slip_alert": p.slip_alert,
+            "last_verification": p.last_verification,
             "late_reminded": p.late_reminded,
         }
 
@@ -355,6 +367,7 @@ class DeskSession:
         return {
             "session_id": self.session_id,
             "experiment_mode": self.experiment_mode,
+            "default_subject": self.default_subject,
             "sleep_guard_enabled": self.sleep_guard_enabled,
             "sleep_guard_hour": self.sleep_guard_hour,
             "sleep_guard_active": sleep_active,
@@ -365,6 +378,7 @@ class DeskSession:
             "camera_client": self.camera_client,
             "camera_last_seen_age_sec": last_seen_age,
             "camera_settings": dict(self.camera_settings),
+            "camera_telemetry": dict(self.camera_telemetry) if self.camera_telemetry else None,
             "has_preview_frame": self.has_preview_frame,
             "preview_revision": self.preview_revision,
             "has_sheet_frame": self.has_sheet_frame,
@@ -585,9 +599,11 @@ class DeskSessionStore:
         sleep_guard_enabled: bool = True,
         sleep_guard_hour: int = SLEEP_GUARD_HOUR,
         slip_sentinel_enabled: bool = True,
+        default_subject: str = "数学",
     ) -> DeskSession:
         now_ts = _now()
         mode = experiment_mode if experiment_mode in ("A_timer", "B_vision") else "A_timer"
+        subj = "科学" if str(default_subject or "").strip() == "科学" else "数学"
         with self._tx(write=True) as conn:
             self._cleanup_expired(conn, now_ts)
             # 结束该学生之前的未关闭会话
@@ -606,6 +622,7 @@ class DeskSessionStore:
                 session_id=sid,
                 owner_user_id=owner_user_id,
                 experiment_mode=mode,
+                default_subject=subj,
                 sleep_guard_enabled=bool(sleep_guard_enabled),
                 sleep_guard_hour=max(18, min(23, int(sleep_guard_hour))),
                 slip_sentinel_enabled=bool(slip_sentinel_enabled),
@@ -616,6 +633,34 @@ class DeskSessionStore:
             )
             self._save(conn, s, "session_created")
             return s
+
+    def update_camera_telemetry(
+        self,
+        session: DeskSession | str,
+        battery_pct: int | None = None,
+        charging: bool = False,
+        thermal: str = "nominal",
+    ) -> bool:
+        """记录灯杆手机电量与温控状态，仅状态明显变化时落库通知 iPad 顶栏."""
+        now_ts = _now()
+        sid = self._sid(session)
+        clean_thermal = thermal if thermal in ("nominal", "fair", "serious", "critical") else "nominal"
+        clean_bat = max(0, min(100, int(battery_pct))) if isinstance(battery_pct, (int, float)) else None
+        with self._tx(write=True) as conn:
+            s = self._load(conn, sid)
+            if not s or s.ended:
+                return False
+            s.camera_telemetry = {
+                "battery_pct": clean_bat,
+                "charging": bool(charging),
+                "thermal": clean_thermal,
+                "updated_at": int(now_ts * 1000),
+            }
+            s.camera_last_seen = now_ts
+            s.camera_connected = True
+            s.updated_at = now_ts
+            self._save(conn, s, "camera_telemetry")
+            return True
 
     def update_preferences(
         self,
@@ -1075,6 +1120,7 @@ class DeskSessionStore:
         source_log_id: int | None = None,
         plan_item_id: str | None = None,
         redo_mode: str = "",
+        subject: str | None = None,
     ) -> DeskSession | None:
         now_ts = _now()
         with self._tx(write=True) as conn:
@@ -1094,10 +1140,14 @@ class DeskSessionStore:
                 else MAX_HINTS_PER_PROBLEM
             )
             eff_redo_mode = redo_mode if redo_mode in ("", "fading_1", "solo_0") else ""
+            raw_sub = str(subject or s.default_subject or "数学").strip()
+            eff_subject = "科学" if raw_sub == "科学" else "数学"
+            s.default_subject = eff_subject
             prob_label = (label or "").strip()[:24] or f"第 {s.problem_seq} 题"
             s.problem = ProblemState(
                 problem_id=f"p_{s.problem_seq}_{secrets.token_hex(4)}",
                 label=prob_label,
+                subject=eff_subject,
                 preset=chosen_preset,
                 early_min=e_min,
                 late_min=l_min,
@@ -1247,9 +1297,26 @@ class DeskSessionStore:
             if not s or s.ended or s.paused or not s.problem or s.problem.problem_id != problem_id:
                 return False
             s.problem.problem_extract = extract
+            ext_sub = str(extract.get("subject") or "").strip()
+            if ext_sub in ("数学", "科学"):
+                s.problem.subject = ext_sub
             s.problem.blueprint_status = "solving"
             s.updated_at = _now()
             self._save(conn, s, "problem_extracted")
+            return True
+
+    def store_verification(
+        self, session_id: str, owner_user_id: int, problem_id: str, verification: dict[str, Any]
+    ) -> bool:
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended or not s.problem:
+                return False
+            if s.problem.problem_id != problem_id:
+                return False
+            s.problem.last_verification = dict(verification)
+            s.updated_at = _now()
+            self._save(conn, s, "solution_verified")
             return True
 
     def update_blueprint(
@@ -1300,6 +1367,7 @@ class DeskSessionStore:
                 p.last_progress_at = now_ts
                 p.pending_invite = None
                 p.slip_alert = None
+                p.last_verification = None
             if s.pending_camera_cmd and s.pending_camera_cmd.get("action") == "capture_draft":
                 s.pending_camera_cmd = None
             s.occluded = False
@@ -1358,6 +1426,7 @@ class DeskSessionStore:
             return {
                 "session_id": s.session_id,
                 "problem_id": p.problem_id,
+                "subject": p.subject,
                 "draft_revision": p.draft_revision,
                 "clean_frame_bytes": bytes(clean_row["data"]) if clean_row else None,
                 "draft_frames": [bytes(r["data"]) for r in reversed(draft_rows)],
@@ -1485,6 +1554,7 @@ class DeskSessionStore:
                 p.last_progress_at = now_ts
                 p.pending_invite = None
                 p.slip_alert = None
+                p.last_verification = None
                 p.draft_revision += 1
                 self._save(conn, s, "progress_detected")
                 return {"action": "progress"}
@@ -1586,6 +1656,7 @@ class DeskSessionStore:
             return {
                 "session_id": s.session_id,
                 "problem_id": p.problem_id,
+                "subject": p.subject,
                 "draft_revision": p.draft_revision,
                 "clean_frame_bytes": bytes(clean_row["data"]) if clean_row else None,
                 "draft_frames": [bytes(r["data"]) for r in draft_rows],
@@ -1697,6 +1768,7 @@ class DeskSessionStore:
             snap = {
                 "experiment_mode": s.experiment_mode,
                 "problem_label": p.label,
+                "subject": p.subject,
                 "topic_tag": extract.get("topic_tag", ""),
                 "problem_text": extract.get("problem_text", ""),
                 "duration_sec": elapsed,

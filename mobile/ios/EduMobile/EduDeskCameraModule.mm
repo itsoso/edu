@@ -220,15 +220,18 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
   NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:tmpDir error:nil];
   NSDate *now = [NSDate date];
   for (NSString *name in items) {
-    if (![name hasPrefix:@"edu_desk_"] || ![name hasSuffix:@".jpg"]) continue;
+    BOOL isJpg = ([name hasPrefix:@"edu_desk_"] && [name hasSuffix:@".jpg"]);
+    BOOL isPdf = ([name hasPrefix:@"edu_desk_ws_"] && [name hasSuffix:@".pdf"]);
+    if (!isJpg && !isPdf) continue;
     NSString *full = [tmpDir stringByAppendingPathComponent:name];
-    if (removeAll) {
+    if (isJpg && removeAll) {
       [fm removeItemAtPath:full error:nil];
       continue;
     }
     NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
     NSDate *mod = attrs[NSFileModificationDate];
-    if (!mod || [now timeIntervalSinceDate:mod] > 120.0) {
+    NSTimeInterval ttl = isPdf ? 1800.0 : 120.0;
+    if (!mod || [now timeIntervalSinceDate:mod] > ttl) {
       [fm removeItemAtPath:full error:nil];
     }
   }
@@ -245,8 +248,9 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
         [[NSTemporaryDirectory() stringByStandardizingPath] stringByResolvingSymlinksInPath];
     NSString *parentDir = stdPath.stringByDeletingLastPathComponent;
     NSString *fileName = stdPath.lastPathComponent;
-    if ([parentDir isEqualToString:stdTmp] && [fileName hasPrefix:@"edu_desk_"] &&
-        [fileName hasSuffix:@".jpg"]) {
+    BOOL allowedJpg = ([fileName hasPrefix:@"edu_desk_"] && [fileName hasSuffix:@".jpg"]);
+    BOOL allowedPdf = ([fileName hasPrefix:@"edu_desk_ws_"] && [fileName hasSuffix:@".pdf"]);
+    if ([parentDir isEqualToString:stdTmp] && (allowedJpg || allowedPdf)) {
       [[NSFileManager defaultManager] removeItemAtPath:stdPath error:nil];
     }
   });
@@ -1307,6 +1311,103 @@ RCT_EXPORT_METHOD(captureStillFile:(NSDictionary *)options
 
 RCT_EXPORT_METHOD(cleanupTempFile:(NSString *)uri) {
   [[EduDeskCameraCoordinator shared] cleanupTempFileUri:uri];
+}
+
+RCT_EXPORT_METHOD(getDeviceTelemetry:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    UIDevice *dev = [UIDevice currentDevice];
+    if (!dev.batteryMonitoringEnabled) {
+      dev.batteryMonitoringEnabled = YES;
+    }
+    float level = dev.batteryLevel;
+    id batteryVal = (level >= 0.0f)
+                        ? @((NSInteger)llroundf(fmaxf(0.0f, fminf(1.0f, level)) * 100.0f))
+                        : [NSNull null];
+    UIDeviceBatteryState bState = dev.batteryState;
+    BOOL charging =
+        (bState == UIDeviceBatteryStateCharging || bState == UIDeviceBatteryStateFull);
+
+    NSProcessInfoThermalState tState = [NSProcessInfo processInfo].thermalState;
+    NSString *thermal = @"nominal";
+    switch (tState) {
+      case NSProcessInfoThermalStateNominal:
+        thermal = @"nominal";
+        break;
+      case NSProcessInfoThermalStateFair:
+        thermal = @"fair";
+        break;
+      case NSProcessInfoThermalStateSerious:
+        thermal = @"serious";
+        break;
+      case NSProcessInfoThermalStateCritical:
+        thermal = @"critical";
+        break;
+    }
+    resolve(@{
+      @"batteryPct" : batteryVal,
+      @"charging" : @(charging),
+      @"thermal" : thermal,
+    });
+  });
+}
+
+RCT_EXPORT_METHOD(saveBase64TempFile:(NSString *)b64
+                  filename:(NSString *)filename
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+  if (![b64 isKindOfClass:[NSString class]] || b64.length == 0) {
+    reject(@"invalid_payload", @"Empty base64 payload", nil);
+    return;
+  }
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    @autoreleasepool {
+      NSString *cleanB64 = b64;
+      NSRange comma = [cleanB64 rangeOfString:@","];
+      if (comma.location != NSNotFound && comma.location < 64) {
+        cleanB64 = [cleanB64 substringFromIndex:comma.location + 1];
+      }
+      if (cleanB64.length == 0 || cleanB64.length > 20000000) {
+        reject(@"payload_too_large", @"PDF payload exceeds size limit", nil);
+        return;
+      }
+      NSData *data = [[NSData alloc]
+          initWithBase64EncodedString:cleanB64
+                              options:NSDataBase64DecodingIgnoreUnknownCharacters];
+      if (!data || data.length == 0 || data.length > 15 * 1024 * 1024) {
+        reject(@"decode_failed", @"Failed to decode PDF base64 data", nil);
+        return;
+      }
+      NSString *rawName = ([filename isKindOfClass:[NSString class]] && filename.length > 0)
+                              ? filename.lastPathComponent
+                              : @"worksheet.pdf";
+      NSCharacterSet *allowed = [NSCharacterSet
+          characterSetWithCharactersInString:
+              @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"];
+      NSMutableString *safeStem = [NSMutableString string];
+      for (NSUInteger i = 0; i < rawName.length && safeStem.length < 48; i++) {
+        unichar ch = [rawName characterAtIndex:i];
+        if ([allowed characterIsMember:ch]) {
+          [safeStem appendFormat:@"%C", ch];
+        }
+      }
+      if (![[safeStem lowercaseString] hasSuffix:@".pdf"]) {
+        [safeStem appendString:@".pdf"];
+      }
+      NSString *shortId = [[NSUUID UUID].UUIDString substringToIndex:8];
+      NSString *finalName = [NSString stringWithFormat:@"edu_desk_ws_%@_%@", shortId, safeStem];
+      NSString *fullPath = [NSTemporaryDirectory() stringByAppendingPathComponent:finalName];
+      NSError *writeErr = nil;
+      if (![data writeToFile:fullPath options:NSDataWritingAtomic error:&writeErr]) {
+        reject(@"write_failed",
+               writeErr.localizedDescription ?: @"Failed to write temporary PDF",
+               writeErr);
+        return;
+      }
+      NSString *uri = [NSURL fileURLWithPath:fullPath].absoluteString;
+      resolve(@{@"uri" : uri, @"bytes" : @(data.length)});
+    }
+  });
 }
 
 @end

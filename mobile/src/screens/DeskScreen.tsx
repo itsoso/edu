@@ -34,7 +34,9 @@ import {
   DeskSessionState,
   DeskSheetItem,
   DeskStuckReason,
+  DeskSubject,
   DeskTrustedCameraItem,
+  DeskVerificationResult,
   DeskWeekendDrillResponse,
   DeskYesterdayReviewItem,
   getCachedToken,
@@ -55,6 +57,7 @@ import { API_BASE_URL } from '../lib/config'
 import { useAuth } from '../lib/auth'
 import { useResponsive } from '../lib/responsive'
 import { deskCameraNative } from '../lib/deskCameraNative'
+import { exportPrintableWorksheetPdf } from '../lib/deskWorksheetExport'
 import {
   DEFAULT_DESK_VOICE_PREFS,
   DeskVoiceCapabilities,
@@ -65,18 +68,21 @@ import {
   parseVoiceCommand,
   saveDeskVoicePrefs,
 } from '../lib/deskVoice'
+import DeskCameraPairingPanel from '../components/DeskCameraPairingPanel'
 import DeskEveningPlanCard from '../components/DeskEveningPlanCard'
+import DeskFinishSummaryCard from '../components/DeskFinishSummaryCard'
 import DeskFirstStepDrillModal from '../components/DeskFirstStepDrillModal'
+import DeskHistorySection from '../components/DeskHistorySection'
 import DeskLiveStatusStrip from '../components/DeskLiveStatusStrip'
 import DeskMicroBoardCard from '../components/DeskMicroBoardCard'
 import DeskParentWeeklyCard from '../components/DeskParentWeeklyCard'
 import DeskParkModal, { DeskParkSubmitPayload } from '../components/DeskParkModal'
 import DeskSheetMapModal from '../components/DeskSheetMapModal'
 import DeskStartCard from '../components/DeskStartCard'
+import DeskVerifyBanner from '../components/DeskVerifyBanner'
 import DeskYesterdayReviewCard from '../components/DeskYesterdayReviewCard'
 import ImageLightboxModal from '../components/ImageLightboxModal'
 import MathText from '../components/MathText'
-import QrCodeSvg from '../components/QrCodeSvg'
 
 type FocusBox = { x1: number; y1: number; x2: number; y2: number }
 type SubQuestionTag = '' | '第(1)问' | '第(2)问' | '第(3)问'
@@ -143,9 +149,16 @@ export default function DeskScreen({ navigation, route }: any) {
   const [slipSentinelEnabled, setSlipSentinelEnabled] = useState<boolean>(
     DEFAULT_DESK_PACING_PREFS.slipSentinelEnabled ?? true
   )
+  const [defaultSubject, setDefaultSubject] = useState<DeskSubject>(
+    DEFAULT_DESK_PACING_PREFS.defaultSubject ?? '数学'
+  )
   const [rhythmKey, setRhythmKey] = useState<DeskRhythmKey>(DEFAULT_DESK_PACING_PREFS.rhythmKey)
   const [startingProblem, setStartingProblem] = useState(false)
   const [cropBusy, setCropBusy] = useState(false)
+  const [verifyLoading, setVerifyLoading] = useState(false)
+  const [activeVerification, setActiveVerification] = useState<DeskVerificationResult | null>(null)
+  const [dismissedVerifyTs, setDismissedVerifyTs] = useState<number | null>(null)
+  const [exportingPdf, setExportingPdf] = useState(false)
   const [netDegraded, setNetDegraded] = useState(false)
 
   // 运行态视图状态
@@ -202,6 +215,8 @@ export default function DeskScreen({ navigation, route }: any) {
   const parkBusyRef = useRef(false)
   const drillLoadingRef = useRef(false)
   const remoteShutterBusyRef = useRef(false)
+  const verifyBusyRef = useRef(false)
+  const exportPdfBusyRef = useRef(false)
   const consumedRedoKeyRef = useRef('')
   const transferInFlightRef = useRef<Set<number>>(new Set())
   const sessionRef = useRef<DeskSessionState | null>(null)
@@ -243,6 +258,7 @@ export default function DeskScreen({ navigation, route }: any) {
     sleepGuardEnabled: DEFAULT_DESK_PACING_PREFS.sleepGuardEnabled,
     sleepGuardHour: DEFAULT_DESK_PACING_PREFS.sleepGuardHour as DeskSleepGuardHour,
     slipSentinelEnabled: DEFAULT_DESK_PACING_PREFS.slipSentinelEnabled ?? true,
+    defaultSubject: (DEFAULT_DESK_PACING_PREFS.defaultSubject ?? '数学') as DeskSubject,
   })
   const experimentModeRef = useRef<'A_timer' | 'B_vision'>('B_vision')
   experimentModeRef.current = experimentMode
@@ -321,11 +337,13 @@ export default function DeskScreen({ navigation, route }: any) {
       .then((savedPrefs) => {
         if (!active) return
         const slipOn = savedPrefs.slipSentinelEnabled ?? true
-        pacingPrefsRef.current = { ...savedPrefs, slipSentinelEnabled: slipOn }
+        const subj: DeskSubject = savedPrefs.defaultSubject === '科学' ? '科学' : '数学'
+        pacingPrefsRef.current = { ...savedPrefs, slipSentinelEnabled: slipOn, defaultSubject: subj }
         setRhythmKey(savedPrefs.rhythmKey)
         setSleepGuard(savedPrefs.sleepGuardEnabled)
         setSleepGuardHour(savedPrefs.sleepGuardHour)
         setSlipSentinelEnabled(slipOn)
+        setDefaultSubject(subj)
       })
       .catch(() => {})
     void loadDeskVoicePrefs()
@@ -669,6 +687,7 @@ export default function DeskScreen({ navigation, route }: any) {
         if (nextRev > lastDraftRevRef.current) {
           lastDraftRevRef.current = nextRev
           lastDraftSyncedAtRef.current = Date.now()
+          setActiveVerification(null)
           if (Date.now() - hintShownAtRef.current >= 12000) {
             setActiveHint(null)
             setShowCleanOverlay(false)
@@ -850,6 +869,7 @@ export default function DeskScreen({ navigation, route }: any) {
       sleepGuardEnabled?: boolean
       sleepGuardHour?: DeskSleepGuardHour
       slipSentinelEnabled?: boolean
+      defaultSubject?: DeskSubject
     }) => {
       const cur = pacingPrefsRef.current
       const next = {
@@ -857,12 +877,14 @@ export default function DeskScreen({ navigation, route }: any) {
         sleepGuardEnabled: patch.sleepGuardEnabled ?? cur.sleepGuardEnabled,
         sleepGuardHour: patch.sleepGuardHour ?? cur.sleepGuardHour,
         slipSentinelEnabled: patch.slipSentinelEnabled ?? cur.slipSentinelEnabled,
+        defaultSubject: patch.defaultSubject ?? cur.defaultSubject,
       }
       pacingPrefsRef.current = next
       if (patch.rhythmKey !== undefined) setRhythmKey(next.rhythmKey)
       if (patch.sleepGuardEnabled !== undefined) setSleepGuard(next.sleepGuardEnabled)
       if (patch.sleepGuardHour !== undefined) setSleepGuardHour(next.sleepGuardHour)
       if (patch.slipSentinelEnabled !== undefined) setSlipSentinelEnabled(next.slipSentinelEnabled)
+      if (patch.defaultSubject !== undefined) setDefaultSubject(next.defaultSubject)
       void saveDeskPacingPrefs(next)
     },
     []
@@ -958,6 +980,10 @@ export default function DeskScreen({ navigation, route }: any) {
     (key: DeskRhythmKey) => updatePacingPrefs({ rhythmKey: key }),
     [updatePacingPrefs]
   )
+  const handleChangeSubject = useCallback(
+    (subject: DeskSubject) => updatePacingPrefs({ defaultSubject: subject }),
+    [updatePacingPrefs]
+  )
   const handleChangeSleepGuard = useCallback(
     (enabled: boolean) => updatePacingPrefs({ sleepGuardEnabled: enabled }),
     [updatePacingPrefs]
@@ -971,7 +997,7 @@ export default function DeskScreen({ navigation, route }: any) {
     setExperimentMode(mode)
   }, [])
 
-  const handleOpenSession = async () => {
+  const handleOpenSession = useCallback(async () => {
     setError(null)
     try {
       const st = await api.createDeskSession({
@@ -979,18 +1005,20 @@ export default function DeskScreen({ navigation, route }: any) {
         sleep_guard_enabled: pacingPrefsRef.current.sleepGuardEnabled,
         sleep_guard_hour: pacingPrefsRef.current.sleepGuardHour,
         slip_sentinel_enabled: pacingPrefsRef.current.slipSentinelEnabled,
+        default_subject: pacingPrefsRef.current.defaultSubject,
       })
       setSession(st)
       latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
       latestCameraAgeRef.current = st.camera_last_seen_age_sec ?? 0
       setActiveHint(null)
+      setActiveVerification(null)
       setShowCleanOverlay(false)
       setShowExtractPreview(false)
       setShowCorrection(false)
     } catch (e: any) {
       setError(e?.message || '无法开启伴学会话')
     }
-  }
+  }, [])
 
   const handleEndSession = async () => {
     if (!session?.session_id) return
@@ -1001,6 +1029,7 @@ export default function DeskScreen({ navigation, route }: any) {
       setSession(null)
       setSheetMapOpen(false)
       setLastFinishSummary(null)
+      setActiveVerification(null)
       latestElapsedSecRef.current = 0
       latestCameraAgeRef.current = 0
       setActiveHint(null)
@@ -1125,6 +1154,7 @@ export default function DeskScreen({ navigation, route }: any) {
           sleep_guard_enabled: pacingPrefsRef.current.sleepGuardEnabled,
           sleep_guard_hour: pacingPrefsRef.current.sleepGuardHour,
           slip_sentinel_enabled: pacingPrefsRef.current.slipSentinelEnabled,
+          default_subject: pacingPrefsRef.current.defaultSubject,
         })
         setSession(cur)
       }
@@ -1166,11 +1196,13 @@ export default function DeskScreen({ navigation, route }: any) {
           res = await api.scanDeskSheet(activeSession.session_id, {
             use_sheet_frame: true,
             import_to_plan: true,
+            subject: pacingPrefsRef.current.defaultSubject,
           })
         } else if (activeSession.has_preview_frame) {
           res = await api.scanDeskSheet(activeSession.session_id, {
             use_preview: true,
             import_to_plan: true,
+            subject: pacingPrefsRef.current.defaultSubject,
           })
         }
       }
@@ -1190,6 +1222,7 @@ export default function DeskScreen({ navigation, route }: any) {
         res = await api.scanDeskSheet(activeSession.session_id, {
           image_b64: `data:image/jpeg;base64,${b64}`,
           import_to_plan: true,
+          subject: pacingPrefsRef.current.defaultSubject,
         })
       }
 
@@ -1232,6 +1265,7 @@ export default function DeskScreen({ navigation, route }: any) {
           preset: item.kind === 'hard' ? 'challenge' : base.preset,
           early_min: base.early_min,
           late_min: base.late_min,
+          subject: item.subject || pacingPrefsRef.current.defaultSubject,
         })
         reqSeqRef.current += 1
         lastDraftRevRef.current = selected.state.problem?.draft_revision || 0
@@ -1242,6 +1276,7 @@ export default function DeskScreen({ navigation, route }: any) {
         setSheetMapOpen(false)
         setLastFinishSummary(null)
         setActiveHint(null)
+        setActiveVerification(null)
         setShowCleanOverlay(false)
         setShowExtractPreview(false)
         setShowCorrection(false)
@@ -1275,6 +1310,7 @@ export default function DeskScreen({ navigation, route }: any) {
           preset: base.preset,
           early_min: base.early_min,
           late_min: base.late_min,
+          subject: pacingPrefsRef.current.defaultSubject,
         })
         reqSeqRef.current += 1
         lastDraftRevRef.current = selected.state.problem?.draft_revision || 0
@@ -1285,6 +1321,7 @@ export default function DeskScreen({ navigation, route }: any) {
         setSheetMapOpen(false)
         setLastFinishSummary(null)
         setActiveHint(null)
+        setActiveVerification(null)
         setShowCleanOverlay(false)
         setShowExtractPreview(false)
         setShowCorrection(false)
@@ -1316,9 +1353,14 @@ export default function DeskScreen({ navigation, route }: any) {
             sleep_guard_enabled: pacingPrefsRef.current.sleepGuardEnabled,
             sleep_guard_hour: pacingPrefsRef.current.sleepGuardHour,
             slip_sentinel_enabled: pacingPrefsRef.current.slipSentinelEnabled,
+            default_subject: pacingPrefsRef.current.defaultSubject,
           })
         }
-        const base = buildDeskStartProblemPayload(pacingPrefsRef.current.rhythmKey, item.title)
+        const base = buildDeskStartProblemPayload(
+          pacingPrefsRef.current.rhythmKey,
+          item.title,
+          pacingPrefsRef.current.defaultSubject
+        )
         const pacingNow = eveningPacingRef.current
         const rawLate =
           pacingNow?.tone === 'tight'
@@ -1356,6 +1398,7 @@ export default function DeskScreen({ navigation, route }: any) {
         setSession(st)
         setLastFinishSummary(null)
         setActiveHint(null)
+        setActiveVerification(null)
         setShowCleanOverlay(false)
         setShowExtractPreview(false)
         setShowCorrection(false)
@@ -1396,11 +1439,16 @@ export default function DeskScreen({ navigation, route }: any) {
           sleep_guard_enabled: pacingPrefsRef.current.sleepGuardEnabled,
           sleep_guard_hour: pacingPrefsRef.current.sleepGuardHour,
           slip_sentinel_enabled: pacingPrefsRef.current.slipSentinelEnabled,
+          default_subject: pacingPrefsRef.current.defaultSubject,
         })
       }
       const st = await api.startDeskProblem(
         current.session_id,
-        buildDeskStartProblemPayload(pacingPrefsRef.current.rhythmKey, label)
+        buildDeskStartProblemPayload(
+          pacingPrefsRef.current.rhythmKey,
+          label,
+          pacingPrefsRef.current.defaultSubject
+        )
       )
       reqSeqRef.current += 1
       lastDraftRevRef.current = st.problem?.draft_revision || 0
@@ -1408,6 +1456,7 @@ export default function DeskScreen({ navigation, route }: any) {
       latestCameraAgeRef.current = st.camera_last_seen_age_sec ?? 0
       setSession(st)
       setActiveHint(null)
+      setActiveVerification(null)
       setShowCleanOverlay(false)
       setShowExtractPreview(false)
       setShowCorrection(false)
@@ -1441,6 +1490,8 @@ export default function DeskScreen({ navigation, route }: any) {
             experiment_mode: experimentModeRef.current,
             sleep_guard_enabled: pacingPrefsRef.current.sleepGuardEnabled,
             sleep_guard_hour: pacingPrefsRef.current.sleepGuardHour,
+            slip_sentinel_enabled: pacingPrefsRef.current.slipSentinelEnabled,
+            default_subject: pacingPrefsRef.current.defaultSubject,
           })
         }
         const st = await api.startDeskProblemFromMistake(current.session_id, {
@@ -1456,6 +1507,7 @@ export default function DeskScreen({ navigation, route }: any) {
         setSession(st)
         setLastFinishSummary(null)
         setActiveHint(null)
+        setActiveVerification(null)
         setShowCleanOverlay(false)
         setShowExtractPreview(false)
         setShowCorrection(false)
@@ -1586,75 +1638,188 @@ export default function DeskScreen({ navigation, route }: any) {
     [showToastNotice]
   )
 
-  const handleUpdateCameraSettings = async (
-    patch: { zoom?: 1 | 1.5 | 2; rotation?: 0 | 90 | 180 | 270; dim_screen?: boolean },
-    triggerPreview = false
-  ) => {
-    const cur = sessionRef.current
-    if (!cur?.session_id) return
-    const sid = cur.session_id
-    const fallbackSettings = confirmedSettingsRef.current ??
-      cur.camera_settings ?? { zoom: 1 as const, rotation: 0 as const, dim_screen: false }
-    const seq = ++settingsSeqRef.current
-    setError(null)
-    // 0ms 乐观更新：点击变焦/旋转/熄屏立刻切换视觉状态，无需苦等跨境往返
-    optimisticInFlightRef.current += 1
-    setSession((prev) =>
-      prev && prev.session_id === sid
-        ? {
-            ...prev,
-            camera_settings: {
-              ...(prev.camera_settings ?? fallbackSettings),
-              ...patch,
-            },
-          }
-        : prev
-    )
-    if (triggerPreview) {
-      setRailTab('preview')
-    }
-    try {
-      const st = await api.updateDeskCameraSettings(sid, {
-        ...patch,
-        trigger_preview: triggerPreview,
-      })
-      if (seq === settingsSeqRef.current) {
-        confirmedSettingsRef.current = st.camera_settings ?? fallbackSettings
-        setSession(st)
-      }
+  const handleUpdateCameraSettings = useCallback(
+    async (
+      patch: { zoom?: 1 | 1.5 | 2; rotation?: 0 | 90 | 180 | 270; dim_screen?: boolean },
+      triggerPreview = false
+    ) => {
+      const cur = sessionRef.current
+      if (!cur?.session_id) return
+      const sid = cur.session_id
+      const fallbackSettings = confirmedSettingsRef.current ??
+        cur.camera_settings ?? { zoom: 1 as const, rotation: 0 as const, dim_screen: false }
+      const seq = ++settingsSeqRef.current
+      setError(null)
+      // 0ms 乐观更新：点击变焦/旋转/熄屏立刻切换视觉状态，无需苦等跨境往返
+      optimisticInFlightRef.current += 1
+      setSession((prev) =>
+        prev && prev.session_id === sid
+          ? {
+              ...prev,
+              camera_settings: {
+                ...(prev.camera_settings ?? fallbackSettings),
+                ...patch,
+              },
+            }
+          : prev
+      )
       if (triggerPreview) {
-        fastPollUntilRef.current = Date.now() + 6000
-        triggerPollNowRef.current?.()
-        showToastNotice('已调整头顶 iPhone 构图，约 2 秒后刷新取景图…', 2800)
+        setRailTab('preview')
       }
-    } catch (e: any) {
-      if (seq === settingsSeqRef.current) {
-        setSession((prev) =>
-          prev && prev.session_id === sid ? { ...prev, camera_settings: fallbackSettings } : prev
-        )
-        setError(e?.message || '远程调整相机参数失败')
+      try {
+        const st = await api.updateDeskCameraSettings(sid, {
+          ...patch,
+          trigger_preview: triggerPreview,
+        })
+        if (seq === settingsSeqRef.current) {
+          confirmedSettingsRef.current = st.camera_settings ?? fallbackSettings
+          setSession(st)
+        }
+        if (triggerPreview) {
+          fastPollUntilRef.current = Date.now() + 6000
+          triggerPollNowRef.current?.()
+          showToastNotice('已调整头顶 iPhone 构图，约 2 秒后刷新取景图…', 2800)
+        }
+      } catch (e: any) {
+        if (seq === settingsSeqRef.current) {
+          setSession((prev) =>
+            prev && prev.session_id === sid ? { ...prev, camera_settings: fallbackSettings } : prev
+          )
+          setError(e?.message || '远程调整相机参数失败')
+        }
+      } finally {
+        optimisticInFlightRef.current = Math.max(0, optimisticInFlightRef.current - 1)
       }
-    } finally {
-      optimisticInFlightRef.current = Math.max(0, optimisticInFlightRef.current - 1)
-    }
-  }
+    },
+    [showToastNotice]
+  )
 
-  const handleRevokeTrustedCamera = async (deviceId: number) => {
+  const handleRevokeTrustedCamera = useCallback(async (deviceId: number) => {
     setError(null)
     try {
       await api.revokeDeskTrustedCamera(deviceId)
       setTrustedCameras((prev) => prev.filter((c) => c.id !== deviceId))
-      if (session?.session_id) {
-        const st = await api.getDeskSession(session.session_id).catch(() => null)
+      const sid = sessionRef.current?.session_id
+      if (sid) {
+        const st = await api.getDeskSession(sid).catch(() => null)
         if (st) setSession(st)
       }
       showToastNotice('已解绑该固定灯杆机位，如需重连请重新扫码', 3000)
     } catch (e: any) {
       setError(e?.message || '解绑失败')
     }
-  }
+  }, [showToastNotice])
 
-  const handleGenerateWeekendDrill = async (focusReason?: DeskStuckReason | '') => {
+  const handleRefreshPairCode = useCallback(() => {
+    const sid = sessionRef.current?.session_id
+    if (!sid) return
+    void api.refreshDeskPairCode(sid).then(setSession).catch((e: any) => {
+      setError(e?.message || '刷新配对码失败')
+    })
+  }, [])
+
+  const handleCapturePreviewFromPanel = useCallback(() => {
+    void handleRemoteCameraCapture('capture_preview')
+  }, [handleRemoteCameraCapture])
+
+  const handleExportWorksheetPdf = useCallback(async () => {
+    if (exportPdfBusyRef.current) return
+    exportPdfBusyRef.current = true
+    setExportingPdf(true)
+    setError(null)
+    try {
+      const res = await exportPrintableWorksheetPdf({ days: 14, limit: 10 })
+      if (!res.ok) {
+        if (res.empty) {
+          showToastNotice(res.message, 3200)
+        } else {
+          setError(res.message)
+        }
+      } else {
+        showToastNotice(
+          `🖨️ 已生成 ${res.count} 道题（共 ${res.pages} 页 A4）纯净重做卷，可直接 AirPrint 打印`,
+          3800
+        )
+      }
+    } catch (e: any) {
+      setError(e?.message || '导出重做卷 PDF 失败，请稍后重试')
+    } finally {
+      exportPdfBusyRef.current = false
+      setExportingPdf(false)
+    }
+  }, [showToastNotice])
+
+  const handleVerifySolution = useCallback(async () => {
+    const cur = sessionRef.current
+    if (!cur?.session_id || !cur.problem || verifyBusyRef.current) return
+    verifyBusyRef.current = true
+    setVerifyLoading(true)
+    setError(null)
+    const sid = cur.session_id
+    const probId = cur.problem.problem_id
+    try {
+      const camFresh =
+        cur.camera_connected && !cur.paused && latestCameraAgeRef.current <= 45
+      const draftStale =
+        cur.problem.draft_frame_count === 0 ||
+        Date.now() - lastDraftSyncedAtRef.current > 6000
+      if (camFresh && draftStale) {
+        const prevRev = cur.problem.draft_revision || 0
+        try {
+          await api.sendDeskCameraCommand(sid, 'capture_draft')
+          const deadline = Date.now() + 3500
+          while (Date.now() < deadline && sessionRef.current?.problem?.problem_id === probId) {
+            await new Promise((r) => setTimeout(r, 450))
+            const polled = await api.getDeskSession(sid).catch(() => null)
+            if (polled && sessionRef.current?.problem?.problem_id === probId) {
+              setSession(polled)
+              const revNow = polled.problem?.draft_revision || 0
+              if (revNow > prevRev) {
+                lastDraftRevRef.current = revNow
+                lastDraftSyncedAtRef.current = Date.now()
+                break
+              }
+            }
+          }
+        } catch {
+          /* fallback to existing draft frame */
+        }
+      }
+      if (sessionRef.current?.problem?.problem_id !== probId) return
+      const res = await api.verifyDeskSolution(sid, {})
+      if (sessionRef.current?.problem?.problem_id !== probId) return
+      const vObj: DeskVerificationResult = {
+        verdict: res.verdict,
+        feedback: res.feedback,
+        first_issue_line: res.first_issue_line || '',
+        draft_region: res.draft_region ?? null,
+        ts: res.ts || Date.now(),
+      }
+      setActiveVerification(vObj)
+      setDismissedVerifyTs(null)
+      if (vObj.draft_region) {
+        setRailTab('draft')
+      }
+      if (voicePrefsRef.current.ttsEnabled && deskVoiceNative.isSupported) {
+        deskVoiceNative.speak(
+          res.verdict === 'correct'
+            ? '核对正确，推导和结论都很清楚，可以点写完了。'
+            : res.feedback || '有一处细节可以再复核一下。'
+        )
+      }
+      const st = await api.getDeskSession(sid).catch(() => null)
+      if (st && sessionRef.current?.problem?.problem_id === probId) {
+        setSession(st)
+      }
+    } catch (e: any) {
+      setError(e?.message || '核对解答失败，请确认已拍原题和最新草稿后再试')
+    } finally {
+      verifyBusyRef.current = false
+      setVerifyLoading(false)
+    }
+  }, [])
+
+  const handleGenerateWeekendDrill = useCallback(async (focusReason?: DeskStuckReason | '') => {
     if (drillLoadingRef.current) return
     drillLoadingRef.current = true
     setDrillLoading(true)
@@ -1676,8 +1841,49 @@ export default function DeskScreen({ navigation, route }: any) {
       drillLoadingRef.current = false
       setDrillLoading(false)
     }
-  }
+  }, [])
 
+  const handleCloseWeekendDrill = useCallback(() => setWeekendDrill(null), [])
+  const handleOpenDrillModal = useCallback(() => setDrillModalOpen(true), [])
+  const handleToggleStats = useCallback(() => setShowStats((v) => !v), [])
+  const handleToggleRevealDrill = useCallback((idx: number) => {
+    setRevealedDrillIdx((prev) => ({ ...prev, [idx]: !prev[idx] }))
+  }, [])
+  const handleDismissFinishSummary = useCallback(() => setLastFinishSummary(null), [])
+  const handleDismissVerification = useCallback(() => {
+    const serverTs = sessionRef.current?.problem?.last_verification?.ts ?? null
+    setActiveVerification(null)
+    if (serverTs !== null) {
+      setDismissedVerifyTs(serverTs)
+    }
+  }, [])
+  const handleOpenSessionVoid = useCallback(() => {
+    void handleOpenSession()
+  }, [handleOpenSession])
+  const handleUpdateCameraSettingsVoid = useCallback(
+    (
+      patch: { zoom?: 1 | 1.5 | 2; rotation?: 0 | 90 | 180 | 270; dim_screen?: boolean },
+      triggerPreview?: boolean
+    ) => {
+      void handleUpdateCameraSettings(patch, triggerPreview)
+    },
+    [handleUpdateCameraSettings]
+  )
+  const handleRevokeTrustedCameraVoid = useCallback(
+    (id: number) => {
+      void handleRevokeTrustedCamera(id)
+    },
+    [handleRevokeTrustedCamera]
+  )
+  const handleGenerateWeekendDrillVoid = useCallback(
+    (r?: DeskStuckReason | '') => {
+      void handleGenerateWeekendDrill(r)
+    },
+    [handleGenerateWeekendDrill]
+  )
+  const handleExportWorksheetPdfVoid = useCallback(() => {
+    void handleExportWorksheetPdf()
+  }, [handleExportWorksheetPdf])
   const handleCloseDrillModal = useCallback(() => setDrillModalOpen(false), [])
   const handleRedoFromDrillModal = useCallback(
     (mistakeId: number, logId: number | null) => {
@@ -1941,6 +2147,7 @@ export default function DeskScreen({ navigation, route }: any) {
         const st = await api.getDeskSession(cur.session_id)
         setSession(st)
         setLastFinishSummary(fin)
+        setActiveVerification(null)
         if (fin.evening_plan) setEveningPlan(fin.evening_plan)
         if (fin.evening_pacing) setEveningPacing(fin.evening_pacing)
         latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
@@ -2247,6 +2454,18 @@ export default function DeskScreen({ navigation, route }: any) {
   const cameraStale = Boolean(
     session?.camera_connected && (session.camera_last_seen_age_sec ?? 0) > 45
   )
+  const camTel = session?.camera_connected ? session?.camera_telemetry : null
+  const camLowBattery = Boolean(
+    camTel && typeof camTel.battery_pct === 'number' && camTel.battery_pct <= 20 && !camTel.charging
+  )
+  const camThermalHot = Boolean(
+    camTel && (camTel.thermal === 'serious' || camTel.thermal === 'critical')
+  )
+  const rawVerification = activeVerification ?? problem?.last_verification ?? null
+  const displayedVerification =
+    rawVerification && rawVerification.ts !== dismissedVerifyTs ? rawVerification : null
+  const effectiveDraftHighlight =
+    activeHint?.draft_region ?? displayedVerification?.draft_region ?? null
 
   return (
     <SafeAreaView style={styles.root} edges={['top', 'bottom', 'left', 'right']}>
@@ -2263,7 +2482,7 @@ export default function DeskScreen({ navigation, route }: any) {
           </Pressable>
           <Text style={styles.brandTitle}>下一笔</Text>
           {isTablet && (
-            <Text style={styles.brandSub}>初三数学纸笔陪练 · 把下一步留给自己</Text>
+            <Text style={styles.brandSub}>初三数学·科学纸笔陪练 · 把下一步留给自己</Text>
           )}
         </View>
 
@@ -2271,6 +2490,18 @@ export default function DeskScreen({ navigation, route }: any) {
           {netDegraded && (
             <View style={[styles.statusPill, styles.statusPillWarn]}>
               <Text style={styles.statusPillText}>📡 网络波动，自动重连中…</Text>
+            </View>
+          )}
+          {camLowBattery && (
+            <View style={[styles.statusPill, styles.statusPillWarn]}>
+              <Text style={styles.statusPillText}>
+                🔋 灯杆手机低电量 ({camTel?.battery_pct}%)
+              </Text>
+            </View>
+          )}
+          {camThermalHot && (
+            <View style={[styles.statusPill, styles.statusPillWarn]}>
+              <Text style={styles.statusPillText}>🌡️ 灯杆手机略热已降频</Text>
             </View>
           )}
           {session && !session.ended && (
@@ -2351,48 +2582,11 @@ export default function DeskScreen({ navigation, route }: any) {
         {!problem && (
           <View style={{ gap: 16 }}>
             {lastFinishSummary && (
-              <View style={styles.finishCard}>
-                <View style={styles.finishCardHeader}>
-                  <Text style={styles.finishCardTitle}>
-                    {lastFinishSummary.summary.parked
-                      ? `🔖 已体面收笔：${lastFinishSummary.summary.problem_label}`
-                      : `🎉 收笔利落：${lastFinishSummary.summary.problem_label}`}
-                  </Text>
-                  <Pressable onPress={() => setLastFinishSummary(null)} hitSlop={8}>
-                    <Text style={styles.mutedSmall}>收起</Text>
-                  </Pressable>
-                </View>
-                <Text style={styles.finishCardMeta}>
-                  用时 {formatDuration(lastFinishSummary.summary.duration_sec)} · 用了{' '}
-                  {lastFinishSummary.summary.hints_count} 条启发线索
-                  {lastFinishSummary.knowledge_node
-                    ? ` · 考点：${lastFinishSummary.knowledge_node.name}（${lastFinishSummary.knowledge_node.grade}）`
-                    : ''}
-                </Text>
-                {(lastFinishSummary.fire_outcome?.credited_prereqs?.length || 0) > 0 && (
-                  <Text style={styles.finishFireLine}>
-                    ✨ FIRe 隐式巩固了前置知识：
-                    {lastFinishSummary.fire_outcome!.credited_prereqs
-                      .slice(0, 3)
-                      .map((p) => `${p.grade}·${p.name}`)
-                      .join('、')}
-                    {lastFinishSummary.fire_outcome!.compressed_review_count > 0
-                      ? `（已为复盘减负 ${lastFinishSummary.fire_outcome!.compressed_review_count} 道旧题）`
-                      : ''}
-                  </Text>
-                )}
-                {lastFinishSummary.summary.parked &&
-                  (lastFinishSummary.knowledge_node?.prereqs?.length || 0) > 0 && (
-                    <Text style={styles.finishPrereqLine}>
-                      🔍 关联前置根基：
-                      {lastFinishSummary.knowledge_node!.prereqs
-                        .slice(0, 2)
-                        .map((p) => `${p.grade}·${p.name}`)
-                        .join(' + ')}
-                      （已加入周末 5 分钟破题溯源）
-                    </Text>
-                  )}
-              </View>
+              <DeskFinishSummaryCard
+                summary={lastFinishSummary}
+                formatDuration={formatDuration}
+                onDismiss={handleDismissFinishSummary}
+              />
             )}
             <DeskYesterdayReviewCard
               items={yesterdayReview}
@@ -2424,11 +2618,13 @@ export default function DeskScreen({ navigation, route }: any) {
             <View style={[styles.sceneGrid, isTablet && styles.sceneGridRow]}>
               <DeskStartCard
                 isTablet={isTablet}
+                subject={defaultSubject}
                 rhythmKey={rhythmKey}
                 experimentMode={experimentMode}
                 sleepGuard={sleepGuard}
                 sleepGuardHour={sleepGuardHour}
                 starting={startingProblem}
+                onChangeSubject={handleChangeSubject}
                 onChangeRhythm={handleChangeRhythm}
                 onChangeExperimentMode={handleChangeExperimentMode}
                 onChangeSleepGuard={handleChangeSleepGuard}
@@ -2436,134 +2632,21 @@ export default function DeskScreen({ navigation, route }: any) {
                 onStartProblem={handleStartProblem}
               />
 
-            {/* 右侧：iPhone 观察眼配对与远程机位校准 */}
-            <View style={[styles.sidePanel, isTablet && { flex: 2 }]}>
-              <Text style={styles.eyebrow}>iPhone 观察眼配对</Text>
-
-              {!session || session.ended ? (
-                <View style={{ gap: 12 }}>
-                  <Text style={styles.heroDesc}>
-                    开启双机会话后生成一次性二维码。在 iPhone 打开 EduMobile →「📷 下一笔观察眼」对准一扫即连，原生 Vision 10fps 防发热。
-                  </Text>
-                  <Pressable onPress={() => void handleOpenSession()} style={styles.secondaryBtn}>
-                    <Text style={styles.secondaryBtnText}>生成 iPhone 配对码</Text>
-                  </Pressable>
-                </View>
-              ) : session.camera_connected ? (
-                <View style={styles.calibBox}>
-                  <View style={styles.calibHeader}>
-                    <Text style={styles.calibOkTitle}>✓ iPhone 俯拍已就绪</Text>
-                    <Pressable
-                      disabled={remoteShutterBusy}
-                      onPress={() => void handleRemoteCameraCapture('capture_preview')}
-                      style={[styles.primarySmallBtn, remoteShutterBusy && { opacity: 0.5 }]}
-                    >
-                      <Text style={styles.primarySmallBtnText}>🔭 看一眼取景</Text>
-                    </Pressable>
-                  </View>
-                  <Text style={styles.mutedSmall}>
-                    手机挂在灯杆屏幕朝天花板，直接在 iPad 远程看取景、调硬件变焦与旋转（零 AI 费用）。
-                  </Text>
-
-                  {previewImgSource && (
-                    <View style={styles.previewFrameBox}>
-                      <Image
-                        source={previewImgSource}
-                        style={styles.previewImg}
-                        resizeMode="contain"
-                      />
-                    </View>
-                  )}
-
-                  <View style={styles.calibControls}>
-                    <View style={styles.zoomRow}>
-                      <Text style={styles.mutedSmall}>远程变焦:</Text>
-                      {([1, 1.5, 2] as const).map((z) => {
-                        const active = (session.camera_settings?.zoom ?? 1) === z
-                        return (
-                          <Pressable
-                            key={z}
-                            onPress={() => void handleUpdateCameraSettings({ zoom: z }, true)}
-                            style={[styles.zoomChip, active && styles.zoomChipActive]}
-                          >
-                            <Text style={[styles.zoomChipText, active && styles.zoomChipTextActive]}>
-                              {z}×
-                            </Text>
-                          </Pressable>
-                        )
-                      })}
-                    </View>
-                    <View style={styles.zoomRow}>
-                      <Pressable
-                        onPress={() => {
-                          const cur = session.camera_settings?.rotation ?? 0
-                          const next = (((cur + 90) % 360) as 0 | 90 | 180 | 270)
-                          void handleUpdateCameraSettings({ rotation: next }, true)
-                        }}
-                        style={styles.outlineChip}
-                      >
-                        <Text style={styles.outlineChipText}>
-                          🔄 旋转 90° ({session.camera_settings?.rotation ?? 0}°)
-                        </Text>
-                      </Pressable>
-                      <Pressable
-                        onPress={() =>
-                          void handleUpdateCameraSettings(
-                            { dim_screen: !session.camera_settings?.dim_screen },
-                            false
-                          )
-                        }
-                        style={styles.outlineChip}
-                      >
-                        <Text style={styles.outlineChipText}>
-                          {session.camera_settings?.dim_screen ? '☀️ 亮起手机屏' : '🌙 熄暗手机屏'}
-                        </Text>
-                      </Pressable>
-                    </View>
-                  </View>
-
-                  <Pressable
-                    onPress={() => void api.refreshDeskPairCode(session.session_id).then(setSession)}
-                  >
-                    <Text style={styles.linkText}>重新生成配对码</Text>
-                  </Pressable>
-                </View>
-              ) : (
-                <View style={styles.qrBlock}>
-                  {pairUrl ? <QrCodeSvg value={pairUrl} size={146} /> : null}
-                  <View style={styles.codeCard}>
-                    <Text style={styles.mutedSmall}>iPhone 原生观察眼扫码或输入 6 位码</Text>
-                    <Text style={styles.bigPairCode}>{session.pair_code || '------'}</Text>
-                  </View>
-                  <Pressable
-                    onPress={() => void api.refreshDeskPairCode(session.session_id).then(setSession)}
-                    style={styles.outlineChip}
-                  >
-                    <Text style={styles.outlineChipText}>刷新配对码</Text>
-                  </Pressable>
-                </View>
-              )}
-
-              {trustedCameras.length > 0 && (
-                <View style={styles.trustedBox}>
-                  {trustedCameras.map((cam) => (
-                    <View key={cam.id} style={styles.trustedRow}>
-                      <Text style={styles.trustedText} numberOfLines={1}>
-                        📌 已绑定固定机位：{cam.device_name}（开伴学免扫码自动连）
-                      </Text>
-                      <Pressable onPress={() => void handleRevokeTrustedCamera(cam.id)}>
-                        <Text style={styles.trustedRevoke}>解绑</Text>
-                      </Pressable>
-                    </View>
-                  ))}
-                </View>
-              )}
-
-              <Text style={styles.privacyFoot}>
-                只拍桌面纸笔，不拍人脸，不录视频文件，不向家长端推送实时画面。{config?.vision_configured ? `视觉:${config.vision_model}` : ''}{config?.solver_fallback_configured ? ` · 热备:${config.solver_fallback_model}` : ''}
-              </Text>
+              <DeskCameraPairingPanel
+                isTablet={isTablet}
+                session={session}
+                config={config}
+                pairUrl={pairUrl}
+                previewImgSource={previewImgSource}
+                trustedCameras={trustedCameras}
+                remoteShutterBusy={remoteShutterBusy}
+                onOpenSession={handleOpenSessionVoid}
+                onCapturePreview={handleCapturePreviewFromPanel}
+                onUpdateCameraSettings={handleUpdateCameraSettingsVoid}
+                onRefreshPairCode={handleRefreshPairCode}
+                onRevokeTrustedCamera={handleRevokeTrustedCameraVoid}
+              />
             </View>
-          </View>
           </View>
         )}
 
@@ -2581,6 +2664,11 @@ export default function DeskScreen({ navigation, route }: any) {
               <View style={styles.stageHeader}>
                 <View style={styles.stageMeta}>
                   <Text style={styles.problemTitle}>{problem.label}</Text>
+                  {problem.subject === '科学' ? (
+                    <View style={styles.subjectChipScience}>
+                      <Text style={styles.topicChipText}>🔬 科学</Text>
+                    </View>
+                  ) : null}
                   {problem.problem_extract?.topic_tag ? (
                     <View style={styles.topicChip}>
                       <Text style={styles.topicChipText}>{problem.problem_extract.topic_tag}</Text>
@@ -2709,7 +2797,7 @@ export default function DeskScreen({ navigation, route }: any) {
               draftImgSource={draftImgSource}
               previewImgSource={previewImgSource}
               cleanHighlightRegion={activeHint?.region ?? null}
-              draftHighlightRegion={activeHint?.draft_region ?? null}
+              draftHighlightRegion={effectiveDraftHighlight}
               onOpenImage={openLightboxSource}
               onTriggerCaptureClean={triggerCaptureCleanFromStrip}
               onTriggerCaptureDraft={triggerCaptureDraftFromStrip}
@@ -2805,6 +2893,29 @@ export default function DeskScreen({ navigation, route }: any) {
                   </Pressable>
                 )}
               </View>
+            )}
+
+            {/* 写完秒核对解答结果卡（不消耗提示次数 · 绝不剧透答案） */}
+            {displayedVerification && !session?.paused && (
+              <DeskVerifyBanner
+                verification={displayedVerification}
+                hasDraftImage={Boolean(draftImgSource)}
+                verifying={verifyLoading}
+                finishBusy={parkBusy}
+                onInspectRegion={(region) => {
+                  if (!draftImgSource) return
+                  openLightboxSource(
+                    draftImgSource,
+                    `草稿核对定位 · ${region.label || '待复核行'}`,
+                    '仅标出可疑推演位置，绝不剧透最终答案',
+                    region,
+                    'draft'
+                  )
+                }}
+                onRetryVerify={() => void handleVerifySolution()}
+                onFinishSolved={() => void handleFinish(false)}
+                onDismiss={handleDismissVerification}
+              />
             )}
 
             {/* 中央核心区 */}
@@ -3210,6 +3321,19 @@ export default function DeskScreen({ navigation, route }: any) {
                     </>
                   )}
                   <Pressable
+                    disabled={verifyLoading || hintLoading || parkBusy}
+                    onPress={() => void handleVerifySolution()}
+                    style={({ pressed }) => [
+                      styles.verifyBtn,
+                      (verifyLoading || hintLoading || parkBusy) && { opacity: 0.5 },
+                      pressed && styles.btnPressed,
+                    ]}
+                  >
+                    <Text style={styles.verifyBtnText}>
+                      {verifyLoading ? '核对草稿中…' : '✓ 核对解答'}
+                    </Text>
+                  </Pressable>
+                  <Pressable
                     disabled={parkBusy}
                     onPress={() => void handleFinish(false)}
                     style={({ pressed }) => [
@@ -3399,10 +3523,10 @@ export default function DeskScreen({ navigation, route }: any) {
                             openLightboxSource(
                               draftImgSource,
                               '最新纸面草稿 (Tn)',
-                              activeHint?.draft_region?.label
-                                ? `已标出草稿疑点行：${activeHint.draft_region.label}`
+                              effectiveDraftHighlight?.label
+                                ? `已标出草稿疑点行：${effectiveDraftHighlight.label}`
                                 : '当前已同步的纸面推演',
-                              activeHint?.draft_region ?? null,
+                              effectiveDraftHighlight,
                               'draft'
                             )
                           } else if (railTab === 'preview' && previewImgSource) {
@@ -3516,8 +3640,8 @@ export default function DeskScreen({ navigation, route }: any) {
                           }
                         }}
                       />
-                      {activeHint?.draft_region &&
-                        isValidBbox(activeHint.draft_region.bbox) &&
+                      {effectiveDraftHighlight &&
+                        isValidBbox(effectiveDraftHighlight.bbox) &&
                         railRenderRect.renderW > 0 && (
                         <View
                           pointerEvents="none"
@@ -3526,35 +3650,35 @@ export default function DeskScreen({ navigation, route }: any) {
                             {
                               left:
                                 railRenderRect.offX +
-                                activeHint.draft_region.bbox[0] * railRenderRect.renderW,
+                                effectiveDraftHighlight.bbox[0] * railRenderRect.renderW,
                               top:
                                 railRenderRect.offY +
-                                activeHint.draft_region.bbox[1] * railRenderRect.renderH,
+                                effectiveDraftHighlight.bbox[1] * railRenderRect.renderH,
                               width: Math.max(
                                 24,
-                                (activeHint.draft_region.bbox[2] - activeHint.draft_region.bbox[0]) *
+                                (effectiveDraftHighlight.bbox[2] - effectiveDraftHighlight.bbox[0]) *
                                   railRenderRect.renderW
                               ),
                               height: Math.max(
                                 18,
-                                (activeHint.draft_region.bbox[3] - activeHint.draft_region.bbox[1]) *
+                                (effectiveDraftHighlight.bbox[3] - effectiveDraftHighlight.bbox[1]) *
                                   railRenderRect.renderH
                               ),
                             },
                           ]}
                         >
-                          {activeHint.draft_region.label ? (
+                          {effectiveDraftHighlight.label ? (
                             <View
                               style={[
                                 styles.railHighlightTag,
                                 styles.railHighlightTagDraft,
                                 railRenderRect.offY +
-                                  activeHint.draft_region.bbox[1] * railRenderRect.renderH <
+                                  effectiveDraftHighlight.bbox[1] * railRenderRect.renderH <
                                   24 && { top: 4 },
                               ]}
                             >
                               <Text style={styles.railHighlightTagText} numberOfLines={1}>
-                                🎯 {activeHint.draft_region.label}
+                                🎯 {effectiveDraftHighlight.label}
                               </Text>
                             </View>
                           ) : null}
@@ -3724,195 +3848,28 @@ export default function DeskScreen({ navigation, route }: any) {
           </View>
         )}
 
-        {/* 近 14 天陪练、A/B 对照与次日迁移复查 */}
-        {!problem && logs.length > 0 && (
-          <View style={styles.historyPanel}>
-            <View style={styles.calibHeader}>
-              <View>
-                <Text style={styles.historyTitle}>近 14 天陪练、错因与周末微练</Text>
-                <Text style={styles.mutedSmall}>次日盖住旧稿检验第一步 · 周末专攻高频卡壳点</Text>
-              </View>
-              <View style={styles.modeBtns}>
-                <Pressable
-                  disabled={drillLoading}
-                  onPress={() => void handleGenerateWeekendDrill()}
-                  style={[styles.primarySmallBtn, drillLoading && { opacity: 0.5 }]}
-                >
-                  <Text style={styles.primarySmallBtnText}>
-                    {drillLoading ? '组卡中…' : '⚡ 5 分钟第一步破题卡'}
-                  </Text>
-                </Pressable>
-                {weekendDrill &&
-                  (weekendDrill.real_photo_cards?.length || 0) + weekendDrill.drills.length > 0 && (
-                    <Pressable
-                      onPress={() => setDrillModalOpen(true)}
-                      style={styles.outlineChip}
-                    >
-                      <Text style={styles.outlineChipText}>打开破题卡</Text>
-                    </Pressable>
-                  )}
-                {stats && stats.overall.count > 0 && (
-                  <Pressable onPress={() => setShowStats((v) => !v)} style={styles.outlineChip}>
-                    <Text style={styles.outlineChipText}>
-                      {showStats ? '收起 A/B 对照' : '两周 A/B 对照'}
-                    </Text>
-                  </Pressable>
-                )}
-              </View>
-            </View>
-
-            {stats?.stuck_breakdown && stats.stuck_breakdown.length > 0 && (
-              <View style={styles.zoomRow}>
-                <Text style={styles.mutedSmall}>高频卡壳点：</Text>
-                {stats.stuck_breakdown.map((b) => (
-                  <Pressable
-                    key={b.reason}
-                    onPress={() => void handleGenerateWeekendDrill(b.reason as DeskStuckReason)}
-                    style={styles.miniTab}
-                  >
-                    <Text style={styles.miniTabText}>
-                      {b.label} ({b.count})
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            )}
-
-            {weekendDrill && weekendDrill.drills.length > 0 && (
-              <View style={styles.drillWrap}>
-                <View style={styles.calibHeader}>
-                  <Text style={styles.calibOkTitle}>
-                    🎯 周末第一步突破微练 · 专攻「{weekendDrill.focus_label}」
-                  </Text>
-                  <Pressable onPress={() => setWeekendDrill(null)}>
-                    <Text style={styles.linkText}>收起</Text>
-                  </Pressable>
-                </View>
-                {weekendDrill.drills.map((d, idx) => (
-                  <View key={`${d.title}_${idx}`} style={styles.drillCard}>
-                    <Text style={styles.statTitle}>
-                      {idx + 1}. {d.title}（{d.topic_tag}）
-                    </Text>
-                    <MathText
-                      text={d.problem_text}
-                      style={{ fontSize: 14, color: '#ecf4ee', lineHeight: 22 }}
-                    />
-                    <Text style={styles.amberSmall}>目标：{d.first_step_goal}</Text>
-                    <Pressable
-                      onPress={() =>
-                        setRevealedDrillIdx((prev) => ({ ...prev, [idx]: !prev[idx] }))
-                      }
-                      style={styles.outlineChip}
-                    >
-                      <Text style={styles.outlineChipText}>
-                        {revealedDrillIdx[idx] ? '收起核对线索' : '写完第一步后点此核对线索'}
-                      </Text>
-                    </Pressable>
-                    {revealedDrillIdx[idx] && (
-                      <Text style={styles.emeraldText}>线索：{d.self_check_clue}</Text>
-                    )}
-                  </View>
-                ))}
-              </View>
-            )}
-
-            {showStats && stats && (
-              <View style={[styles.statsGrid, isTablet && { flexDirection: 'row' }]}>
-                {[
-                  { title: 'A 组 · 固定时间轻提醒', bucket: stats.A_timer },
-                  { title: 'B 组 · 纸面进度感知', bucket: stats.B_vision },
-                ].map(({ title, bucket }) => (
-                  <View key={title} style={styles.statCard}>
-                    <Text style={styles.statTitle}>{title}</Text>
-                    {bucket.count === 0 ? (
-                      <Text style={styles.mutedSmall}>暂无记录</Text>
-                    ) : (
-                      <Text style={styles.statLine}>
-                        题数 {bucket.count} · 均耗 {formatDuration(bucket.avg_duration_sec)} · 最长{' '}
-                        {formatDuration(bucket.max_duration_sec)} · 均提示 {bucket.avg_hints} ·
-                        次日通过{' '}
-                        {bucket.transfer_pass_rate !== null
-                          ? `${Math.round(bucket.transfer_pass_rate * 100)}%`
-                          : '待测'}
-                      </Text>
-                    )}
-                  </View>
-                ))}
-              </View>
-            )}
-
-            {logs.slice(0, 10).map((item) => (
-              <View key={item.id} style={styles.logItem}>
-                {item.clean_image_url ? (
-                  <Pressable
-                    onPress={() =>
-                      openLightboxUrl(
-                        item.clean_image_url!,
-                        `${item.problem_label}${item.topic_tag ? ` · ${item.topic_tag}` : ''}`,
-                        `${item.study_date} 收入错题本的原题图`
-                      )
-                    }
-                    style={({ pressed }) => [styles.logThumbWrap, pressed && styles.btnPressed]}
-                  >
-                    {authToken ? (
-                      <Image
-                        source={authedImageSource(item.clean_image_url, authToken)}
-                        style={styles.logThumbImg}
-                        resizeMode="cover"
-                      />
-                    ) : (
-                      <View style={styles.logThumbImg} />
-                    )}
-                    <View style={styles.logThumbBadge}>
-                      <Text style={styles.logThumbBadgeText}>原图</Text>
-                    </View>
-                  </Pressable>
-                ) : null}
-                <View style={{ flex: 1, gap: 3 }}>
-                  <Text style={styles.logTitle}>
-                    {item.problem_label}
-                    {item.topic_tag ? ` · ${item.topic_tag}` : ''}
-                    {item.stuck_reason_label ? ` · [${item.stuck_reason_label}]` : ''}
-                  </Text>
-                  <Text style={styles.mutedSmall}>
-                    {item.study_date} · {item.experiment_mode === 'B_vision' ? 'B 纸面' : 'A 计时'} ·{' '}
-                    {formatDuration(item.duration_sec)} · {item.hints_count} 条提示
-                  </Text>
-                  {item.park_note ? <Text style={styles.logNote}>{item.park_note}</Text> : null}
-                  {item.transfer_prompt ? (
-                    <Text style={styles.amberSmall}>{item.transfer_prompt}</Text>
-                  ) : null}
-                </View>
-
-                <View style={styles.logActions}>
-                  {item.transfer_status === 'pending' ? (
-                    <>
-                      <Pressable
-                        onPress={() => void handleTransferUpdate(item.id, 'step1_ok')}
-                        style={styles.outlineChip}
-                      >
-                        <Text style={styles.outlineChipText}>第一步独立 ✓</Text>
-                      </Pressable>
-                      <Pressable
-                        onPress={() => void handleTransferUpdate(item.id, 'full_ok')}
-                        style={styles.primarySmallBtn}
-                      >
-                        <Text style={styles.primarySmallBtnText}>整题做对 ✓</Text>
-                      </Pressable>
-                    </>
-                  ) : (
-                    <Text style={styles.emeraldText}>
-                      {item.transfer_status === 'full_ok'
-                        ? '次日整题通过 ✓'
-                        : item.transfer_status === 'step1_ok'
-                          ? '次日第一步通过 ✓'
-                          : '已跳过'}
-                    </Text>
-                  )}
-                </View>
-              </View>
-            ))}
-          </View>
+        {/* 近 14 天陪练、A/B 对照、周末微练与纯净重做卷 PDF 导出 */}
+        {!problem && (logs.length > 0 || weekendDrill || (stats && stats.overall.count > 0)) && (
+          <DeskHistorySection
+            isTablet={isTablet}
+            logs={logs}
+            stats={stats}
+            authToken={authToken}
+            weekendDrill={weekendDrill}
+            drillLoading={drillLoading}
+            exportingPdf={exportingPdf}
+            showStats={showStats}
+            revealedDrillIdx={revealedDrillIdx}
+            formatDuration={formatDuration}
+            onGenerateWeekendDrill={handleGenerateWeekendDrillVoid}
+            onOpenDrillModal={handleOpenDrillModal}
+            onCloseWeekendDrill={handleCloseWeekendDrill}
+            onToggleRevealDrill={handleToggleRevealDrill}
+            onToggleStats={handleToggleStats}
+            onExportWorksheetPdf={handleExportWorksheetPdfVoid}
+            onOpenImage={openLightboxUrl}
+            onTransferUpdate={handleReviewCardMark}
+          />
         )}
       </ScrollView>
 
@@ -4019,24 +3976,6 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   noticeBannerText: { color: '#a7f3d0', fontSize: 13, textAlign: 'center' },
-  finishCard: {
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: 'rgba(110, 231, 183, 0.35)',
-    backgroundColor: 'rgba(16, 58, 48, 0.55)',
-    padding: 14,
-    gap: 6,
-  },
-  finishCardHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  finishCardTitle: { color: '#e8fbf1', fontSize: 14, fontWeight: '700', flex: 1 },
-  finishCardMeta: { color: '#9fc5b6', fontSize: 12 },
-  finishFireLine: { color: '#6ee7b7', fontSize: 12, fontWeight: '600', lineHeight: 18 },
-  finishPrereqLine: { color: '#fde68a', fontSize: 12, lineHeight: 18 },
   slipCapsule: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -4146,14 +4085,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  panel: {
-    borderRadius: 24,
-    borderWidth: 1,
-    borderColor: '#21473f',
-    backgroundColor: '#122d27',
-    padding: 20,
-    gap: 14,
-  },
   sidePanel: {
     borderRadius: 24,
     borderWidth: 1,
@@ -4163,10 +4094,6 @@ const styles = StyleSheet.create({
     gap: 14,
   },
   eyebrow: { color: '#89b5a2', fontSize: 11, letterSpacing: 1.4, fontWeight: '600' },
-  heroTitle: { color: '#f5f6ee', fontSize: 22, fontWeight: '700' },
-  heroDesc: { color: '#9dbab0', fontSize: 13, lineHeight: 20 },
-  formRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
-  label: { color: '#a8c5b8', fontSize: 13 },
   input: {
     minHeight: 44,
     borderRadius: 14,
@@ -4176,33 +4103,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     color: '#f3f5ec',
     fontSize: 14,
-  },
-  segmentRow: { flexDirection: 'row', gap: 8 },
-  segmentBtn: {
-    flex: 1,
-    minHeight: 44,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: '#2a544b',
-    backgroundColor: '#0e231f',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 6,
-  },
-  segmentBtnActive: { backgroundColor: '#daf1ce', borderColor: '#b9e6b2' },
-  segmentText: { color: '#b9d3c7', fontSize: 12, fontWeight: '600' },
-  segmentTextActive: { color: '#11392e' },
-  modeBar: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 10,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: '#1f413a',
-    backgroundColor: '#0f2521',
-    padding: 10,
   },
   modeBtns: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   miniTab: {
@@ -4214,15 +4114,7 @@ const styles = StyleSheet.create({
   },
   miniTabActive: { backgroundColor: '#225849', borderColor: '#4c8f7b' },
   miniTabText: { color: '#e6f3ec', fontSize: 12 },
-  switchRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   mutedSmall: { color: '#8db2a2', fontSize: 12 },
-  primaryBtnLarge: {
-    minHeight: 52,
-    borderRadius: 16,
-    backgroundColor: '#daf1ce',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   primaryBtn: {
     minHeight: 46,
     borderRadius: 16,
@@ -4252,6 +4144,17 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   secondaryBtnText: { color: '#eaf5ed', fontSize: 14, fontWeight: '600' },
+  verifyBtn: {
+    minHeight: 46,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#5cb896',
+    backgroundColor: '#164b3d',
+    paddingHorizontal: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  verifyBtnText: { color: '#dcfce7', fontSize: 14, fontWeight: '700' },
   outlineBtn: {
     minHeight: 46,
     borderRadius: 16,
@@ -4310,26 +4213,6 @@ const styles = StyleSheet.create({
   zoomChipActive: { backgroundColor: '#daf1ce', borderColor: '#daf1ce' },
   zoomChipText: { color: '#c0ddd0', fontSize: 12, fontWeight: '600' },
   zoomChipTextActive: { color: '#11392e' },
-  qrBlock: { alignItems: 'center', gap: 12 },
-  codeCard: {
-    width: '100%',
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: '#2c5e52',
-    backgroundColor: '#0b1d19',
-    paddingVertical: 10,
-    paddingHorizontal: 14,
-    alignItems: 'center',
-  },
-  bigPairCode: { color: '#daf1ce', fontSize: 26, fontWeight: '800', letterSpacing: 6, marginTop: 4 },
-  privacyFoot: {
-    borderTopWidth: 1,
-    borderTopColor: '#1d3e37',
-    paddingTop: 10,
-    color: '#7fa395',
-    fontSize: 11,
-    lineHeight: 17,
-  },
   linkText: { color: '#8fd4b6', fontSize: 12, textDecorationLine: 'underline' },
   stageCard: {
     minHeight: 460,
@@ -4359,6 +4242,14 @@ const styles = StyleSheet.create({
     borderRadius: 99,
     backgroundColor: '#1a433a',
     paddingHorizontal: 10,
+    paddingVertical: 3,
+  },
+  subjectChipScience: {
+    borderRadius: 99,
+    borderWidth: 1,
+    borderColor: '#3d8f7d',
+    backgroundColor: '#133d38',
+    paddingHorizontal: 9,
     paddingVertical: 3,
   },
   topicChipText: { color: '#c7e6d5', fontSize: 12 },
@@ -4491,117 +4382,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 12,
-  },
-  historyPanel: {
-    borderRadius: 24,
-    borderWidth: 1,
-    borderColor: '#1d3e37',
-    backgroundColor: '#102621',
-    padding: 18,
-    gap: 12,
-  },
-  historyTitle: { color: '#e6f0e9', fontSize: 16, fontWeight: '700' },
-  statsGrid: { gap: 10 },
-  statCard: {
-    flex: 1,
-    borderRadius: 14,
-    backgroundColor: '#122b26',
-    borderWidth: 1,
-    borderColor: '#1f443c',
-    padding: 12,
-    gap: 4,
-  },
-  statTitle: { color: '#dceee3', fontSize: 13, fontWeight: '700' },
-  statLine: { color: '#a5c5b8', fontSize: 12, lineHeight: 18 },
-  logItem: {
-    borderTopWidth: 1,
-    borderTopColor: '#1b3a33',
-    paddingTop: 10,
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 10,
-  },
-  logTitle: { color: '#eef4ec', fontSize: 14, fontWeight: '600' },
-  logNote: { color: '#b5d0c4', fontSize: 12 },
-  logActions: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  logThumbWrap: {
-    width: 72,
-    height: 54,
-    borderRadius: 10,
-    overflow: 'hidden',
-    borderWidth: 1,
-    borderColor: '#2a5649',
-    backgroundColor: '#071411',
-  },
-  logThumbImg: { width: '100%', height: '100%' },
-  logThumbBadge: {
-    position: 'absolute',
-    bottom: 0,
-    left: 0,
-    right: 0,
-    backgroundColor: 'rgba(6, 18, 15, 0.76)',
-    alignItems: 'center',
-    paddingVertical: 1,
-  },
-  logThumbBadgeText: { color: '#bdebd4', fontSize: 9, fontWeight: '600' },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.72)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: 20,
-  },
-  modalCard: {
-    width: '100%',
-    maxWidth: 460,
-    borderRadius: 24,
-    borderWidth: 1,
-    borderColor: '#2c5e52',
-    backgroundColor: '#122e28',
-    padding: 22,
-    gap: 10,
-  },
-  modalTitle: { color: '#f5f6ee', fontSize: 19, fontWeight: '700' },
-  modalBtns: {
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-    alignItems: 'center',
-    gap: 10,
-    marginTop: 8,
-  },
-  trustedBox: {
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#255045',
-    backgroundColor: '#0e2520',
-    padding: 10,
-    gap: 6,
-  },
-  trustedRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  trustedText: { color: '#9ad5bc', fontSize: 12, flex: 1 },
-  trustedRevoke: { color: '#fda4af', fontSize: 12, fontWeight: '600' },
-  drillWrap: {
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: 'rgba(16,185,129,0.3)',
-    backgroundColor: 'rgba(6,78,59,0.22)',
-    padding: 14,
-    gap: 10,
-  },
-  drillCard: {
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#244d42',
-    backgroundColor: '#0f2621',
-    padding: 12,
-    gap: 8,
   },
   railPane: { gap: 10 },
   hiddenPane: { display: 'none' },

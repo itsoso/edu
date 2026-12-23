@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage'
-import type { DeskSessionState } from './api'
+import type { DeskSessionState, DeskSubject } from './api'
 
 export type DeskRhythmKey = 'standard' | 'gentle' | 'challenge' | 'compact'
 export type DeskSleepGuardHour = 21 | 22 | 23
@@ -26,6 +26,7 @@ export type DeskPacingPrefs = {
   sleepGuardEnabled: boolean
   sleepGuardHour: DeskSleepGuardHour
   slipSentinelEnabled?: boolean
+  defaultSubject?: DeskSubject
 }
 
 export const DEFAULT_DESK_PACING_PREFS: DeskPacingPrefs = {
@@ -33,6 +34,7 @@ export const DEFAULT_DESK_PACING_PREFS: DeskPacingPrefs = {
   sleepGuardEnabled: true,
   sleepGuardHour: 22,
   slipSentinelEnabled: true,
+  defaultSubject: '数学',
 }
 
 const PACING_STORAGE_KEY = 'edu.desk.pacingPrefs.v1'
@@ -43,12 +45,14 @@ export function getRhythmPreset(key: DeskRhythmKey): DeskRhythmPreset {
 
 export function buildDeskStartProblemPayload(
   rhythmKey: DeskRhythmKey,
-  rawLabel: string
+  rawLabel: string,
+  subject?: DeskSubject
 ): {
   label?: string
   preset: 'standard' | 'challenge'
   early_min: number
   late_min: number
+  subject?: DeskSubject
 } {
   const cfg = getRhythmPreset(rhythmKey)
   const trimmed = rawLabel.trim()
@@ -57,6 +61,7 @@ export function buildDeskStartProblemPayload(
     preset: cfg.backendPreset,
     early_min: cfg.earlyMin,
     late_min: cfg.lateMin,
+    ...(subject ? { subject } : {}),
   }
 }
 
@@ -146,6 +151,7 @@ export async function loadDeskPacingPrefs(): Promise<DeskPacingPrefs> {
         typeof parsed?.slipSentinelEnabled === 'boolean'
           ? parsed.slipSentinelEnabled
           : true,
+      defaultSubject: parsed?.defaultSubject === '科学' ? '科学' : '数学',
     }
   } catch {
     return DEFAULT_DESK_PACING_PREFS
@@ -182,6 +188,7 @@ export function isDeskSessionVisuallyEqual(
   if (
     prev.session_id !== next.session_id ||
     prev.experiment_mode !== next.experiment_mode ||
+    (prev.default_subject ?? '数学') !== (next.default_subject ?? '数学') ||
     prev.sleep_guard_enabled !== next.sleep_guard_enabled ||
     prev.sleep_guard_hour !== next.sleep_guard_hour ||
     prev.sleep_guard_active !== next.sleep_guard_active ||
@@ -190,6 +197,9 @@ export function isDeskSessionVisuallyEqual(
     prev.camera_connected !== next.camera_connected ||
     prev.camera_client !== next.camera_client ||
     prevStale !== nextStale ||
+    (prev.camera_telemetry?.battery_pct ?? null) !== (next.camera_telemetry?.battery_pct ?? null) ||
+    Boolean(prev.camera_telemetry?.charging) !== Boolean(next.camera_telemetry?.charging) ||
+    (prev.camera_telemetry?.thermal ?? 'nominal') !== (next.camera_telemetry?.thermal ?? 'nominal') ||
     Boolean(prev.has_preview_frame) !== Boolean(next.has_preview_frame) ||
     (prev.preview_revision ?? 0) !== (next.preview_revision ?? 0) ||
     Boolean(prev.has_sheet_frame) !== Boolean(next.has_sheet_frame) ||
@@ -213,6 +223,7 @@ export function isDeskSessionVisuallyEqual(
   if (
     pp.problem_id !== np.problem_id ||
     pp.label !== np.label ||
+    (pp.subject ?? '数学') !== (np.subject ?? '数学') ||
     pp.preset !== np.preset ||
     pp.early_min !== np.early_min ||
     pp.late_min !== np.late_min ||
@@ -235,6 +246,8 @@ export function isDeskSessionVisuallyEqual(
     (pp.pending_invite?.created_at ?? null) !== (np.pending_invite?.created_at ?? null) ||
     (pp.slip_alert?.id ?? null) !== (np.slip_alert?.id ?? null) ||
     (pp.slip_alert?.message ?? null) !== (np.slip_alert?.message ?? null) ||
+    (pp.last_verification?.ts ?? null) !== (np.last_verification?.ts ?? null) ||
+    (pp.last_verification?.verdict ?? null) !== (np.last_verification?.verdict ?? null) ||
     JSON.stringify(pp.problem_extract ?? null) !== JSON.stringify(np.problem_extract ?? null) ||
     JSON.stringify(pp.hints_given ?? []) !== JSON.stringify(np.hints_given ?? [])
   ) {

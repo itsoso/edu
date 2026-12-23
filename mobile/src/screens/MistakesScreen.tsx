@@ -16,6 +16,7 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 import { useNavigation } from '@react-navigation/native'
 import { api, authedImageSource, getCachedToken, loadToken, Mistake } from '../lib/api'
 import { useAuth } from '../lib/auth'
+import { exportPrintableWorksheetPdf } from '../lib/deskWorksheetExport'
 import { signals } from '../lib/signals'
 import { colors } from '../lib/theme'
 import { MODAL_SUPPORTED_ORIENTATIONS, useResponsive } from '../lib/responsive'
@@ -52,6 +53,8 @@ const PAGE_SIZE = 20
 
 export default function MistakesScreen() {
   const navigation = useNavigation<any>()
+  const { user } = useAuth()
+  const isStudent = user?.role === 'student'
   const { hPadding, isTablet } = useResponsive()
 
   const [mistakes, setMistakes] = useState<Mistake[]>([])
@@ -69,6 +72,7 @@ export default function MistakesScreen() {
 
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [generatingId, setGeneratingId] = useState<number | null>(null)
+  const [exportingPdf, setExportingPdf] = useState(false)
   const [offlineHint, setOfflineHint] = useState(false)
   const [authToken, setAuthToken] = useState<string | null>(() => getCachedToken())
   const [lightbox, setLightbox] = useState<{ url: string; title: string; subtitle?: string } | null>(null)
@@ -213,6 +217,25 @@ export default function MistakesScreen() {
       Alert.alert('生成失败', String(e?.message || e))
     } finally {
       setGeneratingId(null)
+    }
+  }
+
+  async function handleExportWorksheet() {
+    if (exportingPdf) return
+    setExportingPdf(true)
+    try {
+      const res = await exportPrintableWorksheetPdf({
+        days: 30,
+        subject: filterSubject || undefined,
+        limit: 10,
+      })
+      if (!res.ok) {
+        Alert.alert(res.empty ? '暂无待重做错题' : '导出提示', res.message)
+      }
+    } catch (e: any) {
+      Alert.alert('导出失败', String(e?.message || e))
+    } finally {
+      setExportingPdf(false)
     }
   }
 
@@ -539,6 +562,18 @@ export default function MistakesScreen() {
           <Text style={styles.subtitle}>记录 → 归因 → 重做 → 标记掌握</Text>
         </View>
         <View style={styles.headerActions}>
+        {isStudent && (
+          <Pressable
+            disabled={exportingPdf}
+            onPress={() => void handleExportWorksheet()}
+            style={[styles.scanButton, exportingPdf && { opacity: 0.55 }]}
+            hitSlop={8}
+          >
+            <Text style={styles.scanButtonText}>
+              {exportingPdf ? '排版中…' : '🖨️ 重做卷'}
+            </Text>
+          </Pressable>
+        )}
         <Pressable
           onPress={() => navigation.navigate('ScanSolve' as never)}
           style={styles.scanSolveButton}

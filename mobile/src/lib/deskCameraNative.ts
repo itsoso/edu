@@ -21,6 +21,12 @@ export type CapturedStillFile = {
   bytes: number
 }
 
+export type DeskDeviceTelemetry = {
+  batteryPct: number | null
+  charging: boolean
+  thermal: 'nominal' | 'fair' | 'serious' | 'critical'
+}
+
 type NativeCameraModuleType = {
   setIdleTimerDisabled: (disabled: boolean) => void
   startCamera: (options: { scanQr?: boolean }) => Promise<boolean>
@@ -40,6 +46,8 @@ type NativeCameraModuleType = {
     quality?: number
   }) => Promise<CapturedStillFile>
   cleanupTempFile?: (uri: string) => void
+  getDeviceTelemetry?: () => Promise<DeskDeviceTelemetry>
+  saveBase64TempFile?: (b64: string, filename: string) => Promise<CapturedStillFile>
 }
 
 const rawModule: NativeCameraModuleType | undefined =
@@ -145,6 +153,26 @@ export const deskCameraNative = {
     } catch {
       /* ignore */
     }
+  },
+
+  async getDeviceTelemetry(): Promise<DeskDeviceTelemetry | null> {
+    if (typeof rawModule?.getDeviceTelemetry !== 'function') return null
+    try {
+      return await rawModule.getDeviceTelemetry()
+    } catch {
+      return null
+    }
+  },
+
+  supportsSaveTempFile(): boolean {
+    return typeof rawModule?.saveBase64TempFile === 'function'
+  },
+
+  async saveBase64TempFile(b64: string, filename: string): Promise<CapturedStillFile> {
+    if (typeof rawModule?.saveBase64TempFile !== 'function') {
+      throw new Error('native_temp_file_unavailable')
+    }
+    return rawModule.saveBase64TempFile(b64, filename)
   },
 
   subscribe(listener: (ev: DeskNativeCameraEvent) => void): () => void {

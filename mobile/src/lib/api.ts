@@ -1247,6 +1247,7 @@ export const api = {
     sleep_guard_enabled?: boolean
     sleep_guard_hour?: number
     slip_sentinel_enabled?: boolean
+    default_subject?: DeskSubject
   }) =>
     request<DeskSessionState>('/api/desk/sessions', {
       method: 'POST',
@@ -1273,6 +1274,7 @@ export const api = {
       use_sheet_frame?: boolean
       use_preview?: boolean
       import_to_plan?: boolean
+      subject?: DeskSubject
     }
   ) =>
     request<DeskScanSheetResponse>(`/api/desk/sessions/${sessionId}/scan-sheet`, {
@@ -1291,6 +1293,7 @@ export const api = {
       preset?: 'standard' | 'challenge'
       early_min?: number
       late_min?: number
+      subject?: DeskSubject
     }
   ) =>
     request<{ ok: boolean; problem_id: string; revision: number; state: DeskSessionState }>(
@@ -1354,6 +1357,7 @@ export const api = {
       late_min?: number
       max_hints?: number
       plan_item_id?: string
+      subject?: DeskSubject
     }
   ) =>
     request<DeskSessionState>(`/api/desk/sessions/${sessionId}/problem`, {
@@ -1409,6 +1413,64 @@ export const api = {
       timeoutMs: 45000,
       body: JSON.stringify(payload),
     }),
+  verifyDeskSolution: (
+    sessionId: string,
+    payload?: {
+      draft_image_b64?: string
+      student_note?: string
+    }
+  ) =>
+    request<DeskVerifyResponse>(`/api/desk/sessions/${sessionId}/verify-solution`, {
+      method: 'POST',
+      timeoutMs: 38000,
+      body: JSON.stringify(payload || {}),
+    }),
+  postDeskCameraTelemetry: (
+    sessionId: string,
+    payload: {
+      battery_pct?: number | null
+      charging?: boolean
+      thermal?: 'nominal' | 'fair' | 'serious' | 'critical'
+    },
+    cameraToken: string
+  ) => {
+    if (!cameraToken) {
+      return Promise.reject(new ApiError(401, 'camera_token_missing'))
+    }
+    return request<{ ok: boolean }>(`/api/desk/sessions/${sessionId}/camera-telemetry`, {
+      method: 'POST',
+      skipAuth: true,
+      timeoutMs: 6500,
+      headers: { 'X-Desk-Camera-Token': cameraToken },
+      body: JSON.stringify(payload),
+    })
+  },
+  getDeskPrintableWorksheetMeta: (opts?: {
+    days?: number
+    subject?: string
+    limit?: number
+  }) =>
+    request<DeskWorksheetMetaResponse>(
+      `/api/desk/printable-worksheet/meta${toQs({
+        days: opts?.days,
+        subject: opts?.subject,
+        limit: opts?.limit,
+      })}`
+    ),
+  downloadDeskPrintableWorksheetBase64: (opts?: {
+    days?: number
+    subject?: string
+    limit?: number
+  }) =>
+    request<DeskWorksheetPdfBase64Response>(
+      `/api/desk/printable-worksheet.pdf${toQs({
+        format: 'base64',
+        days: opts?.days,
+        subject: opts?.subject,
+        limit: opts?.limit,
+      })}`,
+      { timeoutMs: 32000 }
+    ),
   postDeskObservation: (
     sessionId: string,
     event:
@@ -1963,6 +2025,49 @@ export type AgentAction = {
 }
 
 // -------- Desk Copilot (下一笔 v2.0) types --------
+export type DeskSubject = '数学' | '科学'
+
+export type DeskCameraTelemetry = {
+  battery_pct: number | null
+  charging: boolean
+  thermal: 'nominal' | 'fair' | 'serious' | 'critical'
+  updated_at?: number
+}
+
+export type DeskVerificationResult = {
+  verdict: 'correct' | 'minor_slip' | 'needs_rethink' | 'incomplete' | 'unclear'
+  feedback: string
+  first_issue_line: string
+  draft_region?: DeskRegion | null
+  ts: number
+}
+
+export type DeskVerifyResponse = DeskVerificationResult
+
+export type DeskWorksheetMetaResponse = {
+  count: number
+  pages: number
+  subject: string
+  days: number
+  items: Array<{
+    id: number
+    subject: string
+    knowledge_point: string
+    has_image: boolean
+    prereq_label?: string
+  }>
+  top_prereq_gaps?: DeskPrereqGap[]
+}
+
+export type DeskWorksheetPdfBase64Response = {
+  ok: boolean
+  filename: string
+  title?: string
+  count: number
+  pages?: number
+  pdf_base64: string
+}
+
 export type DeskConfig = {
   vision_configured: boolean
   vision_model: string
@@ -2071,6 +2176,7 @@ export type DeskSheetItem = {
   title: string
   kind: 'base' | 'hard' | 'redo'
   est_min: number
+  subject?: DeskSubject
   topic_tag?: string
   sheet_bbox?: [number, number, number, number] | null
   status?: 'pending' | 'done' | 'parked'
@@ -2090,6 +2196,7 @@ export type DeskRegion = {
 }
 
 export type DeskProblemExtract = {
+  subject?: DeskSubject
   topic_tag: string
   difficulty_tier: string
   problem_text: string
@@ -2120,6 +2227,7 @@ export type DeskPendingInvite = {
 export type DeskProblemState = {
   problem_id: string
   label: string
+  subject?: DeskSubject
   preset: 'standard' | 'challenge'
   early_min: number
   late_min: number
@@ -2142,6 +2250,7 @@ export type DeskProblemState = {
   misread_count: number
   pending_invite: DeskPendingInvite | null
   slip_alert?: DeskSlipAlert | null
+  last_verification?: DeskVerificationResult | null
   late_reminded: boolean
 }
 
@@ -2160,6 +2269,7 @@ export type DeskCameraSettings = {
 export type DeskSessionState = {
   session_id: string
   experiment_mode: 'A_timer' | 'B_vision'
+  default_subject?: DeskSubject
   sleep_guard_enabled: boolean
   sleep_guard_hour: number
   sleep_guard_active: boolean
@@ -2170,6 +2280,7 @@ export type DeskSessionState = {
   camera_client: string
   camera_last_seen_age_sec?: number | null
   camera_settings?: DeskCameraSettings
+  camera_telemetry?: DeskCameraTelemetry | null
   has_preview_frame?: boolean
   preview_revision?: number
   has_sheet_frame?: boolean
@@ -2370,6 +2481,7 @@ export type DeskFinishResponse = {
   clean_image_url?: string | null
   summary: {
     problem_label: string
+    subject?: DeskSubject
     topic_tag: string
     duration_sec: number
     hints_count: number
@@ -2386,6 +2498,7 @@ export type DeskLogItem = {
   id: number
   study_date: string
   experiment_mode: 'A_timer' | 'B_vision'
+  subject?: DeskSubject
   problem_label: string
   topic_tag: string | null
   duration_sec: number

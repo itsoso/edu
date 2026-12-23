@@ -26,6 +26,7 @@ from auth import get_current_user_id, load_current_user, login_required, student
 from background import submit as bg_submit
 from db import db, rows_to_dicts
 from desk_knowledge_graph import (
+    NODE_BY_ID,
     apply_fire_outcome,
     get_prereq_summary,
     resolve_knowledge_node,
@@ -43,6 +44,7 @@ from desk_models import (
     sanitize_micro_board,
 )
 from desk_store import DeskSession, desk_store
+from desk_worksheet_pdf import build_printable_worksheet_pdf
 from llm import LLMError
 
 logger = logging.getLogger(__name__)
@@ -253,8 +255,27 @@ def create_desk_session():
         sleep_guard_enabled=payload.get("sleep_guard_enabled", True),
         sleep_guard_hour=payload.get("sleep_guard_hour", 22),
         slip_sentinel_enabled=payload.get("slip_sentinel_enabled", True),
+        default_subject=payload.get("default_subject", "数学"),
     )
     return jsonify(s.public_state()), 201
+
+
+@bp.post("/api/desk/sessions/<session_id>/camera-telemetry")
+def post_camera_telemetry(session_id: str):
+    """接收灯杆手机电量与过热温控状态，供 iPad 顶栏异常提醒（免抬头看手机屏）."""
+    s, err = _resolve_camera_or_student_session(session_id)
+    if err:
+        return err
+    payload = request.get_json(silent=True) or {}
+    ok = desk_store.update_camera_telemetry(
+        s,
+        battery_pct=payload.get("battery_pct"),
+        charging=bool(payload.get("charging", False)),
+        thermal=str(payload.get("thermal") or "nominal").strip().lower(),
+    )
+    if not ok:
+        return jsonify({"error": "session_not_found"}), 404
+    return jsonify({"ok": True})
 
 
 @bp.patch("/api/desk/sessions/<session_id>/preferences")
@@ -350,11 +371,14 @@ def scan_desk_sheet(session_id: str):
             kind = "hard"
         est_min = max(3, min(45, _safe_int(it.get("est_min"), 12 if kind == "hard" else 15)))
         topic_tag = str(it.get("topic_tag") or "").strip()[:24]
+        raw_sub = str(it.get("subject") or s.default_subject or "数学").strip()
+        item_subject = "科学" if raw_sub == "科学" else "数学"
         sheet_items.append(
             {
                 "id": f"sh_{secrets.token_hex(4)}",
                 "label": label,
                 "title": title,
+                "subject": item_subject,
                 "kind": kind,
                 "est_min": est_min,
                 "topic_tag": topic_tag,
@@ -442,6 +466,7 @@ def select_desk_sheet_problem(session_id: str):
         early_min=payload.get("early_min"),
         late_min=payload.get("late_min"),
         plan_item_id=plan_item_id,
+        subject=payload.get("subject") or (matched or {}).get("subject"),
     )
     if not started or not started.problem:
         return jsonify({"error": "start_problem_failed"}), 409
@@ -609,6 +634,7 @@ def start_desk_problem(session_id: str):
         late_min=payload.get("late_min"),
         max_hints=payload.get("max_hints"),
         plan_item_id=payload.get("plan_item_id"),
+        subject=payload.get("subject"),
     )
     if not s:
         return jsonify({"error": "session_not_found"}), 404
@@ -1518,6 +1544,149 @@ def request_desk_hint():
     return jsonify(committed), (200 if fresh else 409)
 
 
+@bp.post("/api/desk/sessions/<session_id>/verify-solution")
+@student_only
+def verify_desk_solution(session_id: str):
+    """写完后秒核对解答（绝不消耗提示次数，错时只指第一个偏差点、严禁剧透答案）."""
+    payload = request.get_json(silent=True) or {}
+    inline_draft_b64 = payload.get("draft_image_b64")
+    inline_draft_bytes: bytes | None = None
+    if isinstance(inline_draft_b64, str) and inline_draft_b64.strip():
+        raw_b64 = (
+            inline_draft_b64.split(",", 1)[1]
+            if ("," in inline_draft_b64 and inline_draft_b64.startswith("data:"))
+            else inline_draft_b64
+        )
+        try:
+            decoded = base64.b64decode(raw_b64, validate=False)
+            if 0 < len(decoded) <= MAX_FRAME_BYTES:
+                inline_draft_bytes = decoded
+        except Exception:
+            inline_draft_bytes = None
+
+    s = desk_store.get_session_for_student(session_id, g.owner_id)
+    if not s or s.ended:
+        return jsonify({"error": "session_not_found"}), 404
+    if s.paused:
+        return jsonify({"error": "session_paused"}), 409
+    if not s.problem:
+        return jsonify({"error": "no_active_problem"}), 404
+
+    p = s.problem
+    problem_id = p.problem_id
+    clean_bytes = desk_store.get_clean_frame_bytes(session_id, g.owner_id)
+    latest_draft = desk_store.get_latest_draft_frame_bytes(session_id, g.owner_id)
+    draft_frames: list[bytes] = []
+    if latest_draft:
+        draft_frames.append(latest_draft)
+    if inline_draft_bytes:
+        draft_frames.append(inline_draft_bytes)
+
+    if not draft_frames and not p.last_draft_analysis:
+        return jsonify(
+            {
+                "verdict": "incomplete",
+                "feedback": "还没看到你写完的草稿图，先拍一下草稿再点核对吧。",
+                "first_issue_line": "",
+                "draft_region": None,
+                "ts": int(time.time() * 1000),
+            }
+        )
+
+    vision = get_desk_vision()
+    solver = get_desk_solver()
+    if not solver.configured():
+        return jsonify({"error": "solver_not_configured"}), 503
+
+    draft_analysis = (
+        dict(p.last_draft_analysis)
+        if (p.last_draft_analysis and p.cached_draft_revision == p.draft_revision and not inline_draft_bytes)
+        else None
+    )
+    if draft_analysis is None:
+        if not vision.configured():
+            return jsonify({"error": "vision_not_configured"}), 503
+        try:
+            draft_analysis = vision.analyze_draft(
+                clean_image_bytes=clean_bytes,
+                draft_images=draft_frames,
+                problem_summary=p.problem_extract or {},
+            )
+        except LLMError as e:
+            logger.warning("verify_solution vision failed: %s", e)
+            return jsonify({"error": "vision_analyze_failed"}), 502
+
+    if (
+        draft_analysis.get("occluded")
+        or not draft_analysis.get("legible", True)
+        or float(draft_analysis.get("confidence", 1.0)) < 0.45
+    ):
+        res = {
+            "verdict": "unclear",
+            "feedback": "最后几行字迹略糊或被手挡住了，移开手再核对一次吧。",
+            "first_issue_line": "",
+            "draft_region": None,
+            "ts": int(time.time() * 1000),
+        }
+        desk_store.store_verification(session_id, g.owner_id, problem_id, res)
+        return jsonify(res)
+
+    try:
+        raw_v = solver.verify_solution(
+            problem_extract=p.problem_extract or {},
+            blueprint=p.blueprint,
+            draft_analysis=draft_analysis,
+        )
+    except LLMError as e:
+        logger.warning("verify_solution solver failed: %s", e)
+        return jsonify({"error": "verify_failed"}), 502
+
+    verdict = str(raw_v.get("verdict") or "incomplete").strip()
+    if verdict not in ("correct", "minor_slip", "needs_rethink", "incomplete"):
+        verdict = "incomplete"
+    feedback = str(raw_v.get("feedback") or "").strip()[:72]
+    first_issue_line = str(raw_v.get("first_issue_line") or "").strip()[:20]
+
+    # 严格防泄题守卫：非 correct 时对整段 feedback 与 first_issue_line 全文校验，绝不泄露答案或构造
+    if verdict != "correct":
+        ok_fb, _ = deterministic_spoiler_check(
+            feedback, [], p.blueprint, action="ask_question", max_len=80
+        )
+        if not ok_fb or not feedback:
+            feedback = (
+                "方向不错，但推导或计算过程里有一处小偏差，先复核最后两行再核对一次吧。"
+                if verdict == "minor_slip"
+                else "核心思路或关键条件还没完全对齐，再对照原题检查第一步关系式吧。"
+            )
+        if first_issue_line:
+            ok_line, _ = deterministic_spoiler_check(
+                first_issue_line, [], p.blueprint, action="ask_question", max_len=32
+            )
+            if not ok_line:
+                first_issue_line = ""
+    elif not feedback:
+        feedback = "太棒了！关键推演与最终结果核对正确，可以放心收笔！"
+
+    draft_region = None
+    if verdict != "correct" and draft_frames:
+        draft_region = _resolve_draft_region(
+            draft_analysis,
+            {"highlight_draft": bool(raw_v.get("highlight_draft", True))},
+            "check_sign" if verdict == "minor_slip" else "",
+            True,
+        )
+
+    out = {
+        "verdict": verdict,
+        "feedback": feedback,
+        "first_issue_line": first_issue_line,
+        "draft_region": draft_region,
+        "ts": int(time.time() * 1000),
+    }
+    desk_store.store_verification(session_id, g.owner_id, problem_id, out)
+    return jsonify(out)
+
+
 # ---------------------------------------------------------------------------
 # 结束本题 / 显式转存错题本 / 两周实验与次日迁移日志
 # ---------------------------------------------------------------------------
@@ -1619,6 +1788,7 @@ def finish_desk_problem(session_id: str):
                     clue_line = f"\n[启发线索(非答案)] {hints_list[-1][:120]}"
                 wrong_note = (park_note or "（留待次日独立重写第一步）") + clue_line
                 reason_text = f"{stuck_label} · 待复盘" if stuck_label else ("卡壳待复盘" if parked else "需要巩固")
+                prob_subject = str(snap.get("subject") or "数学")
                 cur_m = conn.execute(
                     """INSERT INTO mistakes
                        (owner_user_id, subject, exam_name, question_text, wrong_answer,
@@ -1626,13 +1796,13 @@ def finish_desk_problem(session_id: str):
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         g.owner_id,
-                        "数学",
+                        prob_subject,
                         f"下一笔陪练 · {today_str}",
                         q_text,
                         wrong_note[:1000],
                         "",  # 不自动泄露答案, 次日独立做完后再核对
                         reason_text,
-                        snap["topic_tag"] or "初三数学",
+                        snap["topic_tag"] or f"初三{prob_subject}",
                         "",
                         saved_image_path,
                     ),
@@ -1671,23 +1841,26 @@ def finish_desk_problem(session_id: str):
                 if (not parked and snap.get("redo_mode") and snap["hints_count"] == 0)
                 else "pending"
             )
+            prob_subject = str(snap.get("subject") or "数学")
             kg_node = resolve_knowledge_node(
                 topic_tag=str(snap.get("topic_tag") or ""),
                 problem_text=str(snap.get("problem_text") or snap.get("problem_label") or ""),
                 stuck_reason=stuck_reason,
+                subject=prob_subject,
             )
             cur_l = conn.execute(
                 """INSERT INTO desk_problem_logs
-                   (owner_user_id, study_date, experiment_mode, problem_label, topic_tag,
+                   (owner_user_id, study_date, experiment_mode, problem_label, subject, topic_tag,
                     duration_sec, hints_count, misread_count, parked, park_note,
                     stuck_reason, transfer_prompt, transfer_status, saved_mistake_id,
                     knowledge_node_id, prereq_node_ids)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     g.owner_id,
                     today_str,
                     snap["experiment_mode"],
                     snap["problem_label"],
+                    prob_subject,
                     snap["topic_tag"],
                     snap["duration_sec"],
                     snap["hints_count"],
@@ -2556,3 +2729,154 @@ def parent_weekly_summary():
     this_week = [r for r in all_rows if str(r.get("study_date") or "") >= this_cutoff]
     prev_week = [r for r in all_rows if str(r.get("study_date") or "") < this_cutoff]
     return jsonify(_build_parent_weekly_summary(this_week, prev_week))
+
+
+# ---------------------------------------------------------------------------
+# 周末错题纯净 A4 重做卷 PDF 导出（仅原题纯净图/题干，绝不含答案与旧草稿）
+# ---------------------------------------------------------------------------
+
+def _select_printable_mistakes(
+    owner_user_id: int, days: int = 14, limit: int = 6, subject: str = "all"
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    from constants import UPLOAD_DIR
+
+    cutoff = (dt.date.today() - dt.timedelta(days=max(1, min(60, days)) - 1)).isoformat()
+    subj_filter = subject if subject in ("数学", "科学") else "all"
+    with db() as conn:
+        if subj_filter != "all":
+            rows = conn.execute(
+                """SELECT id, subject, question_text, knowledge_point, image_path, created_at
+                   FROM mistakes
+                   WHERE owner_user_id = ? AND mastered = 0 AND subject = ? AND created_at >= ?
+                   ORDER BY (CASE WHEN image_path IS NOT NULL AND image_path != '' THEN 0 ELSE 1 END), id DESC
+                   LIMIT 24""",
+                (owner_user_id, subj_filter, cutoff),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT id, subject, question_text, knowledge_point, image_path, created_at
+                   FROM mistakes
+                   WHERE owner_user_id = ? AND mastered = 0 AND created_at >= ?
+                   ORDER BY (CASE WHEN image_path IS NOT NULL AND image_path != '' THEN 0 ELSE 1 END), id DESC
+                   LIMIT 24""",
+                (owner_user_id, cutoff),
+            ).fetchall()
+        log_rows = conn.execute(
+            """SELECT problem_label, topic_tag, parked, hints_count, stuck_reason, knowledge_node_id
+               FROM desk_problem_logs
+               WHERE owner_user_id = ? AND study_date >= ?
+               ORDER BY id DESC LIMIT 40""",
+            (owner_user_id, cutoff),
+        ).fetchall()
+
+    top_gaps = trace_prerequisite_gaps(rows_to_dicts(log_rows), limit=2)
+    gap_ids = {g["node_id"] for g in top_gaps}
+
+    selected: list[dict[str, Any]] = []
+    for r in rows_to_dicts(rows):
+        node = resolve_knowledge_node(
+            topic_tag=str(r.get("knowledge_point") or ""),
+            problem_text=str(r.get("question_text") or ""),
+            subject=str(r.get("subject") or ""),
+        )
+        prereqs = get_prereq_summary(node.id)
+        hits_gap = node.id in gap_ids or any(p["id"] in gap_ids for p in prereqs)
+        img_rel = str(r.get("image_path") or "").strip()
+        abs_img: str | None = None
+        if img_rel:
+            cand = (UPLOAD_DIR / img_rel).resolve()
+            if str(cand).startswith(str(UPLOAD_DIR.resolve())) and cand.is_file():
+                abs_img = str(cand)
+        selected.append(
+            {
+                "id": int(r["id"]),
+                "subject": str(r.get("subject") or "数学"),
+                "question_text": str(r.get("question_text") or ""),
+                "knowledge_point": str(r.get("knowledge_point") or node.name),
+                "has_image": bool(abs_img),
+                "image_abs_path": abs_img,
+                "prereq_label": prereqs[0]["name"] if prereqs else "",
+                "_priority": (0 if hits_gap else 1, 0 if abs_img else 1, -int(r["id"])),
+            }
+        )
+
+    selected.sort(key=lambda x: x["_priority"])
+    out = selected[: max(1, min(8, limit))]
+    for it in out:
+        it.pop("_priority", None)
+    return out, top_gaps
+
+
+@bp.get("/api/desk/printable-worksheet/meta")
+@student_only
+def get_printable_worksheet_meta():
+    days = _safe_int(request.args.get("days"), 14)
+    limit = _safe_int(request.args.get("limit"), 6)
+    subject = str(request.args.get("subject") or "all").strip()
+    items, top_gaps = _select_printable_mistakes(g.owner_id, days=days, limit=limit, subject=subject)
+    return jsonify(
+        {
+            "count": len(items),
+            "pages": max(1, (len(items) + 1) // 2),
+            "subject": subject,
+            "days": days,
+            "items": [
+                {
+                    "id": it["id"],
+                    "subject": it["subject"],
+                    "knowledge_point": it["knowledge_point"],
+                    "has_image": it["has_image"],
+                    "prereq_label": it["prereq_label"],
+                }
+                for it in items
+            ],
+            "top_prereq_gaps": top_gaps,
+        }
+    )
+
+
+@bp.get("/api/desk/printable-worksheet.pdf")
+@student_only
+def download_printable_worksheet_pdf():
+    """导出可打印的 A4 纯净重做卷 PDF（支持返回 base64 JSON 供 RN 原生 Share/AirPrint，或直接下载 PDF）."""
+    days = _safe_int(request.args.get("days"), 14)
+    limit = _safe_int(request.args.get("limit"), 6)
+    subject = str(request.args.get("subject") or "all").strip()
+    as_json = request.args.get("format") == "base64"
+
+    items, top_gaps = _select_printable_mistakes(g.owner_id, days=days, limit=limit, subject=subject)
+    today_str = dt.date.today().isoformat()
+    subj_tag = f"（{subject}）" if subject in ("数学", "科学") else "（数学 / 科学）"
+    prereq_focus = (
+        f"跨年级根因重点：优先补强「{top_gaps[0]['grade']}·{top_gaps[0]['name']}」— {top_gaps[0]['remediation_tip']}"
+        if top_gaps
+        else ""
+    )
+    title = f"下一笔 · 周末纯净重做卷 {subj_tag}"
+    pdf_bytes = build_printable_worksheet_pdf(
+        items,
+        title=title,
+        subtitle=f"生成日期：{today_str} · 共 {len(items)} 题（按 FIRe / 跨年级前驱漏洞精选，不含答案）",
+        prereq_focus=prereq_focus,
+    )
+    filename = f"next-stroke-worksheet-{today_str}.pdf"
+    pages = max(1, (len(items) + 1) // 2)
+    if as_json:
+        return jsonify(
+            {
+                "ok": True,
+                "filename": filename,
+                "title": title,
+                "count": len(items),
+                "pages": pages,
+                "pdf_base64": base64.b64encode(pdf_bytes).decode("ascii"),
+            }
+        )
+    return Response(
+        pdf_bytes,
+        mimetype="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        },
+    )

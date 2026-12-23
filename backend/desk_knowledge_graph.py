@@ -22,11 +22,12 @@ class KnowledgeNode:
     id: str
     name: str
     grade: str          # 初一 | 初二 | 初三
-    category: str       # 代数 | 几何 | 函数 | 圆 | 三角统计
+    category: str       # 代数 | 几何 | 函数 | 圆 | 三角统计 | 力学 | 电学 | 化学 | 实验
     prereqs: tuple[str, ...]
     keywords: tuple[str, ...]
     remediation_tip: str
     micro_choices: tuple[str, str]
+    subject: str = "数学"
 
 
 ZHONGKAO_MATH_NODES: tuple[KnowledgeNode, ...] = (
@@ -361,22 +362,260 @@ ZHONGKAO_MATH_NODES: tuple[KnowledgeNode, ...] = (
     ),
 )
 
-NODE_BY_ID: dict[str, KnowledgeNode] = {n.id: n for n in ZHONGKAO_MATH_NODES}
+# 浙江中考科学（150 分核心：物理力学/浮力压强/功和能/电学 + 化学酸碱盐/金属/守恒计算，20 节点 DAG）
+ZHONGKAO_SCIENCE_NODES: tuple[KnowledgeNode, ...] = (
+    # ---------------- 物理力学与浮力压强 ----------------
+    KnowledgeNode(
+        id="sci_unit_density",
+        name="物理单位换算与密度公式",
+        grade="初一",
+        category="力学",
+        prereqs=(),
+        keywords=("密度", "质量", "体积", "单位换算", "cm³", "kg/m³", "g/cm³", "ρ=m/V"),
+        remediation_tip="代公式前先把 cm³↔m³、g↔kg、km/h↔m/s 全部统一到国际单位制。",
+        micro_choices=("先统一把物理量换算成国际单位", "先核对题目求的是总体积还是实心体积"),
+        subject="科学",
+    ),
+    KnowledgeNode(
+        id="sci_force_balance",
+        name="受力分析与二力平衡/摩擦力",
+        grade="初一",
+        category="力学",
+        prereqs=("sci_unit_density",),
+        keywords=("受力分析", "二力平衡", "摩擦力", "静摩擦", "滑动摩擦", "匀速直线", "合力", "牛顿第一"),
+        remediation_tip="先选研究对象，按“重、弹、摩”顺次画箭头；静止或匀速必找平衡力。",
+        micro_choices=("按重、弹、摩顺序画完整受力图", "先判断物体处于静止/匀速还是变速"),
+        subject="科学",
+    ),
+    KnowledgeNode(
+        id="sci_pressure_solid_liquid",
+        name="固体压强与液体压强",
+        grade="初二",
+        category="力学",
+        prereqs=("sci_force_balance",),
+        keywords=("压强", "液体压强", "大气压", "p=F/S", "p=ρgh", "帕斯卡", "连通器", "深度h"),
+        remediation_tip="液体压强先算 p=ρgh 再算 F=pS；柱形容器压强变化可直接比 ΔG/S。",
+        micro_choices=("先判固体用 p=F/S 还是液体用 p=ρgh", "核对受力面积 S 或液面竖直深度 h"),
+        subject="科学",
+    ),
+    KnowledgeNode(
+        id="sci_buoyancy",
+        name="浮力计算与沉浮条件综合",
+        grade="初二",
+        category="力学",
+        prereqs=("sci_pressure_solid_liquid", "sci_force_balance"),
+        keywords=("浮力", "阿基米德", "漂浮", "悬浮", "下沉", "V排", "密度计", "浮沉"),
+        remediation_tip="漂浮/悬浮优先用 F浮=G物，已知排开体积用 F浮=ρ液gV排，先判沉浮态再列式。",
+        micro_choices=("先判断物体漂浮、悬浮还是沉底", "对比 F浮=G物 与阿基米德公式找等量"),
+        subject="科学",
+    ),
+    KnowledgeNode(
+        id="sci_lever_pulley",
+        name="杠杆平衡与滑轮组机械效率",
+        grade="初三",
+        category="力学",
+        prereqs=("sci_force_balance",),
+        keywords=("杠杆", "力臂", "最小力", "滑轮组", "动滑轮", "机械效率", "有用功", "总功"),
+        remediation_tip="画力臂必从支点向力的作用线作垂线；求最小力先找支点到作用点的最长连线。",
+        micro_choices=("从支点向力的作用线作垂线找力臂", "先数清承担动滑轮的绳子段数 n"),
+        subject="科学",
+    ),
+    KnowledgeNode(
+        id="sci_work_energy",
+        name="功、功率与机械能转化",
+        grade="初三",
+        category="力学",
+        prereqs=("sci_lever_pulley", "sci_buoyancy"),
+        keywords=("功", "功率", "动能", "重力势能", "机械能", "W=Fs", "P=Fv", "能量守恒"),
+        remediation_tip="匀速直线运动优先试 P=Fv；判断机械能是否守恒必查有无摩擦力做功生热。",
+        micro_choices=("看物体是否匀速尝试 P=Fv", "排查过程有无克服摩擦/阻力做功"),
+        subject="科学",
+    ),
+
+    # ---------------- 物理电学与电磁 ----------------
+    KnowledgeNode(
+        id="sci_circuit_basic",
+        name="串并联电路识别与电表测量对象",
+        grade="初二",
+        category="电学",
+        prereqs=(),
+        keywords=("串联", "并联", "电流表", "电压表", "短路", "断路", "电路故障", "等效电路"),
+        remediation_tip="化简电路口诀：电流表看作导线、电压表看作断路，先画等效图再看表测谁。",
+        micro_choices=("先把电压表去表化简看串并联", "用导线/断路法确认电压表抱住哪个用电器"),
+        subject="科学",
+    ),
+    KnowledgeNode(
+        id="sci_ohms_law",
+        name="欧姆定律与动态电路分析",
+        grade="初二",
+        category="电学",
+        prereqs=("sci_circuit_basic",),
+        keywords=("欧姆定律", "滑动变阻器", "动态电路", "U=IR", "定值电阻", "比值变化", "极值范围"),
+        remediation_tip="串联动态电路盯住电源电压不变，定值电阻满足 ΔU/ΔI = R定。",
+        micro_choices=("先看滑片移动后总电阻和总电流变化", "检查定值电阻的 ΔU/ΔI 是否等于自身阻值"),
+        subject="科学",
+    ),
+    KnowledgeNode(
+        id="sci_electric_power",
+        name="电功、电功率与多档位加热器",
+        grade="初三",
+        category="电学",
+        prereqs=("sci_ohms_law", "sci_unit_density"),
+        keywords=("电功率", "焦耳定律", "加热档", "保温档", "额定功率", "kW·h", "电能表", "P=U²/R"),
+        remediation_tip="家庭电压 220V 恒定，判断高低温档直接用 P=U²/R总：总电阻越小功率越大。",
+        micro_choices=("按 P=U²/R总 比较不同开关状态的总电阻", "核对铭牌额定值与实际电压是否一致"),
+        subject="科学",
+    ),
+    KnowledgeNode(
+        id="sci_electromagnetism",
+        name="电磁铁、安培定则与电磁感应",
+        grade="初二",
+        category="电学",
+        prereqs=("sci_circuit_basic",),
+        keywords=("电磁铁", "安培定则", "右手螺旋", "电磁感应", "电动机", "发电机", "磁场", "电磁继电器"),
+        remediation_tip="区分电生磁（有电源、电动机）与磁生电（无电源、切割磁感线、发电机）。",
+        micro_choices=("先看电路中有无外部电源区分电/发", "用右手螺旋定则先标出线圈电流方向"),
+        subject="科学",
+    ),
+    KnowledgeNode(
+        id="sci_optics_heat",
+        name="凸透镜成像与比热容热平衡",
+        grade="初二",
+        category="力学",
+        prereqs=("sci_unit_density",),
+        keywords=("凸透镜", "焦距", "实像", "虚像", "比热容", "热值", "Q=cmΔt", "热效率", "物态变化"),
+        remediation_tip="凸透镜口诀“物近像远像变大”；热平衡计算 Q吸=Q放 别漏审“升高到”与“升高了”。",
+        micro_choices=("比较物距 u 与一倍/两倍焦距 f 的区间", "核对题目给的是温度变化量 Δt 还是末温"),
+        subject="科学",
+    ),
+
+    # ---------------- 化学核心（初三科学重头戏）----------------
+    KnowledgeNode(
+        id="sci_chem_formula",
+        name="化学式、化合价与方程式配平",
+        grade="初二",
+        category="化学",
+        prereqs=(),
+        keywords=("化学式", "化合价", "化学方程式", "配平", "原子守恒", "相对分子质量", "质量比"),
+        remediation_tip="写方程式先核对化学式脚标，再配平原子个数，最后补齐条件与 ↑/↓ 符号。",
+        micro_choices=("先检查化学式与方程式是否配平", "按相对分子质量×系数核对质量比"),
+        subject="科学",
+    ),
+    KnowledgeNode(
+        id="sci_solution_mass",
+        name="溶解度曲线与溶质质量分数",
+        grade="初二",
+        category="化学",
+        prereqs=("sci_chem_formula",),
+        keywords=("溶解度", "饱和溶液", "溶质质量分数", "结晶", "稀释", "析出晶体"),
+        remediation_tip="饱和溶液质量分数 = S/(100+S)；降温结晶先判溶质质量是否减少、溶剂是否不变。",
+        micro_choices=("确认该温度下溶液是否达到饱和", "分清溶质、溶剂与溶液总质量的变化"),
+        subject="科学",
+    ),
+    KnowledgeNode(
+        id="sci_mass_conservation",
+        name="质量守恒定律与化学方程式计算",
+        grade="初三",
+        category="化学",
+        prereqs=("sci_chem_formula", "sci_solution_mass"),
+        keywords=("质量守恒", "差量法", "过量计算", "反应后溶液", "沉淀质量", "气体质量", "图像拐点"),
+        remediation_tip="先找图像拐点或质量差算出纯气体/沉淀，再判哪一种反应物完全耗尽（过量分析）。",
+        micro_choices=("先用质量差找出生成的气体或沉淀量", "判断题目中哪种反应物过量、哪种完全反应"),
+        subject="科学",
+    ),
+    KnowledgeNode(
+        id="sci_acid_base_salt",
+        name="酸碱盐复分解反应与离子共存",
+        grade="初三",
+        category="化学",
+        prereqs=("sci_chem_formula",),
+        keywords=("酸碱盐", "复分解", "pH", "中和反应", "离子共存", "碳酸钠", "氢氧化钠", "变质"),
+        remediation_tip="复分解发生必须生成沉淀、气体或水；检验 NaOH 变质前先用过量 CaCl₂/BaCl₂ 除尽 CO₃²⁻。",
+        micro_choices=("检查两两离子组合能否产生沉淀/气体/水", "考虑是否需要先排除干扰离子再检验"),
+        subject="科学",
+    ),
+    KnowledgeNode(
+        id="sci_metal_activity",
+        name="金属活动性顺序与滤液滤渣判断",
+        grade="初三",
+        category="化学",
+        prereqs=("sci_chem_formula", "sci_acid_base_salt"),
+        keywords=("金属活动性", "置换反应", "滤液", "滤渣", "银铜铁锌", "优先反应"),
+        remediation_tip="遵循“远距离优先置换”原则，按反应先后分段列清滤渣与滤液成分。",
+        micro_choices=("按活动性差距排定优先置换顺序", "按加入量分临界点讨论滤渣与滤液成分"),
+        subject="科学",
+    ),
+    KnowledgeNode(
+        id="sci_gas_prep",
+        name="气体制取、除杂检验与实验探究",
+        grade="初三",
+        category="实验",
+        prereqs=("sci_acid_base_salt",),
+        keywords=("气体制取", "除杂", "干燥", "检验", "控制变量", "实验探究", "装置气密性", "CO2", "O2", "H2"),
+        remediation_tip="除杂原则“不增不减易分离”，先除杂后干燥、先检验水蒸气再检验其他气体。",
+        micro_choices=("核对除杂试剂是否会引入新杂质或消耗原气体", "检查实验是否严格控制单一变量"),
+        subject="科学",
+    ),
+    KnowledgeNode(
+        id="sci_bio_metabolism",
+        name="光合呼吸作用与人体新陈代谢",
+        grade="初三",
+        category="实验",
+        prereqs=(),
+        keywords=("光合作用", "呼吸作用", "蒸腾作用", "血液循环", "尿液形成", "酶", "对照实验", "生态"),
+        remediation_tip="先标清黑暗（仅呼吸）与光照（净光合=总光合-呼吸）阶段，看清纵坐标含义。",
+        micro_choices=("区分纵坐标是净吸收量还是总产生量", "找清对照组与实验组的唯一自变量"),
+        subject="科学",
+    ),
+    KnowledgeNode(
+        id="sci_energy_comprehensive",
+        name="力电热综合计算（中考科学压轴）",
+        grade="初三",
+        category="力学",
+        prereqs=("sci_work_energy", "sci_electric_power", "sci_optics_heat"),
+        keywords=("力电综合", "电热综合", "热机效率", "自动控制电路", "压敏电阻", "热敏电阻", "科学压轴"),
+        remediation_tip="先拆成“控制电路（欧姆定律）”和“工作电路/力学子过程”，找到两者的联动临界量。",
+        micro_choices=("先分别画出控制电路与工作/受力关系", "锁定热敏/压敏电阻的临界阻值对应状态"),
+        subject="科学",
+    ),
+    KnowledgeNode(
+        id="sci_chem_inference",
+        name="物质推断、框图转化与实验定量综合",
+        grade="初三",
+        category="化学",
+        prereqs=("sci_mass_conservation", "sci_acid_base_salt", "sci_metal_activity"),
+        keywords=("物质推断", "框图", "流程图", "工艺流程", "定量探究", "碱石灰", "黑色固体", "蓝色沉淀"),
+        remediation_tip="先抓特征颜色/沉淀/气体突破口（如红褐 Fe(OH)₃、蓝 Cu(OH)₂），再顺藤摸瓜逐框验算。",
+        micro_choices=("先锁定特征颜色或独特反应作为突破口", "把推出的物质代回整张框图验证每一步"),
+        subject="科学",
+    ),
+)
+
+ZHONGKAO_ALL_NODES: tuple[KnowledgeNode, ...] = ZHONGKAO_MATH_NODES + ZHONGKAO_SCIENCE_NODES
+NODE_BY_ID: dict[str, KnowledgeNode] = {n.id: n for n in ZHONGKAO_ALL_NODES}
 
 
 def resolve_knowledge_node(
     topic_tag: str = "",
     problem_text: str = "",
     stuck_reason: str = "",
+    subject: str = "",
 ) -> KnowledgeNode:
-    """将题目标签/题干映射到最匹配的中考数学图谱节点（0ms 确定性匹配，永不失败）."""
+    """将题目标签/题干映射到最匹配的中考数学/科学图谱节点（0ms 确定性匹配，永不失败）."""
     t_tag = (topic_tag or "").strip()
     p_txt = (problem_text or "").strip()[:400]
     combined_low = f"{t_tag} {p_txt}".lower()
+    norm_sub = (subject or "").strip()
+
+    pool: tuple[KnowledgeNode, ...] = ZHONGKAO_ALL_NODES
+    if norm_sub == "数学":
+        pool = ZHONGKAO_MATH_NODES
+    elif norm_sub == "科学":
+        pool = ZHONGKAO_SCIENCE_NODES
 
     best_node: KnowledgeNode | None = None
     best_score = 0
-    for node in ZHONGKAO_MATH_NODES:
+    for node in pool:
         score = 0
         if node.name in t_tag or (t_tag and t_tag in node.name):
             score += 12
@@ -396,7 +635,10 @@ def resolve_knowledge_node(
     if best_node is not None:
         return best_node
 
-    # 按卡壳类型兜底到最常见节点
+    if norm_sub == "科学":
+        return NODE_BY_ID["sci_force_balance"]
+
+    # 按卡壳类型兜底到最常见数学节点
     reason_defaults = {
         "algebra_slip": "alg_sign_brackets",
         "case_split": "alg_param_cases",
