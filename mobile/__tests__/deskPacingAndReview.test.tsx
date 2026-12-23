@@ -142,7 +142,12 @@ describe('loadDeskPacingPrefs / saveDeskPacingPrefs', () => {
   })
 
   it('save 后再 load 能完整往返', async () => {
-    const prefs = { rhythmKey: 'challenge' as DeskRhythmKey, sleepGuardEnabled: false, sleepGuardHour: 21 as const }
+    const prefs = {
+      rhythmKey: 'challenge' as DeskRhythmKey,
+      sleepGuardEnabled: false,
+      sleepGuardHour: 21 as const,
+      slipSentinelEnabled: false,
+    }
     await saveDeskPacingPrefs(prefs)
     expect(await loadDeskPacingPrefs()).toEqual(prefs)
   })

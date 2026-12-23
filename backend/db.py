@@ -660,6 +660,21 @@ CREATE TABLE IF NOT EXISTS desk_evening_plans (
 );
 CREATE INDEX IF NOT EXISTS idx_desk_evening_plans_owner
     ON desk_evening_plans(owner_user_id, study_date DESC);
+
+-- 下一笔 · FIRe 分层隐式间隔复习状态 (仅记录中考知识图谱节点的掌握强度与复盘间隔，绝不存图)
+CREATE TABLE IF NOT EXISTS desk_fire_mastery (
+    owner_user_id     INTEGER NOT NULL,
+    node_id           TEXT    NOT NULL,
+    rep_strength      REAL    NOT NULL DEFAULT 0.0,
+    interval_days     REAL    NOT NULL DEFAULT 1.0,
+    next_review_date  TEXT    NOT NULL,
+    implicit_credits  INTEGER NOT NULL DEFAULT 0,
+    last_practiced_at TEXT    DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (owner_user_id, node_id),
+    FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_desk_fire_mastery_due
+    ON desk_fire_mastery(owner_user_id, next_review_date);
 """
 
 
@@ -776,10 +791,18 @@ def _run_migrations(conn):
     if _table_exists(conn, "scores"):
         if not _column_exists(conn, "scores", "subject_rank"):
             conn.execute("ALTER TABLE scores ADD COLUMN subject_rank INTEGER")
-    # desk_problem_logs: 结构化卡壳原因 (read_miss / aux_line / algebra_slip / case_split / concept_gap)
+    # desk_problem_logs: 结构化卡壳原因 + 中考知识图谱前驱溯源与 FIRe 隐式复盘减负列
     if _table_exists(conn, "desk_problem_logs"):
         if not _column_exists(conn, "desk_problem_logs", "stuck_reason"):
             conn.execute("ALTER TABLE desk_problem_logs ADD COLUMN stuck_reason TEXT DEFAULT ''")
+        if not _column_exists(conn, "desk_problem_logs", "knowledge_node_id"):
+            conn.execute("ALTER TABLE desk_problem_logs ADD COLUMN knowledge_node_id TEXT DEFAULT ''")
+        if not _column_exists(conn, "desk_problem_logs", "prereq_node_ids"):
+            conn.execute("ALTER TABLE desk_problem_logs ADD COLUMN prereq_node_ids TEXT DEFAULT '[]'")
+        if not _column_exists(conn, "desk_problem_logs", "fire_snoozed_until"):
+            conn.execute("ALTER TABLE desk_problem_logs ADD COLUMN fire_snoozed_until TEXT")
+        if not _column_exists(conn, "desk_problem_logs", "fire_implicit_count"):
+            conn.execute("ALTER TABLE desk_problem_logs ADD COLUMN fire_implicit_count INTEGER DEFAULT 0")
 
 
 def init_db():

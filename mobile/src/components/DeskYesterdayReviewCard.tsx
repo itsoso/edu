@@ -1,10 +1,16 @@
 import React, { useState } from 'react'
 import { Image, Pressable, StyleSheet, Text, View } from 'react-native'
-import { authedImageSource, DeskYesterdayReviewItem } from '../lib/api'
+import {
+  authedImageSource,
+  type DeskPrereqGap,
+  type DeskYesterdayReviewItem,
+} from '../lib/api'
 
 type Props = {
   items: DeskYesterdayReviewItem[]
   totalPending: number
+  fireCompressedCount?: number
+  topPrereqGaps?: DeskPrereqGap[]
   busyId?: number | null
   authToken?: string | null
   onMarkTransfer: (logId: number, status: 'step1_ok' | 'full_ok' | 'skipped') => void
@@ -15,6 +21,8 @@ type Props = {
 const DeskYesterdayReviewCard = React.memo(function DeskYesterdayReviewCard({
   items,
   totalPending,
+  fireCompressedCount = 0,
+  topPrereqGaps = [],
   busyId = null,
   authToken = null,
   onMarkTransfer,
@@ -47,6 +55,23 @@ const DeskYesterdayReviewCard = React.memo(function DeskYesterdayReviewCard({
 
       {!collapsed && (
         <View style={styles.list}>
+          {(fireCompressedCount > 0 || topPrereqGaps.length > 0) && (
+            <View style={styles.insightStrip}>
+              {fireCompressedCount > 0 && (
+                <Text style={styles.fireText}>
+                  ✨ FIRe 隐式复习已为你自动减负 {fireCompressedCount} 道底层旧题，每日复盘始终 ≤3 题
+                </Text>
+              )}
+              {topPrereqGaps.length > 0 && (
+                <Text style={styles.gapText}>
+                  🔍 前驱溯源：{topPrereqGaps
+                    .map((g) => `${g.grade}·${g.name}`)
+                    .join(' / ')}
+                  （{topPrereqGaps[0].remediation_tip}）
+                </Text>
+              )}
+            </View>
+          )}
           {items.map((item) => {
             const isBusy = busyId === item.id
             return (
@@ -98,6 +123,11 @@ const DeskYesterdayReviewCard = React.memo(function DeskYesterdayReviewCard({
                     {item.park_note ? (
                       <Text style={styles.noteText} numberOfLines={2}>
                         昨晚记号：{item.park_note}
+                      </Text>
+                    ) : null}
+                    {item.prereq_nodes && item.prereq_nodes.length > 0 ? (
+                      <Text style={styles.prereqText} numberOfLines={1}>
+                        🧩 前置根基：{item.prereq_nodes.map((p) => `${p.grade}·${p.name}`).join(' + ')}
                       </Text>
                     ) : null}
                   </View>
@@ -214,6 +244,30 @@ const styles = StyleSheet.create({
   },
   list: {
     gap: 10,
+  },
+  insightStrip: {
+    backgroundColor: 'rgba(20, 62, 52, 0.55)',
+    borderColor: 'rgba(110, 231, 183, 0.3)',
+    borderWidth: 1,
+    borderRadius: 11,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    gap: 4,
+  },
+  fireText: {
+    color: '#9ee6c5',
+    fontSize: 12,
+    fontWeight: '600',
+    lineHeight: 17,
+  },
+  gapText: {
+    color: '#fde68a',
+    fontSize: 11,
+    lineHeight: 16,
+  },
+  prereqText: {
+    color: '#8ec5b2',
+    fontSize: 11,
   },
   row: {
     backgroundColor: '#0e1e1a',

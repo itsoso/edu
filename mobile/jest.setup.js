@@ -13,6 +13,11 @@ jest.mock('react-native-svg', () => ({
   Svg: 'Svg',
   Rect: 'Rect',
   Path: 'Path',
+  Line: 'Line',
+  Circle: 'Circle',
+  Polygon: 'Polygon',
+  G: 'G',
+  Text: 'SvgText',
 }));
 jest.mock('react-native-video', () => 'Video');
 jest.mock('react-native-gifted-charts', () => ({

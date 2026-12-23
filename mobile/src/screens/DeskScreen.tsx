@@ -28,6 +28,7 @@ import {
   DeskHintResponse,
   deskImageSource,
   DeskLogItem,
+  DeskPrereqGap,
   DeskRegion,
   DeskSessionState,
   DeskStuckReason,
@@ -65,6 +66,7 @@ import {
 import DeskEveningPlanCard from '../components/DeskEveningPlanCard'
 import DeskFirstStepDrillModal from '../components/DeskFirstStepDrillModal'
 import DeskLiveStatusStrip from '../components/DeskLiveStatusStrip'
+import DeskMicroBoardCard from '../components/DeskMicroBoardCard'
 import DeskParentWeeklyCard from '../components/DeskParentWeeklyCard'
 import DeskParkModal, { DeskParkSubmitPayload } from '../components/DeskParkModal'
 import DeskStartCard from '../components/DeskStartCard'
@@ -100,11 +102,14 @@ export default function DeskScreen({ navigation, route }: any) {
   const [trustedCameras, setTrustedCameras] = useState<DeskTrustedCameraItem[]>([])
   const [yesterdayReview, setYesterdayReview] = useState<DeskYesterdayReviewItem[]>([])
   const [yesterdayPendingTotal, setYesterdayPendingTotal] = useState(0)
+  const [yesterdayFireCompressed, setYesterdayFireCompressed] = useState(0)
+  const [yesterdayPrereqGaps, setYesterdayPrereqGaps] = useState<DeskPrereqGap[]>([])
   const [reviewBusyId, setReviewBusyId] = useState<number | null>(null)
   const [eveningPlan, setEveningPlan] = useState<DeskEveningPlan | null>(null)
   const [eveningPacing, setEveningPacing] = useState<DeskEveningPacing | null>(null)
   const [eveningPlanBusy, setEveningPlanBusy] = useState(false)
   const [eveningPhotoBusy, setEveningPhotoBusy] = useState(false)
+  const [sheetScanBusy, setSheetScanBusy] = useState(false)
   const [eveningPlanLoadError, setEveningPlanLoadError] = useState<string | null>(null)
   // 轻语音伴学（默认静默，按需开启，绝不保存录音）
   const [voicePrefs, setVoicePrefs] = useState<DeskVoicePrefs>(DEFAULT_DESK_VOICE_PREFS)
@@ -129,6 +134,9 @@ export default function DeskScreen({ navigation, route }: any) {
   const [sleepGuard, setSleepGuard] = useState(DEFAULT_DESK_PACING_PREFS.sleepGuardEnabled)
   const [sleepGuardHour, setSleepGuardHour] = useState<DeskSleepGuardHour>(
     DEFAULT_DESK_PACING_PREFS.sleepGuardHour
+  )
+  const [slipSentinelEnabled, setSlipSentinelEnabled] = useState<boolean>(
+    DEFAULT_DESK_PACING_PREFS.slipSentinelEnabled ?? true
   )
   const [rhythmKey, setRhythmKey] = useState<DeskRhythmKey>(DEFAULT_DESK_PACING_PREFS.rhythmKey)
   const [startingProblem, setStartingProblem] = useState(false)
@@ -203,6 +211,8 @@ export default function DeskScreen({ navigation, route }: any) {
   eveningPacingRef.current = eveningPacing
   const eveningPlanBusyRef = useRef(false)
   const eveningPhotoBusyRef = useRef(false)
+  const sheetScanBusyRef = useRef(false)
+  const spokenSlipIdRef = useRef<string>('')
   const eveningPlanSeqRef = useRef(0)
   const voicePrefsRef = useRef<DeskVoicePrefs>(DEFAULT_DESK_VOICE_PREFS)
   voicePrefsRef.current = voicePrefs
@@ -227,6 +237,7 @@ export default function DeskScreen({ navigation, route }: any) {
     rhythmKey: DEFAULT_DESK_PACING_PREFS.rhythmKey as DeskRhythmKey,
     sleepGuardEnabled: DEFAULT_DESK_PACING_PREFS.sleepGuardEnabled,
     sleepGuardHour: DEFAULT_DESK_PACING_PREFS.sleepGuardHour as DeskSleepGuardHour,
+    slipSentinelEnabled: DEFAULT_DESK_PACING_PREFS.slipSentinelEnabled ?? true,
   })
   const experimentModeRef = useRef<'A_timer' | 'B_vision'>('B_vision')
   experimentModeRef.current = experimentMode
@@ -258,6 +269,8 @@ export default function DeskScreen({ navigation, route }: any) {
       if (rev !== null) {
         setYesterdayReview(rev.items || [])
         setYesterdayPendingTotal(rev.total_pending || 0)
+        setYesterdayFireCompressed(rev.fire_compressed_count || 0)
+        setYesterdayPrereqGaps(rev.top_prereq_gaps || [])
       }
     } catch {
       /* ignore */
@@ -302,10 +315,12 @@ export default function DeskScreen({ navigation, route }: any) {
     void loadDeskPacingPrefs()
       .then((savedPrefs) => {
         if (!active) return
-        pacingPrefsRef.current = savedPrefs
+        const slipOn = savedPrefs.slipSentinelEnabled ?? true
+        pacingPrefsRef.current = { ...savedPrefs, slipSentinelEnabled: slipOn }
         setRhythmKey(savedPrefs.rhythmKey)
         setSleepGuard(savedPrefs.sleepGuardEnabled)
         setSleepGuardHour(savedPrefs.sleepGuardHour)
+        setSlipSentinelEnabled(slipOn)
       })
       .catch(() => {})
     void loadDeskVoicePrefs()
@@ -329,6 +344,8 @@ export default function DeskScreen({ navigation, route }: any) {
         if (!active) return
         setYesterdayReview(rev?.items || [])
         setYesterdayPendingTotal(rev?.total_pending || 0)
+        setYesterdayFireCompressed(rev?.fire_compressed_count || 0)
+        setYesterdayPrereqGaps(rev?.top_prereq_gaps || [])
       })
       .catch(() => {})
     if (typeof api.getDeskEveningPlan === 'function') {
@@ -811,21 +828,110 @@ export default function DeskScreen({ navigation, route }: any) {
       rhythmKey?: DeskRhythmKey
       sleepGuardEnabled?: boolean
       sleepGuardHour?: DeskSleepGuardHour
+      slipSentinelEnabled?: boolean
     }) => {
       const cur = pacingPrefsRef.current
       const next = {
         rhythmKey: patch.rhythmKey ?? cur.rhythmKey,
         sleepGuardEnabled: patch.sleepGuardEnabled ?? cur.sleepGuardEnabled,
         sleepGuardHour: patch.sleepGuardHour ?? cur.sleepGuardHour,
+        slipSentinelEnabled: patch.slipSentinelEnabled ?? cur.slipSentinelEnabled,
       }
       pacingPrefsRef.current = next
       if (patch.rhythmKey !== undefined) setRhythmKey(next.rhythmKey)
       if (patch.sleepGuardEnabled !== undefined) setSleepGuard(next.sleepGuardEnabled)
       if (patch.sleepGuardHour !== undefined) setSleepGuardHour(next.sleepGuardHour)
+      if (patch.slipSentinelEnabled !== undefined) setSlipSentinelEnabled(next.slipSentinelEnabled)
       void saveDeskPacingPrefs(next)
     },
     []
   )
+
+  const handleToggleSlipSentinel = useCallback(async () => {
+    const prevVal = pacingPrefsRef.current.slipSentinelEnabled
+    const next = !prevVal
+    updatePacingPrefs({ slipSentinelEnabled: next })
+    const sid = sessionRef.current?.session_id
+    if (sid && typeof api.updateDeskPreferences === 'function') {
+      optimisticInFlightRef.current += 1
+      try {
+        const st = await api.updateDeskPreferences(sid, { slip_sentinel_enabled: next })
+        setSession((prev) => (prev && prev.session_id === sid ? st : prev))
+        showToastNotice(
+          next
+            ? '🛡️ 已开启草稿防算错轻提醒（仅抓高置信度符号/抄错）'
+            : '已关闭草稿防算错轻提醒',
+          2600
+        )
+      } catch (e: any) {
+        updatePacingPrefs({ slipSentinelEnabled: prevVal })
+        setError(e?.message || '同步防算错开关失败，请检查网络后重试')
+      } finally {
+        optimisticInFlightRef.current = Math.max(0, optimisticInFlightRef.current - 1)
+      }
+      return
+    }
+    showToastNotice(
+      next
+        ? '🛡️ 已开启草稿防算错轻提醒（将在下次开题生效）'
+        : '已关闭草稿防算错轻提醒（将在下次开题生效）',
+      2600
+    )
+  }, [showToastNotice, updatePacingPrefs])
+
+  const handleDismissSlipAlert = useCallback(async () => {
+    const cur = sessionRef.current
+    if (!cur?.session_id) return
+    const sid = cur.session_id
+    const probId = cur.problem?.problem_id
+    const prevAlert = cur.problem?.slip_alert ?? null
+    setError(null)
+    optimisticInFlightRef.current += 1
+    setSession((prev) =>
+      prev && prev.session_id === sid && prev.problem
+        ? { ...prev, problem: { ...prev.problem, slip_alert: null } }
+        : prev
+    )
+    if (typeof api.dismissDeskSlipAlert === 'function') {
+      try {
+        const st = await api.dismissDeskSlipAlert(sid)
+        setSession((prev) => (prev && prev.session_id === sid ? st : prev))
+      } catch (e: any) {
+        if (
+          sessionRef.current?.session_id === sid &&
+          sessionRef.current?.problem?.problem_id === probId
+        ) {
+          setSession((prev) =>
+            prev && prev.session_id === sid && prev.problem && prev.problem.problem_id === probId
+              ? { ...prev, problem: { ...prev.problem, slip_alert: prevAlert } }
+              : prev
+          )
+        }
+        setError(e?.message || '关闭提醒失败，请重试')
+      } finally {
+        optimisticInFlightRef.current = Math.max(0, optimisticInFlightRef.current - 1)
+      }
+    } else {
+      optimisticInFlightRef.current = Math.max(0, optimisticInFlightRef.current - 1)
+    }
+  }, [])
+
+  // 防呆静默哨兵软语音提醒（每条 slip_alert 仅在实际播报后才标记已播，支持后开 TTS 与播完补播）
+  useEffect(() => {
+    const slip = session?.problem?.slip_alert
+    if (!slip || session?.paused || session?.ended) return
+    if (spokenSlipIdRef.current === slip.id) return
+    if (!voicePrefs.ttsEnabled || !deskVoiceNative.isSupported || voiceSpeaking) return
+    spokenSlipIdRef.current = slip.id
+    deskVoiceNative.speak(slip.message || '轻提醒，草稿里有个符号细节可以复核一下。')
+  }, [
+    session?.problem?.slip_alert?.id,
+    session?.problem?.slip_alert?.message,
+    session?.paused,
+    session?.ended,
+    voicePrefs.ttsEnabled,
+    voiceSpeaking,
+  ])
 
   const handleChangeRhythm = useCallback(
     (key: DeskRhythmKey) => updatePacingPrefs({ rhythmKey: key }),
@@ -851,6 +957,7 @@ export default function DeskScreen({ navigation, route }: any) {
         experiment_mode: experimentModeRef.current,
         sleep_guard_enabled: pacingPrefsRef.current.sleepGuardEnabled,
         sleep_guard_hour: pacingPrefsRef.current.sleepGuardHour,
+        slip_sentinel_enabled: pacingPrefsRef.current.slipSentinelEnabled,
       })
       setSession(st)
       latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
@@ -982,6 +1089,94 @@ export default function DeskScreen({ navigation, route }: any) {
     }
   }, [handleSaveEveningPlan, showToastNotice])
 
+  const handleScanSheet = useCallback(async () => {
+    if (sheetScanBusyRef.current) return
+    sheetScanBusyRef.current = true
+    setSheetScanBusy(true)
+    setError(null)
+    try {
+      let cur: DeskSessionState | null = sessionRef.current
+      if (!cur || cur.ended) {
+        cur = await api.createDeskSession({
+          experiment_mode: experimentModeRef.current,
+          sleep_guard_enabled: pacingPrefsRef.current.sleepGuardEnabled,
+          sleep_guard_hour: pacingPrefsRef.current.sleepGuardHour,
+          slip_sentinel_enabled: pacingPrefsRef.current.slipSentinelEnabled,
+        })
+        setSession(cur)
+      }
+      let activeSession: DeskSessionState = cur
+
+      let res
+      const camFresh = Boolean(
+        activeSession.camera_connected && !activeSession.paused && latestCameraAgeRef.current <= 45
+      )
+      if (camFresh) {
+        // 优先直接用灯杆俯拍机位抓一张最新整页预览图，省去手拿 iPad 拍照
+        const prevRev = activeSession.preview_revision || 0
+        try {
+          await api.sendDeskCameraCommand(activeSession.session_id, 'capture_preview')
+          const deadline = Date.now() + 3800
+          while (Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 450))
+            const polled: DeskSessionState | null = await api
+              .getDeskSession(activeSession.session_id)
+              .catch(() => null)
+            if (polled) {
+              setSession(polled)
+              activeSession = polled
+              if ((polled.preview_revision || 0) > prevRev && polled.has_preview_frame) {
+                break
+              }
+            }
+          }
+        } catch {
+          /* fallback below */
+        }
+        if (activeSession.has_preview_frame) {
+          res = await api.scanDeskSheet(activeSession.session_id, {
+            use_preview: true,
+            import_to_plan: true,
+          })
+        }
+      }
+
+      if (!res) {
+        const cap = await launchCamera({
+          mediaType: 'photo',
+          cameraType: 'back',
+          includeBase64: true,
+          maxWidth: 1800,
+          maxHeight: 1800,
+          quality: 0.8,
+        })
+        if (cap.didCancel) return
+        const b64 = cap.assets?.[0]?.base64
+        if (!b64) return
+        res = await api.scanDeskSheet(activeSession.session_id, {
+          image_b64: `data:image/jpeg;base64,${b64}`,
+          import_to_plan: true,
+        })
+      }
+
+      if (res.state) setSession(res.state)
+      if (res.plan) setEveningPlan(res.plan)
+      if (res.pacing) setEveningPacing(res.pacing)
+      const cnt = res.sheet_items?.length || 0
+      showToastNotice(
+        cnt > 0
+          ? `📄 已切出整页 ${cnt} 道题并排入今晚清单，点「切这题」直接裁出原题`
+          : '暂未识别出清晰题框，请调近灯杆机位或手动添题',
+        3800
+      )
+    } catch (e: any) {
+      setError(e?.message || '整页俯拍切题失败，请重试')
+    } finally {
+      sheetScanBusyRef.current = false
+      setSheetScanBusy(false)
+    }
+  }, [showToastNotice])
+
   const handleStartFromEveningPlan = useCallback(
     async (item: DeskEveningPlanItem) => {
       if (item.status !== 'pending' || startingProblemRef.current) return
@@ -995,6 +1190,7 @@ export default function DeskScreen({ navigation, route }: any) {
             experiment_mode: experimentModeRef.current,
             sleep_guard_enabled: pacingPrefsRef.current.sleepGuardEnabled,
             sleep_guard_hour: pacingPrefsRef.current.sleepGuardHour,
+            slip_sentinel_enabled: pacingPrefsRef.current.slipSentinelEnabled,
           })
         }
         const base = buildDeskStartProblemPayload(pacingPrefsRef.current.rhythmKey, item.title)
@@ -1005,12 +1201,28 @@ export default function DeskScreen({ navigation, route }: any) {
             : base.late_min
         const lateMin = Math.max(4, rawLate)
         const earlyMin = Math.max(2, Math.min(base.early_min, lateMin - 2))
-        const st = await api.startDeskProblem(current.session_id, {
-          ...base,
-          early_min: earlyMin,
-          late_min: lateMin,
-          plan_item_id: item.id,
-        })
+        let st: DeskSessionState
+        if (item.sheet_bbox && current.has_sheet_frame && typeof api.selectDeskSheetProblem === 'function') {
+          const selected = await api.selectDeskSheetProblem(current.session_id, {
+            item_id: item.id,
+            label: item.title,
+            kind: item.kind,
+            bbox: item.sheet_bbox,
+            plan_item_id: item.id,
+            preset: base.preset,
+            early_min: earlyMin,
+            late_min: lateMin,
+          })
+          st = selected.state
+          setRailTab('clean')
+        } else {
+          st = await api.startDeskProblem(current.session_id, {
+            ...base,
+            early_min: earlyMin,
+            late_min: lateMin,
+            plan_item_id: item.id,
+          })
+        }
         reqSeqRef.current += 1
         lastDraftRevRef.current = st.problem?.draft_revision || 0
         lastDraftSyncedAtRef.current = 0
@@ -1028,9 +1240,11 @@ export default function DeskScreen({ navigation, route }: any) {
         setSubQuestionFocus('')
         setShowParkModal(false)
         showToastNotice(
-          pacingNow?.tone === 'tight'
-            ? `已开启「${item.title}」（已温柔收紧止损为 ${lateMin} 分钟，守住今晚收笔时间）`
-            : `已开启「${item.title}」，写完后会自动帮你勾选进度`,
+          item.sheet_bbox && current.has_sheet_frame
+            ? `✂️ 已从整页自动裁出「${item.title}」原题并后台预解`
+            : pacingNow?.tone === 'tight'
+              ? `已开启「${item.title}」（已温柔收紧止损为 ${lateMin} 分钟，守住今晚收笔时间）`
+              : `已开启「${item.title}」，写完后会自动帮你勾选进度`,
           3500
         )
       } catch (e: any) {
@@ -1055,6 +1269,7 @@ export default function DeskScreen({ navigation, route }: any) {
           experiment_mode: experimentModeRef.current,
           sleep_guard_enabled: pacingPrefsRef.current.sleepGuardEnabled,
           sleep_guard_hour: pacingPrefsRef.current.sleepGuardHour,
+          slip_sentinel_enabled: pacingPrefsRef.current.slipSentinelEnabled,
         })
       }
       const st = await api.startDeskProblem(
@@ -1352,6 +1567,8 @@ export default function DeskScreen({ navigation, route }: any) {
     inlineDraftB64?: string
     studentNote?: string
     focusRegion?: FocusBox
+    microCheckChoice?: string
+    skipMicroCheck?: boolean
   }) => {
     if (!session?.problem || hintLoading) return
     setError(null)
@@ -1368,7 +1585,14 @@ export default function DeskScreen({ navigation, route }: any) {
         Date.now() - lastDraftSyncedAtRef.current > 10000
 
       // 求助前若连着头顶相机且草稿已超过 10 秒未同步，自动静默拉一帧最新草稿（最多等 3.5 秒）
-      if (camFresh && draftStale && !opts?.inlineDraftB64 && !opts?.focusRegion) {
+      if (
+        camFresh &&
+        draftStale &&
+        !opts?.inlineDraftB64 &&
+        !opts?.focusRegion &&
+        !opts?.microCheckChoice &&
+        !opts?.skipMicroCheck
+      ) {
         setHintStatusText('正在拍你刚写的一步草稿…')
         const prevRev = session.problem.draft_revision || 0
         try {
@@ -1406,6 +1630,12 @@ export default function DeskScreen({ navigation, route }: any) {
           : subQuestionFocus
             ? `当前主要卡在${subQuestionFocus}`
             : undefined)
+      const shouldAskMicroCheck =
+        nextLevel >= 2 &&
+        !opts?.microCheckChoice &&
+        !opts?.skipMicroCheck &&
+        !composedNote &&
+        !opts?.inlineDraftB64
       const res = await api.requestDeskHint({
         session_id: session.session_id,
         problem_id: session.problem.problem_id,
@@ -1414,6 +1644,9 @@ export default function DeskScreen({ navigation, route }: any) {
         draft_image_b64: opts?.inlineDraftB64,
         student_note: composedNote,
         focus_region: effectiveFocus,
+        enable_micro_check: shouldAskMicroCheck || undefined,
+        skip_micro_check: opts?.skipMicroCheck || undefined,
+        micro_check_choice: opts?.microCheckChoice || undefined,
       })
       if (seq !== reqSeqRef.current) return
       if (res.action === 'stale_discarded') {
@@ -1482,6 +1715,7 @@ export default function DeskScreen({ navigation, route }: any) {
       question: last.question,
       region: last.region || null,
       draft_region: last.draft_region || null,
+      micro_board: last.micro_board || null,
       show_clean_diagram: Boolean(last.show_clean_diagram),
       hint_level: last.level,
       hints_used: list.length,
@@ -1595,15 +1829,18 @@ export default function DeskScreen({ navigation, route }: any) {
               ? ' · 今晚清单全部收笔啦 🌙'
               : ` · 预计 ${fin.evening_pacing.projected_finish_time} 收笔`
             : ''
+        const fireCompressed = fin.fire_outcome?.compressed_review_count || 0
+        const fireTail =
+          fireCompressed > 0 ? ` · ✨ 隐式巩固已为复盘减负 ${fireCompressed} 道旧题` : ''
         const finishToast = parked
           ? `已留好记号，先做下一题吧${pacingTail}`
           : fin.auto_mastered_mistake_id
-            ? `🎉 零提示独立重做成功！已自动标为已掌握${pacingTail}`
+            ? `🎉 零提示独立重做成功！已自动标为已掌握${fireTail}${pacingTail}`
             : fin.auto_transfer_status === 'full_ok'
-              ? `🎉 零提示独立重做通过！已自动完成复盘打卡${pacingTail}`
+              ? `🎉 零提示独立重做通过！已自动完成复盘打卡${fireTail}${pacingTail}`
               : fin.auto_transfer_status === 'step1_ok'
                 ? `✓ 重做完成，已自动记录第一步独立突破${pacingTail}`
-                : `这一题完成啦，收笔很利落${pacingTail}`
+                : `这一题完成啦，收笔很利落${fireTail}${pacingTail}`
         showToastNotice(finishToast, 4200)
         await loadHistory()
       } catch (e: any) {
@@ -1988,6 +2225,8 @@ export default function DeskScreen({ navigation, route }: any) {
             <DeskYesterdayReviewCard
               items={yesterdayReview}
               totalPending={yesterdayPendingTotal}
+              fireCompressedCount={yesterdayFireCompressed}
+              topPrereqGaps={yesterdayPrereqGaps}
               busyId={reviewBusyId}
               authToken={authToken}
               onMarkTransfer={handleReviewCardMark}
@@ -1999,10 +2238,13 @@ export default function DeskScreen({ navigation, route }: any) {
               pacing={eveningPacing}
               busy={eveningPlanBusy}
               photoBusy={eveningPhotoBusy}
+              sheetBusy={sheetScanBusy}
+              cameraConnected={Boolean(session?.camera_connected && !session?.ended)}
               loadError={eveningPlanLoadError}
               onRetryLoad={reloadEveningPlan}
               onSavePlan={handleSaveEveningPlan}
               onParsePhoto={handleParseEveningPhoto}
+              onScanSheet={handleScanSheet}
               onStartItemInDesk={handleStartFromEveningPlan}
             />
             <View style={[styles.sceneGrid, isTablet && styles.sceneGridRow]}>
@@ -2251,6 +2493,19 @@ export default function DeskScreen({ navigation, route }: any) {
                     )}
                   </>
                 )}
+                <Pressable
+                  onPress={() => void handleToggleSlipSentinel()}
+                  style={[
+                    styles.outlineChip,
+                    (session?.slip_sentinel_enabled ?? slipSentinelEnabled) && styles.voiceChipActive,
+                  ]}
+                >
+                  <Text style={styles.outlineChipText}>
+                    {(session?.slip_sentinel_enabled ?? slipSentinelEnabled)
+                      ? '🛡️ 防算错开'
+                      : '🛡️ 防算错关'}
+                  </Text>
+                </Pressable>
                 <Pressable onPress={() => setShowClock((v) => !v)} style={styles.outlineChip}>
                   <Text style={styles.outlineChipText}>
                     {showClock ? formatDuration(localElapsed) : '查看用时'}
@@ -2286,6 +2541,42 @@ export default function DeskScreen({ navigation, route }: any) {
               onTriggerCaptureDraft={triggerCaptureDraftFromStrip}
               remoteBusy={remoteShutterBusy}
             />
+
+            {/* 草稿防呆静默哨兵顶部轻胶囊（仅抓高置信度低级算错/抄错，不打断思路、不占提示次数） */}
+            {problem.slip_alert && !session?.paused && (
+              <View style={styles.slipCapsule}>
+                <Text style={styles.slipCapsuleText}>💡 {problem.slip_alert.message}</Text>
+                <View style={styles.slipCapsuleBtns}>
+                  {draftImgSource && (
+                    <Pressable
+                      onPress={() =>
+                        openLightboxSource(
+                          draftImgSource,
+                          `草稿轻复核 · ${problem.slip_alert?.line_ref || '疑点行'}`,
+                          '仅提醒核对低级符号或抄题细节，不涉及解法剧透',
+                          problem.slip_alert?.focus_bbox
+                            ? {
+                                label: problem.slip_alert.line_ref || '复核此处',
+                                bbox: problem.slip_alert.focus_bbox,
+                              }
+                            : null,
+                          'draft'
+                        )
+                      }
+                      style={({ pressed }) => [styles.slipFocusBtn, pressed && styles.btnPressed]}
+                    >
+                      <Text style={styles.slipFocusBtnText}>🎯 看该行</Text>
+                    </Pressable>
+                  )}
+                  <Pressable
+                    onPress={() => void handleDismissSlipAlert()}
+                    style={({ pressed }) => [styles.slipDismissBtn, pressed && styles.btnPressed]}
+                  >
+                    <Text style={styles.slipDismissBtnText}>✓ 知道了</Text>
+                  </Pressable>
+                </View>
+              </View>
+            )}
 
             {/* 无剧透题干核对抽屉 */}
             {showExtractPreview && (
@@ -2401,13 +2692,43 @@ export default function DeskScreen({ navigation, route }: any) {
               ) : activeHint ? (
                 <View style={styles.hintWrap}>
                   <Text style={styles.eyebrow}>
-                    {activeHint.action === 'clarify_reading'
-                      ? '先确认一下笔迹（不计入提示次数）'
-                      : activeHint.action === 'hold'
-                        ? '快做出来啦'
-                        : `线索 ${activeHint.hint_level || hintsUsed} / ${maxHints}`}
+                    {activeHint.action === 'micro_check'
+                      ? '真苏格拉底 · 先花 5 秒选一个方向（不占提示次数）'
+                      : activeHint.action === 'clarify_reading'
+                        ? '先确认一下笔迹（不计入提示次数）'
+                        : activeHint.action === 'hold'
+                          ? '快做出来啦'
+                          : `线索 ${activeHint.hint_level || hintsUsed} / ${maxHints}`}
                   </Text>
-                  {activeHint.action === 'hold' ? (
+                  {activeHint.action === 'micro_check' ? (
+                    <View style={styles.microCheckWrap}>
+                      <Text style={styles.microCheckPrompt}>
+                        {activeHint.micro_check?.prompt || activeHint.question}
+                      </Text>
+                      <View style={styles.microCheckOptions}>
+                        {(activeHint.micro_check?.options || []).map((opt) => (
+                          <Pressable
+                            key={opt}
+                            disabled={hintLoading}
+                            onPress={() => void handleRequestHint({ microCheckChoice: opt })}
+                            style={({ pressed }) => [
+                              styles.microCheckBtn,
+                              pressed && styles.btnPressed,
+                            ]}
+                          >
+                            <Text style={styles.microCheckBtnText}>👉 {opt}</Text>
+                          </Pressable>
+                        ))}
+                      </View>
+                      <Pressable
+                        disabled={hintLoading}
+                        onPress={() => void handleRequestHint({ skipMicroCheck: true })}
+                        style={({ pressed }) => [styles.microCheckSkip, pressed && styles.btnPressed]}
+                      >
+                        <Text style={styles.microCheckSkipText}>我真卡住了，直接看下一条线索 →</Text>
+                      </Pressable>
+                    </View>
+                  ) : activeHint.action === 'hold' ? (
                     <Text style={styles.bigHeadline}>
                       方向已经对了，最后一步留给你自己写完。
                     </Text>
@@ -2422,6 +2743,17 @@ export default function DeskScreen({ navigation, route }: any) {
                       }}
                     />
                   )}
+
+                  {activeHint.action === 'ask_question' && activeHint.micro_board ? (
+                    <DeskMicroBoardCard
+                      board={activeHint.micro_board}
+                      onSpeakCaption={(cap) => {
+                        if (voicePrefsRef.current.ttsEnabled && deskVoiceNative.isSupported) {
+                          deskVoiceNative.speak(cap)
+                        }
+                      }}
+                    />
+                  ) : null}
 
                   {activeHint.action === 'clarify_reading' && (
                     <View style={styles.clarifyRow}>
@@ -3502,6 +3834,90 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   noticeBannerText: { color: '#a7f3d0', fontSize: 13, textAlign: 'center' },
+  slipCapsule: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: 'rgba(251, 191, 36, 0.5)',
+    backgroundColor: 'rgba(92, 56, 16, 0.45)',
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  slipCapsuleText: {
+    color: '#fef3c7',
+    fontSize: 13,
+    fontWeight: '600',
+    flex: 1,
+    minWidth: 180,
+  },
+  slipCapsuleBtns: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  slipFocusBtn: {
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: '#f59e0b',
+    backgroundColor: 'rgba(180, 83, 9, 0.55)',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  slipFocusBtnText: { color: '#fef3c7', fontSize: 11, fontWeight: '700' },
+  slipDismissBtn: {
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: '#4e6f63',
+    backgroundColor: '#132d27',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  slipDismissBtnText: { color: '#d7ebe2', fontSize: 11, fontWeight: '600' },
+  microCheckWrap: {
+    width: '100%',
+    maxWidth: 460,
+    alignItems: 'center',
+    gap: 12,
+  },
+  microCheckPrompt: {
+    color: '#f5f8f2',
+    fontSize: 19,
+    fontWeight: '700',
+    textAlign: 'center',
+    lineHeight: 27,
+  },
+  microCheckOptions: {
+    width: '100%',
+    gap: 10,
+  },
+  microCheckBtn: {
+    width: '100%',
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#48997e',
+    backgroundColor: '#163f35',
+    paddingHorizontal: 16,
+    paddingVertical: 13,
+    alignItems: 'center',
+  },
+  microCheckBtnText: {
+    color: '#eefbf3',
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  microCheckSkip: {
+    paddingVertical: 6,
+    paddingHorizontal: 12,
+  },
+  microCheckSkipText: {
+    color: '#91b5a7',
+    fontSize: 12,
+    textDecorationLine: 'underline',
+  },
   sceneGrid: { gap: 16 },
   sceneGridRow: { flexDirection: 'row', alignItems: 'flex-start' },
   activeSplitGrid: { gap: 16 },

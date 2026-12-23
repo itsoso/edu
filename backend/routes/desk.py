@@ -25,13 +25,22 @@ from flask import Blueprint, Response, g, jsonify, request, stream_with_context
 from auth import get_current_user_id, load_current_user, login_required, student_only
 from background import submit as bg_submit
 from db import db, rows_to_dicts
+from desk_knowledge_graph import (
+    apply_fire_outcome,
+    get_prereq_summary,
+    resolve_knowledge_node,
+    serialize_prereq_ids,
+    trace_prerequisite_gaps,
+)
 from desk_models import (
+    build_micro_check,
     crop_clean_problem_region,
     deterministic_spoiler_check,
     get_desk_solver,
     get_desk_vision,
     pick_best_fallback_hint,
     pick_fallback_hint,
+    sanitize_micro_board,
 )
 from desk_store import DeskSession, desk_store
 from llm import LLMError
@@ -243,8 +252,191 @@ def create_desk_session():
         experiment_mode=payload.get("experiment_mode", "A_timer"),
         sleep_guard_enabled=payload.get("sleep_guard_enabled", True),
         sleep_guard_hour=payload.get("sleep_guard_hour", 22),
+        slip_sentinel_enabled=payload.get("slip_sentinel_enabled", True),
     )
     return jsonify(s.public_state()), 201
+
+
+@bp.patch("/api/desk/sessions/<session_id>/preferences")
+@student_only
+def update_desk_preferences(session_id: str):
+    """实时切换会话级偏好（如草稿防呆静默哨兵开关）."""
+    payload = request.get_json(silent=True) or {}
+    s = desk_store.update_preferences(
+        session_id=session_id,
+        owner_user_id=g.owner_id,
+        slip_sentinel_enabled=payload.get("slip_sentinel_enabled"),
+    )
+    if not s:
+        return jsonify({"error": "session_not_found"}), 404
+    return jsonify(s.public_state())
+
+
+@bp.post("/api/desk/sessions/<session_id>/dismiss-slip")
+@student_only
+def dismiss_slip_alert(session_id: str):
+    """关闭顶部草稿算错/符号轻提醒胶囊（绝不消耗提示次数）."""
+    s = desk_store.dismiss_slip_alert(session_id, g.owner_id)
+    if not s:
+        return jsonify({"error": "session_not_found"}), 404
+    return jsonify(s.public_state())
+
+
+@bp.post("/api/desk/sessions/<session_id>/scan-sheet")
+@student_only
+def scan_desk_sheet(session_id: str):
+    """整页试卷一键俯拍分诊：切出全部题框并自动导入今晚防熬夜清单，点击题号即可自动裁 T0."""
+    s = desk_store.get_session_for_student(session_id, g.owner_id)
+    if not s or s.ended:
+        return jsonify({"error": "session_not_found"}), 404
+
+    payload = request.get_json(silent=True) or {}
+    use_preview = bool(payload.get("use_preview", False))
+    import_to_plan = bool(payload.get("import_to_plan", True))
+
+    raw = _read_uploaded_image_bytes()
+    if not raw and use_preview:
+        raw = desk_store.get_preview_frame_bytes(session_id, g.owner_id)
+    if not raw:
+        return jsonify({"error": "no_sheet_image"}), 400
+
+    vision = get_desk_vision()
+    if not vision.configured():
+        return jsonify({"error": "vision_not_configured"}), 503
+
+    try:
+        raw_items = vision.triage_exam_sheet(raw)
+    except LLMError as e:
+        logger.warning("triage_exam_sheet failed: %s", e)
+        return jsonify({"error": "sheet_triage_failed"}), 502
+
+    sheet_items: list[dict[str, Any]] = []
+    for idx, it in enumerate(raw_items[:10]):
+        if not isinstance(it, dict):
+            continue
+        bbox = _sanitize_bbox(it.get("bbox"))
+        label = str(it.get("label") or f"第 {idx + 1} 题").strip()[:24]
+        title = str(it.get("title") or label).strip()[:48]
+        kind = str(it.get("kind") or "hard").strip()
+        if kind not in ("base", "hard", "redo"):
+            kind = "hard"
+        est_min = max(3, min(45, _safe_int(it.get("est_min"), 12 if kind == "hard" else 15)))
+        topic_tag = str(it.get("topic_tag") or "").strip()[:24]
+        sheet_items.append(
+            {
+                "id": f"sh_{secrets.token_hex(4)}",
+                "label": label,
+                "title": title,
+                "kind": kind,
+                "est_min": est_min,
+                "topic_tag": topic_tag,
+                "sheet_bbox": bbox,
+                "status": "pending",
+            }
+        )
+
+    updated = desk_store.set_sheet_frame(session_id, g.owner_id, raw, sheet_items)
+    if not updated:
+        return jsonify({"error": "session_not_found"}), 404
+
+    plan_out: dict[str, Any] | None = None
+    pacing_out: dict[str, Any] | None = None
+    if import_to_plan and sheet_items:
+        today_str = dt.date.today().isoformat()
+        with db() as conn:
+            row = conn.execute(
+                """SELECT target_finish_time, items_json
+                   FROM desk_evening_plans
+                   WHERE owner_user_id = ? AND study_date = ?""",
+                (g.owner_id, today_str),
+            ).fetchone()
+            target_time = _sanitize_target_time(row["target_finish_time"]) if row else "22:30"
+            try:
+                existing_items = (
+                    _sanitize_evening_items(json.loads(row["items_json"] or "[]")) if row else []
+                )
+            except Exception:
+                existing_items = []
+            merged = _sort_evening_items_easy_first(
+                _sanitize_evening_items(existing_items + sheet_items)
+            )
+            conn.execute(
+                """INSERT INTO desk_evening_plans
+                   (owner_user_id, study_date, target_finish_time, items_json, updated_at)
+                   VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                   ON CONFLICT(owner_user_id, study_date) DO UPDATE SET
+                       target_finish_time = excluded.target_finish_time,
+                       items_json = excluded.items_json,
+                       updated_at = CURRENT_TIMESTAMP""",
+                (g.owner_id, today_str, target_time, json.dumps(merged, ensure_ascii=False)),
+            )
+        plan_out = {"study_date": today_str, "target_finish_time": target_time, "items": merged}
+        pacing_out = _compute_evening_pacing(target_time, merged)
+
+    return jsonify(
+        {
+            "ok": True,
+            "sheet_items": sheet_items,
+            "plan": plan_out,
+            "pacing": pacing_out,
+            "state": updated.public_state(),
+        }
+    )
+
+
+@bp.post("/api/desk/sessions/<session_id>/select-sheet-problem")
+@student_only
+def select_desk_sheet_problem(session_id: str):
+    """从整页试卷俯拍中点选一道题，自动开题 + 服务端精确裁剪 T0 干净原题 + 异步预解."""
+    s = desk_store.get_session_for_student(session_id, g.owner_id)
+    if not s or s.ended:
+        return jsonify({"error": "session_not_found"}), 404
+    sheet_bytes = desk_store.get_sheet_frame_bytes(session_id, g.owner_id)
+    if not sheet_bytes:
+        return jsonify({"error": "no_sheet_frame"}), 404
+
+    payload = request.get_json(silent=True) or {}
+    item_id = str(payload.get("item_id") or "").strip()
+    matched = next((it for it in (s.sheet_items or []) if it.get("id") == item_id), None)
+
+    label = str(payload.get("label") or (matched or {}).get("label") or (matched or {}).get("title") or "").strip()[:24]
+    raw_bbox = payload.get("bbox") or (matched or {}).get("sheet_bbox")
+    bbox = _sanitize_bbox(raw_bbox)
+    kind = str(payload.get("kind") or (matched or {}).get("kind") or "hard").strip()
+    preset = str(payload.get("preset") or ("challenge" if kind == "hard" else "standard"))
+    plan_item_id = str(payload.get("plan_item_id") or item_id or "").strip() or None
+
+    started = desk_store.start_problem(
+        session_id=session_id,
+        owner_user_id=g.owner_id,
+        label=label,
+        preset=preset,
+        early_min=payload.get("early_min"),
+        late_min=payload.get("late_min"),
+        plan_item_id=plan_item_id,
+    )
+    if not started or not started.problem:
+        return jsonify({"error": "start_problem_failed"}), 409
+
+    crop_bytes = sheet_bytes
+    if bbox:
+        box_dict = {"x1": bbox[0], "y1": bbox[1], "x2": bbox[2], "y2": bbox[3]}
+        cropped = crop_clean_problem_region(sheet_bytes, box_dict)
+        if cropped:
+            crop_bytes = cropped
+
+    res = desk_store.set_clean_frame(started, crop_bytes, expected_problem_id=started.problem.problem_id)
+    if not res:
+        return jsonify({"error": "set_clean_failed"}), 409
+    prob_id, rev = res
+
+    if get_desk_vision().configured():
+        bg_submit(_run_t0_presolve_bg, session_id, prob_id, crop_bytes, started.problem.label)
+    else:
+        desk_store.update_blueprint(session_id, prob_id, None, ok=False)
+
+    fresh = desk_store.get_session_for_student(session_id, g.owner_id) or started
+    return jsonify({"ok": True, "problem_id": prob_id, "revision": rev, "state": fresh.public_state()})
 
 
 @bp.get("/api/desk/sessions/active")
@@ -962,6 +1154,9 @@ def request_desk_hint():
     request_seq = max(0, _safe_int(payload.get("request_seq"), 0))
     student_note = str(payload.get("student_note") or "")[:120]
     focus_region = payload.get("focus_region") if isinstance(payload.get("focus_region"), dict) else None
+    enable_micro_check = bool(payload.get("enable_micro_check", False))
+    skip_micro_check = bool(payload.get("skip_micro_check", False))
+    micro_check_choice = str(payload.get("micro_check_choice") or "").strip()[:48]
 
     # 允许前端单机模式直接随请求附带一张草稿图 (可选)
     inline_draft_b64 = payload.get("draft_image_b64")
@@ -987,6 +1182,32 @@ def request_desk_hint():
     draft_frames: list[bytes] = list(snap["draft_frames"])
     if inline_draft_bytes:
         draft_frames.append(inline_draft_bytes)
+
+    # 真苏格拉底 5 秒微确认（防 L2 机械连点“伪启发”）：不占提示次数，保留一键跳过逃生口
+    if (
+        enable_micro_check
+        and hint_level >= 2
+        and not micro_check_choice
+        and not skip_micro_check
+        and not student_note
+    ):
+        mc = build_micro_check(snap["problem_extract"], snap["blueprint"])
+        result = {
+            "action": "micro_check",
+            "question": mc["prompt"],
+            "micro_check": mc,
+            "region": None,
+            "draft_region": None,
+            "micro_board": None,
+            "show_clean_diagram": False,
+            "hint_level": hint_level,
+            "reason_tag": "micro_check",
+            "source": "socratic_micro_check",
+        }
+        fresh, committed = desk_store.commit_hint_if_fresh(
+            session_id, g.owner_id, snap["problem_id"], snap["draft_revision"], result
+        )
+        return jsonify(committed), (200 if fresh else 409)
 
     vision = get_desk_vision()
     solver = get_desk_solver()
@@ -1118,7 +1339,7 @@ def request_desk_hint():
         )
         return jsonify(committed), (200 if fresh else 409)
 
-    # Step 3: Gemini 生成唯一 ≤35 字问句
+    # Step 3: Gemini 生成唯一 ≤35 字问句（含可选 SVG 微板书）
     try:
         hint_raw = solver.generate_hint(
             problem_extract=snap["problem_extract"],
@@ -1127,6 +1348,7 @@ def request_desk_hint():
             hint_level=hint_level,
             previous_hints=previous_hints,
             student_note=student_note,
+            micro_check_choice=micro_check_choice,
         )
     except LLMError as e:
         logger.warning("desk Tn solver generate_hint failed: %s", e)
@@ -1160,6 +1382,11 @@ def request_desk_hint():
     )
     draft_region = (
         _resolve_draft_region(draft_analysis, hint_raw, reason_tag, has_draft_img)
+        if action == "ask_question"
+        else None
+    )
+    micro_board = (
+        sanitize_micro_board(hint_raw.get("micro_board"), previous_hints, snap["blueprint"])
         if action == "ask_question"
         else None
     )
@@ -1214,6 +1441,11 @@ def request_desk_hint():
                         if r_action == "ask_question"
                         else None
                     )
+                    micro_board = (
+                        sanitize_micro_board(retry_raw.get("micro_board"), previous_hints, snap["blueprint"])
+                        if r_action == "ask_question"
+                        else None
+                    )
                     show_clean = (
                         (bool(retry_raw.get("show_clean_diagram", False)) or region is not None)
                         and r_action == "ask_question"
@@ -1234,6 +1466,7 @@ def request_desk_hint():
             question = fb_q
             region = None
             draft_region = None
+            micro_board = None
             show_clean = False
             reason_tag = "spoiler_guard_fallback"
             source = "fallback_guard_checkpoint" if used_cp else "fallback_guard"
@@ -1243,6 +1476,7 @@ def request_desk_hint():
         "question": question if action != "hold" else "",
         "region": region,
         "draft_region": draft_region,
+        "micro_board": micro_board,
         "show_clean_diagram": show_clean,
         "hint_level": hint_level,
         "reason_tag": reason_tag,
@@ -1409,12 +1643,18 @@ def finish_desk_problem(session_id: str):
                 if (not parked and snap.get("redo_mode") and snap["hints_count"] == 0)
                 else "pending"
             )
+            kg_node = resolve_knowledge_node(
+                topic_tag=str(snap.get("topic_tag") or ""),
+                problem_text=str(snap.get("problem_text") or snap.get("problem_label") or ""),
+                stuck_reason=stuck_reason,
+            )
             cur_l = conn.execute(
                 """INSERT INTO desk_problem_logs
                    (owner_user_id, study_date, experiment_mode, problem_label, topic_tag,
                     duration_sec, hints_count, misread_count, parked, park_note,
-                    stuck_reason, transfer_prompt, transfer_status, saved_mistake_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    stuck_reason, transfer_prompt, transfer_status, saved_mistake_id,
+                    knowledge_node_id, prereq_node_ids)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     g.owner_id,
                     today_str,
@@ -1430,9 +1670,19 @@ def finish_desk_problem(session_id: str):
                     snap["transfer_prompt"],
                     new_log_transfer,
                     saved_mistake_id,
+                    kg_node.id,
+                    serialize_prereq_ids(kg_node),
                 ),
             )
             log_id = cur_l.lastrowid
+
+            # 运行 FIRe 分层隐式间隔复习：0 提示独立做出时自动给前驱知识点续命并压缩待复盘队列
+            fire_outcome = apply_fire_outcome(
+                conn,
+                g.owner_id,
+                kg_node.id,
+                independent_pass=(not parked and int(snap["hints_count"] or 0) == 0),
+            )
 
             # 同步更新今晚作业编排中对应条目状态，并实时返回最新收笔时间预估
             plan_row = conn.execute(
@@ -1488,6 +1738,14 @@ def finish_desk_problem(session_id: str):
             "auto_mastered_mistake_id": auto_mastered_mistake_id,
             "evening_plan": evening_plan_out,
             "evening_pacing": evening_pacing_out,
+            "knowledge_node": {
+                "id": kg_node.id,
+                "name": kg_node.name,
+                "grade": kg_node.grade,
+                "category": kg_node.category,
+                "prereqs": get_prereq_summary(kg_node.id),
+            },
+            "fire_outcome": fire_outcome,
             "clean_image_url": (
                 f"/api/mistakes/{saved_mistake_id}/image"
                 if (saved_mistake_id and saved_image_path)
@@ -1544,7 +1802,8 @@ def desk_experiment_stats():
     with db() as conn:
         rows = conn.execute(
             """SELECT experiment_mode, duration_sec, hints_count, misread_count,
-                      parked, transfer_status, stuck_reason, topic_tag
+                      parked, transfer_status, stuck_reason, topic_tag,
+                      problem_label, knowledge_node_id
                FROM desk_problem_logs
                WHERE owner_user_id = ? AND study_date >= ?""",
             (g.owner_id, cutoff),
@@ -1596,6 +1855,8 @@ def desk_experiment_stats():
     top_reason = stuck_breakdown[0]["reason"] if stuck_breakdown else ""
     top_label = stuck_breakdown[0]["label"] if stuck_breakdown else ""
 
+    top_prereq_gaps = trace_prerequisite_gaps(rows_to_dicts(all_rows), limit=3)
+
     return jsonify(
         {
             "days": days,
@@ -1603,6 +1864,7 @@ def desk_experiment_stats():
             "A_timer": _agg([r for r in all_rows if r["experiment_mode"] == "A_timer"]),
             "B_vision": _agg([r for r in all_rows if r["experiment_mode"] == "B_vision"]),
             "stuck_breakdown": stuck_breakdown,
+            "top_prereq_gaps": top_prereq_gaps,
             "weekend_focus": {
                 "top_reason": top_reason,
                 "top_label": top_label,
@@ -1624,7 +1886,8 @@ def generate_weekend_drill():
 
     with db() as conn:
         rows = conn.execute(
-            """SELECT problem_label, topic_tag, parked, hints_count, park_note, stuck_reason, transfer_status
+            """SELECT problem_label, topic_tag, parked, hints_count, park_note,
+                      stuck_reason, transfer_status, knowledge_node_id
                FROM desk_problem_logs
                WHERE owner_user_id = ? AND study_date >= ?
                ORDER BY id DESC LIMIT 40""",
@@ -1718,11 +1981,14 @@ def generate_weekend_drill():
             }
         )
 
+    top_prereq_gaps = trace_prerequisite_gaps(weak, limit=3)
+
     return jsonify(
         {
             "focus_reason": focus_reason,
             "focus_label": focus_label,
             "source_count": len(filtered),
+            "top_prereq_gaps": top_prereq_gaps,
             "real_photo_cards": real_photo_cards,
             "drills": drills,
         }
@@ -1732,12 +1998,13 @@ def generate_weekend_drill():
 @bp.get("/api/desk/yesterday-review")
 @student_only
 def desk_yesterday_review():
-    """次日 2 分钟微复盘: 仅挑选前 N 天（不含当天刚跳过的题）尚未完成迁移检验的卡壳/止损题, 绝不返回答案."""
-    limit = max(1, min(5, _safe_int(request.args.get("limit"), 2)))
+    """次日 2 分钟微复盘（叠加 FIRe 隐式复习压缩 + 前驱漏洞溯源，每日展示严格 ≤3 题，绝不返回答案）."""
+    limit = max(1, min(3, _safe_int(request.args.get("limit"), 2)))
     days = max(1, min(7, _safe_int(request.args.get("days"), 3)))
     today = dt.date.today()
     today_str = today.isoformat()
     cutoff = (today - dt.timedelta(days=days)).isoformat()
+    gap_cutoff = (today - dt.timedelta(days=13)).isoformat()
     with db() as conn:
         total_row = conn.execute(
             """SELECT COUNT(*) AS cnt FROM desk_problem_logs
@@ -1745,13 +2012,26 @@ def desk_yesterday_review():
                  AND study_date >= ?
                  AND study_date < ?
                  AND transfer_status = 'pending'
-                 AND (parked = 1 OR hints_count > 0)""",
-            (g.owner_id, cutoff, today_str),
+                 AND (parked = 1 OR hints_count > 0)
+                 AND (fire_snoozed_until IS NULL OR fire_snoozed_until <= ?)""",
+            (g.owner_id, cutoff, today_str, today_str),
+        ).fetchone()
+        compressed_row = conn.execute(
+            """SELECT COUNT(*) AS cnt FROM desk_problem_logs
+               WHERE owner_user_id = ?
+                 AND study_date >= ?
+                 AND study_date < ?
+                 AND transfer_status = 'pending'
+                 AND (parked = 1 OR hints_count > 0)
+                 AND fire_snoozed_until IS NOT NULL
+                 AND fire_snoozed_until > ?""",
+            (g.owner_id, cutoff, today_str, today_str),
         ).fetchone()
         rows = conn.execute(
             """SELECT l.id, l.study_date, l.problem_label, l.topic_tag, l.duration_sec,
                       l.hints_count, l.parked, l.park_note, l.stuck_reason, l.transfer_prompt,
-                      l.transfer_status, l.saved_mistake_id, m.image_path AS _mistake_image_path
+                      l.transfer_status, l.saved_mistake_id, l.knowledge_node_id,
+                      m.image_path AS _mistake_image_path
                FROM desk_problem_logs l
                LEFT JOIN mistakes m
                  ON m.id = l.saved_mistake_id AND m.owner_user_id = l.owner_user_id
@@ -1760,9 +2040,17 @@ def desk_yesterday_review():
                  AND l.study_date < ?
                  AND l.transfer_status = 'pending'
                  AND (l.parked = 1 OR l.hints_count > 0)
+                 AND (l.fire_snoozed_until IS NULL OR l.fire_snoozed_until <= ?)
                ORDER BY l.study_date DESC, l.parked DESC, l.id DESC
                LIMIT ?""",
-            (g.owner_id, cutoff, today_str, limit),
+            (g.owner_id, cutoff, today_str, today_str, limit),
+        ).fetchall()
+        gap_rows = conn.execute(
+            """SELECT problem_label, topic_tag, parked, hints_count, stuck_reason, knowledge_node_id
+               FROM desk_problem_logs
+               WHERE owner_user_id = ? AND study_date >= ?
+               ORDER BY id DESC LIMIT 40""",
+            (g.owner_id, gap_cutoff),
         ).fetchall()
     items = rows_to_dicts(rows)
     for it in items:
@@ -1771,12 +2059,16 @@ def desk_yesterday_review():
         img_p = it.pop("_mistake_image_path", None)
         mid = it.get("saved_mistake_id")
         it["clean_image_url"] = f"/api/mistakes/{mid}/image" if (mid and img_p) else None
+        nid = str(it.get("knowledge_node_id") or "").strip()
+        it["prereq_nodes"] = get_prereq_summary(nid) if nid else []
         if not (it.get("transfer_prompt") or "").strip():
             it["transfer_prompt"] = "盖住旧稿，试着独立写出这道题的第一步关系式或辅助线。"
     return jsonify(
         {
             "items": items,
             "total_pending": int(total_row["cnt"]) if total_row else len(items),
+            "fire_compressed_count": int(compressed_row["cnt"]) if compressed_row else 0,
+            "top_prereq_gaps": trace_prerequisite_gaps(rows_to_dicts(gap_rows), limit=2),
         }
     )
 
@@ -1843,17 +2135,22 @@ def _sanitize_evening_items(raw_items: Any) -> list[dict[str, Any]]:
         actual_sec = raw.get("actual_sec")
         actual_val = max(0, int(actual_sec)) if isinstance(actual_sec, (int, float)) else None
         src_mid = _safe_int(raw.get("source_mistake_id"), 0) or None
-        out.append(
-            {
-                "id": item_id,
-                "title": title,
-                "kind": kind,
-                "est_min": est_min,
-                "status": status,
-                "actual_sec": actual_val,
-                "source_mistake_id": src_mid,
-            }
-        )
+        sheet_bbox = _sanitize_bbox(raw.get("sheet_bbox"))
+        topic_tag = str(raw.get("topic_tag") or "").strip()[:24]
+        item_out: dict[str, Any] = {
+            "id": item_id,
+            "title": title,
+            "kind": kind,
+            "est_min": est_min,
+            "status": status,
+            "actual_sec": actual_val,
+            "source_mistake_id": src_mid,
+        }
+        if sheet_bbox:
+            item_out["sheet_bbox"] = sheet_bbox
+        if topic_tag:
+            item_out["topic_tag"] = topic_tag
+        out.append(item_out)
     return out
 
 

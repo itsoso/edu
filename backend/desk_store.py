@@ -133,6 +133,8 @@ class ProblemState:
     misread_count: int = 0
     invite_count: int = 0
     pending_invite: dict[str, Any] | None = None
+    slip_alert: dict[str, Any] | None = None
+    last_slip_key: str = ""
     cooldown_until: float = 0.0
     late_reminded: bool = False
     early_slip_reminded: bool = False
@@ -170,6 +172,8 @@ class ProblemState:
             "misread_count": self.misread_count,
             "invite_count": self.invite_count,
             "pending_invite": self.pending_invite,
+            "slip_alert": self.slip_alert,
+            "last_slip_key": self.last_slip_key,
             "cooldown_until": self.cooldown_until,
             "late_reminded": self.late_reminded,
             "early_slip_reminded": self.early_slip_reminded,
@@ -187,6 +191,7 @@ class ProblemState:
         self.last_draft_analysis = None
         self.cached_draft_revision = -1
         self.pending_invite = None
+        self.slip_alert = None
 
 
 @dataclass
@@ -196,6 +201,7 @@ class DeskSession:
     experiment_mode: str = "A_timer"
     sleep_guard_enabled: bool = True
     sleep_guard_hour: int = SLEEP_GUARD_HOUR
+    slip_sentinel_enabled: bool = True
     created_at: float = field(default_factory=_now)
     updated_at: float = field(default_factory=_now)
 
@@ -210,6 +216,9 @@ class DeskSession:
     )
     has_preview_frame: bool = False
     preview_revision: int = 0
+    has_sheet_frame: bool = False
+    sheet_revision: int = 0
+    sheet_items: list[dict[str, Any]] = field(default_factory=list)
     pending_camera_cmd: dict[str, Any] | None = None
 
     paused: bool = False
@@ -227,6 +236,7 @@ class DeskSession:
             "experiment_mode": self.experiment_mode,
             "sleep_guard_enabled": self.sleep_guard_enabled,
             "sleep_guard_hour": self.sleep_guard_hour,
+            "slip_sentinel_enabled": self.slip_sentinel_enabled,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "pair_code": self.pair_code,
@@ -238,6 +248,9 @@ class DeskSession:
             "camera_settings": dict(self.camera_settings),
             "has_preview_frame": self.has_preview_frame,
             "preview_revision": self.preview_revision,
+            "has_sheet_frame": self.has_sheet_frame,
+            "sheet_revision": self.sheet_revision,
+            "sheet_items": list(self.sheet_items),
             "pending_camera_cmd": self.pending_camera_cmd,
             "paused": self.paused,
             "occluded": self.occluded,
@@ -322,6 +335,7 @@ class DeskSession:
             "redo_mode": p.redo_mode,
             "misread_count": p.misread_count,
             "pending_invite": p.pending_invite,
+            "slip_alert": p.slip_alert,
             "late_reminded": p.late_reminded,
         }
 
@@ -344,6 +358,7 @@ class DeskSession:
             "sleep_guard_enabled": self.sleep_guard_enabled,
             "sleep_guard_hour": self.sleep_guard_hour,
             "sleep_guard_active": sleep_active,
+            "slip_sentinel_enabled": self.slip_sentinel_enabled,
             "pair_code": self.pair_code if (self.pair_code and now_ts < self.pair_code_expires_at) else None,
             "pair_code_expires_in": max(0, int(self.pair_code_expires_at - now_ts)) if self.pair_code else 0,
             "camera_connected": self.camera_connected,
@@ -352,6 +367,9 @@ class DeskSession:
             "camera_settings": dict(self.camera_settings),
             "has_preview_frame": self.has_preview_frame,
             "preview_revision": self.preview_revision,
+            "has_sheet_frame": self.has_sheet_frame,
+            "sheet_revision": self.sheet_revision,
+            "sheet_items": list(self.sheet_items),
             "pending_camera_cmd": cmd,
             "paused": self.paused,
             "occluded": self.occluded,
@@ -566,6 +584,7 @@ class DeskSessionStore:
         experiment_mode: str = "A_timer",
         sleep_guard_enabled: bool = True,
         sleep_guard_hour: int = SLEEP_GUARD_HOUR,
+        slip_sentinel_enabled: bool = True,
     ) -> DeskSession:
         now_ts = _now()
         mode = experiment_mode if experiment_mode in ("A_timer", "B_vision") else "A_timer"
@@ -589,12 +608,32 @@ class DeskSessionStore:
                 experiment_mode=mode,
                 sleep_guard_enabled=bool(sleep_guard_enabled),
                 sleep_guard_hour=max(18, min(23, int(sleep_guard_hour))),
+                slip_sentinel_enabled=bool(slip_sentinel_enabled),
                 created_at=now_ts,
                 updated_at=now_ts,
                 pair_code=code,
                 pair_code_expires_at=now_ts + PAIR_CODE_TTL_SEC,
             )
             self._save(conn, s, "session_created")
+            return s
+
+    def update_preferences(
+        self,
+        session_id: str,
+        owner_user_id: int,
+        slip_sentinel_enabled: bool | None = None,
+    ) -> DeskSession | None:
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended:
+                return None
+            if slip_sentinel_enabled is not None:
+                s.slip_sentinel_enabled = bool(slip_sentinel_enabled)
+                if not s.slip_sentinel_enabled and s.problem:
+                    s.problem.slip_alert = None
+            s.updated_at = now_ts
+            self._save(conn, s, "preferences_updated")
             return s
 
     def refresh_pair_code(self, session_id: str, owner_user_id: int) -> DeskSession | None:
@@ -860,6 +899,42 @@ class DeskSessionStore:
             ).fetchone()
             return bytes(row["data"]) if row else None
 
+    def set_sheet_frame(
+        self,
+        session_id: str,
+        owner_user_id: int,
+        image_bytes: bytes,
+        sheet_items: list[dict[str, Any]],
+    ) -> DeskSession | None:
+        """保存整页试卷临时帧 (/dev/shm 纯内存，跨切题复用，结束会话即销毁)."""
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended:
+                return None
+            conn.execute("DELETE FROM desk_frames WHERE session_id = ? AND kind = 'sheet'", (session_id,))
+            conn.execute(
+                "INSERT INTO desk_frames (session_id, problem_id, kind, seq, data) VALUES (?, '__sheet__', 'sheet', 1, ?)",
+                (session_id, sqlite3.Binary(image_bytes)),
+            )
+            s.has_sheet_frame = True
+            s.sheet_revision += 1
+            s.sheet_items = list(sheet_items)
+            s.updated_at = now_ts
+            self._save(conn, s, "sheet_scanned")
+            return s
+
+    def get_sheet_frame_bytes(self, session_id: str, owner_user_id: int) -> bytes | None:
+        with self._tx(write=False) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended:
+                return None
+            row = conn.execute(
+                "SELECT data FROM desk_frames WHERE session_id = ? AND kind = 'sheet' ORDER BY seq DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            return bytes(row["data"]) if row else None
+
     def get_pending_camera_command(self, session_id: str, ack_cmd_id: str | None = None) -> dict[str, Any] | None:
         """高频相机轮询优先走纯只读快路径；仅当需要 ack 或清理过期指令时才开写事务，消除 99% 的写锁竞争."""
         now_ts = _now()
@@ -922,6 +997,8 @@ class DeskSessionStore:
         s.camera_token = None
         s.pending_camera_cmd = None
         s.has_preview_frame = False
+        s.has_sheet_frame = False
+        s.sheet_items = []
         s.pair_code = ""
         s.pair_code_expires_at = 0.0
         if s.problem:
@@ -958,7 +1035,7 @@ class DeskSessionStore:
             s = self._load(conn, session_id)
             if not s or s.owner_user_id != owner_user_id or s.ended:
                 return None
-            conn.execute("DELETE FROM desk_frames WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM desk_frames WHERE session_id = ? AND kind != 'sheet'", (session_id,))
             s.has_preview_frame = False
             s.problem_seq += 1
             chosen_preset = preset if preset in PRESET_MINUTES else "standard"
@@ -1044,6 +1121,17 @@ class DeskSessionStore:
             s.problem.cooldown_until = now_ts + INVITE_COOLDOWN_SEC
             s.updated_at = now_ts
             self._save(conn, s, "invite_dismissed")
+            return s
+
+    def dismiss_slip_alert(self, session_id: str, owner_user_id: int) -> DeskSession | None:
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended or not s.problem:
+                return None
+            s.problem.slip_alert = None
+            s.updated_at = now_ts
+            self._save(conn, s, "slip_dismissed")
             return s
 
     def withdraw_last_hint(self, session_id: str, owner_user_id: int) -> DeskSession | None:
@@ -1165,6 +1253,7 @@ class DeskSessionStore:
             if has_new_stroke:
                 p.last_progress_at = now_ts
                 p.pending_invite = None
+                p.slip_alert = None
             if s.pending_camera_cmd and s.pending_camera_cmd.get("action") == "capture_draft":
                 s.pending_camera_cmd = None
             s.occluded = False
@@ -1195,7 +1284,7 @@ class DeskSessionStore:
             return bytes(row["data"]) if row else None
 
     def claim_draft_preanalyze(
-        self, session: DeskSession | str, min_interval_sec: float = 25.0, now_ts: float | None = None
+        self, session: DeskSession | str, min_interval_sec: float = 12.0, now_ts: float | None = None
     ) -> dict[str, Any] | None:
         now_ts = now_ts or _now()
         sid = self._sid(session)
@@ -1251,31 +1340,73 @@ class DeskSessionStore:
 
             slip = analysis.get("suspected_copy_or_sign_error") or {}
             elapsed = s.effective_elapsed_sec(now_ts)
-            if (
-                isinstance(slip, dict)
-                and slip.get("found") is True
-                and not s.occluded
-                and elapsed >= 120
-                and not p.early_slip_reminded
-                and not p.pending_invite
-                and len(p.hints_given) < p.max_hints
-                and now_ts >= p.cooldown_until
-            ):
-                p.early_slip_reminded = True
+            slip_found = isinstance(slip, dict) and slip.get("found") is True
+            raw_conf = slip.get("confidence", 0.85) if isinstance(slip, dict) else 0.0
+            try:
+                slip_conf = float(raw_conf)
+            except (TypeError, ValueError):
+                slip_conf = 0.85
+
+            event_type = "draft_analyzed"
+            if slip_found and not s.occluded:
                 line_ref = str(slip.get("line_ref") or "").strip()[:16]
-                msg = (
-                    f"{line_ref} 有个数字或符号细节，要核对一下吗？"
-                    if line_ref
-                    else "草稿前面有个数字或符号细节，要核对一下吗？"
-                )
-                p.pending_invite = {
-                    "kind": "copy_slip",
-                    "message": msg,
-                    "created_at": int(now_ts * 1000),
-                }
-                self._save(conn, s, "invite_ready")
-            else:
-                self._save(conn, s, "draft_analyzed")
+                detail = str(slip.get("detail") or "").strip()[:36]
+                slip_key = f"{line_ref}|{detail[:20]}"
+                raw_bbox = slip.get("focus_bbox")
+                clean_bbox = None
+                if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+                    try:
+                        x1, y1, x2, y2 = [float(c) for c in raw_bbox]
+                        if all(0.0 <= c <= 1.0 for c in (x1, y1, x2, y2)) and x2 > x1 and y2 > y1:
+                            clean_bbox = [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)]
+                    except (TypeError, ValueError):
+                        clean_bbox = None
+
+                # 防呆静默哨兵：高置信度低级算术/符号/抄错，20 秒后即可出顶部轻胶囊（不占提示次数，不打断思考）
+                if (
+                    s.slip_sentinel_enabled
+                    and slip_conf >= 0.72
+                    and elapsed >= 20
+                    and slip_key != p.last_slip_key
+                ):
+                    p.last_slip_key = slip_key
+                    if line_ref and detail:
+                        capsule_msg = f"轻复核：{line_ref} 的{detail[:18]}"
+                    elif line_ref:
+                        capsule_msg = f"轻复核：草稿 {line_ref} 的符号或数字可再看一眼"
+                    else:
+                        capsule_msg = "轻复核：草稿里有个符号或抄题细节可再看一眼"
+                    p.slip_alert = {
+                        "id": f"slip_{revision}_{secrets.token_hex(3)}",
+                        "line_ref": line_ref or "草稿疑点行",
+                        "message": capsule_msg[:42],
+                        "focus_bbox": clean_bbox,
+                        "revision": revision,
+                        "created_at": int(now_ts * 1000),
+                    }
+                    event_type = "slip_alert_ready"
+
+                if (
+                    elapsed >= 120
+                    and not p.early_slip_reminded
+                    and not p.pending_invite
+                    and len(p.hints_given) < p.max_hints
+                    and now_ts >= p.cooldown_until
+                ):
+                    p.early_slip_reminded = True
+                    msg = (
+                        f"{line_ref} 有个数字或符号细节，要核对一下吗？"
+                        if line_ref
+                        else "草稿前面有个数字或符号细节，要核对一下吗？"
+                    )
+                    p.pending_invite = {
+                        "kind": "copy_slip",
+                        "message": msg,
+                        "created_at": int(now_ts * 1000),
+                    }
+                    event_type = "invite_ready"
+
+            self._save(conn, s, event_type)
             return True
 
     # -------- 端侧观察状态机 (潜 Trigger) --------
@@ -1307,6 +1438,7 @@ class DeskSessionStore:
                 s.occluded = False
                 p.last_progress_at = now_ts
                 p.pending_invite = None
+                p.slip_alert = None
                 p.draft_revision += 1
                 self._save(conn, s, "progress_detected")
                 return {"action": "progress"}
@@ -1472,6 +1604,7 @@ class DeskSessionStore:
                     "reason_tag": result.get("reason_tag", ""),
                     "region": result.get("region"),
                     "draft_region": result.get("draft_region"),
+                    "micro_board": result.get("micro_board"),
                     "show_clean_diagram": bool(result.get("show_clean_diagram", False)),
                     "source": result.get("source", "qwen"),
                     "ts": int(_now() * 1000),
@@ -1533,7 +1666,7 @@ class DeskSessionStore:
                 "redo_mode": p.redo_mode,
                 "max_hints": p.max_hints,
             }
-            conn.execute("DELETE FROM desk_frames WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM desk_frames WHERE session_id = ? AND kind != 'sheet'", (session_id,))
             p.wipe_ephemeral()
             s.problem = None
             s.paused = False

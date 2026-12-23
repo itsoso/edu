@@ -1246,11 +1246,56 @@ export const api = {
     experiment_mode?: 'A_timer' | 'B_vision'
     sleep_guard_enabled?: boolean
     sleep_guard_hour?: number
+    slip_sentinel_enabled?: boolean
   }) =>
     request<DeskSessionState>('/api/desk/sessions', {
       method: 'POST',
       body: JSON.stringify(payload || {}),
     }),
+  updateDeskPreferences: (
+    sessionId: string,
+    payload: { slip_sentinel_enabled?: boolean }
+  ) =>
+    request<DeskSessionState>(`/api/desk/sessions/${sessionId}/preferences`, {
+      method: 'PATCH',
+      timeoutMs: 8000,
+      body: JSON.stringify(payload),
+    }),
+  dismissDeskSlipAlert: (sessionId: string) =>
+    request<DeskSessionState>(`/api/desk/sessions/${sessionId}/dismiss-slip`, {
+      method: 'POST',
+      timeoutMs: 8000,
+    }),
+  scanDeskSheet: (
+    sessionId: string,
+    payload: { image_b64?: string; use_preview?: boolean; import_to_plan?: boolean }
+  ) =>
+    request<DeskScanSheetResponse>(`/api/desk/sessions/${sessionId}/scan-sheet`, {
+      method: 'POST',
+      timeoutMs: 32000,
+      body: JSON.stringify(payload),
+    }),
+  selectDeskSheetProblem: (
+    sessionId: string,
+    payload: {
+      item_id?: string
+      label?: string
+      kind?: 'base' | 'hard' | 'redo'
+      bbox?: [number, number, number, number]
+      plan_item_id?: string
+      preset?: 'standard' | 'challenge'
+      early_min?: number
+      late_min?: number
+    }
+  ) =>
+    request<{ ok: boolean; problem_id: string; revision: number; state: DeskSessionState }>(
+      `/api/desk/sessions/${sessionId}/select-sheet-problem`,
+      {
+        method: 'POST',
+        timeoutMs: 14000,
+        body: JSON.stringify(payload),
+      }
+    ),
   getDeskSession: (sessionId: string) =>
     request<DeskSessionState>(`/api/desk/sessions/${sessionId}`, {
       timeoutMs: 6500,
@@ -1350,6 +1395,9 @@ export const api = {
     student_note?: string
     draft_image_b64?: string
     focus_region?: { x1: number; y1: number; x2: number; y2: number }
+    enable_micro_check?: boolean
+    skip_micro_check?: boolean
+    micro_check_choice?: string
   }) =>
     request<DeskHintResponse>('/api/desk/hint', {
       method: 'POST',
@@ -1909,11 +1957,99 @@ export type DeskYesterdayReviewItem = {
   transfer_status: 'pending' | 'step1_ok' | 'full_ok' | 'skipped'
   saved_mistake_id?: number | null
   clean_image_url?: string | null
+  knowledge_node_id?: string | null
+  prereq_nodes?: DeskPrereqNode[]
+}
+
+export type DeskPrereqNode = {
+  id: string
+  name: string
+  grade: string
+  category: string
+  remediation_tip: string
+}
+
+export type DeskPrereqGap = {
+  node_id: string
+  name: string
+  grade: string
+  category: string
+  impact_score: number
+  affected_topics: string[]
+  remediation_tip: string
+}
+
+export type DeskFireOutcome = {
+  node_id: string
+  node_name: string
+  grade?: string
+  prereqs?: DeskPrereqNode[]
+  credited_prereqs: Array<{
+    id: string
+    name: string
+    grade: string
+    credit: number
+    interval_days: number
+  }>
+  compressed_review_count: number
 }
 
 export type DeskYesterdayReviewResponse = {
   items: DeskYesterdayReviewItem[]
   total_pending: number
+  fire_compressed_count?: number
+  top_prereq_gaps?: DeskPrereqGap[]
+}
+
+export type DeskMicroCheck = {
+  prompt: string
+  options: [string, string] | string[]
+}
+
+export type DeskMicroBoardElement =
+  | { type: 'line'; x1: number; y1: number; x2: number; y2: number; dashed?: boolean; tone?: 'base' | 'focus' | 'highlight' }
+  | { type: 'circle'; cx: number; cy: number; r: number; dashed?: boolean; tone?: 'base' | 'focus' | 'highlight' }
+  | { type: 'polygon'; points: string; dashed?: boolean; tone?: 'base' | 'focus' | 'highlight' }
+  | { type: 'curve'; d: string; dashed?: boolean; tone?: 'base' | 'focus' | 'highlight' }
+  | { type: 'point'; cx: number; cy: number; label?: string; dashed?: boolean; tone?: 'base' | 'focus' | 'highlight' }
+
+export type DeskMicroBoardStep = {
+  caption: string
+  elements: DeskMicroBoardElement[]
+}
+
+export type DeskMicroBoard = {
+  title: string
+  viewBox: string
+  steps: DeskMicroBoardStep[]
+}
+
+export type DeskSlipAlert = {
+  id: string
+  line_ref: string
+  message: string
+  focus_bbox?: [number, number, number, number] | null
+  revision: number
+  created_at: number
+}
+
+export type DeskSheetItem = {
+  id: string
+  label: string
+  title: string
+  kind: 'base' | 'hard' | 'redo'
+  est_min: number
+  topic_tag?: string
+  sheet_bbox?: [number, number, number, number] | null
+  status?: 'pending' | 'done' | 'parked'
+}
+
+export type DeskScanSheetResponse = {
+  ok: boolean
+  sheet_items: DeskSheetItem[]
+  plan?: DeskEveningPlan | null
+  pacing?: DeskEveningPacing | null
+  state: DeskSessionState
 }
 
 export type DeskRegion = {
@@ -1937,6 +2073,7 @@ export type DeskHintItem = {
   reason_tag: string
   region: DeskRegion | null
   draft_region?: DeskRegion | null
+  micro_board?: DeskMicroBoard | null
   show_clean_diagram: boolean
   source: string
   ts: number
@@ -1972,6 +2109,7 @@ export type DeskProblemState = {
   redo_mode?: '' | 'fading_1' | 'solo_0'
   misread_count: number
   pending_invite: DeskPendingInvite | null
+  slip_alert?: DeskSlipAlert | null
   late_reminded: boolean
 }
 
@@ -1993,6 +2131,7 @@ export type DeskSessionState = {
   sleep_guard_enabled: boolean
   sleep_guard_hour: number
   sleep_guard_active: boolean
+  slip_sentinel_enabled?: boolean
   pair_code: string | null
   pair_code_expires_in: number
   camera_connected: boolean
@@ -2001,6 +2140,9 @@ export type DeskSessionState = {
   camera_settings?: DeskCameraSettings
   has_preview_frame?: boolean
   preview_revision?: number
+  has_sheet_frame?: boolean
+  sheet_revision?: number
+  sheet_items?: DeskSheetItem[]
   pending_camera_cmd?: DeskCameraCommand | null
   paused: boolean
   occluded: boolean
@@ -2009,10 +2151,12 @@ export type DeskSessionState = {
 }
 
 export type DeskHintResponse = {
-  action: 'ask_question' | 'clarify_reading' | 'hold' | 'stale_discarded' | 'limit_reached'
+  action: 'ask_question' | 'clarify_reading' | 'hold' | 'stale_discarded' | 'limit_reached' | 'micro_check'
   question?: string
+  micro_check?: DeskMicroCheck | null
   region?: DeskRegion | null
   draft_region?: DeskRegion | null
+  micro_board?: DeskMicroBoard | null
   show_clean_diagram?: boolean
   hint_level?: number
   hints_used?: number
@@ -2048,6 +2192,7 @@ export type DeskExperimentStats = {
   A_timer: DeskStatsBucket
   B_vision: DeskStatsBucket
   stuck_breakdown?: { reason: DeskStuckReason | string; label: string; count: number }[]
+  top_prereq_gaps?: DeskPrereqGap[]
   weekend_focus?: {
     top_reason: string
     top_label: string
@@ -2116,6 +2261,7 @@ export type DeskWeekendDrillResponse = {
   focus_reason: string
   focus_label: string
   source_count: number
+  top_prereq_gaps?: DeskPrereqGap[]
   real_photo_cards?: DeskRealPhotoDrillCard[]
   drills: DeskWeekendDrillItem[]
 }
@@ -2140,6 +2286,8 @@ export type DeskEveningPlanItem = {
   status: 'pending' | 'done' | 'parked'
   actual_sec?: number | null
   source_mistake_id?: number | null
+  sheet_bbox?: [number, number, number, number] | null
+  topic_tag?: string
 }
 
 export type DeskEveningPlan = {
@@ -2179,6 +2327,14 @@ export type DeskFinishResponse = {
   auto_mastered_mistake_id?: number | null
   evening_plan?: DeskEveningPlan | null
   evening_pacing?: DeskEveningPacing | null
+  knowledge_node?: {
+    id: string
+    name: string
+    grade: string
+    category: string
+    prereqs: DeskPrereqNode[]
+  } | null
+  fire_outcome?: DeskFireOutcome | null
   clean_image_url?: string | null
   summary: {
     problem_label: string

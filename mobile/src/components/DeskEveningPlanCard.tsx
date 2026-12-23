@@ -20,6 +20,8 @@ type Props = {
   pacing: DeskEveningPacing | null
   busy?: boolean
   photoBusy?: boolean
+  sheetBusy?: boolean
+  cameraConnected?: boolean
   loadError?: string | null
   onRetryLoad?: () => void
   onSavePlan: (payload: {
@@ -28,6 +30,7 @@ type Props = {
     sort_easy_first?: boolean
   }) => void
   onParsePhoto: () => void
+  onScanSheet?: () => void
   onStartItemInDesk: (item: DeskEveningPlanItem) => void
 }
 
@@ -48,10 +51,13 @@ const DeskEveningPlanCard = React.memo(function DeskEveningPlanCard({
   pacing,
   busy = false,
   photoBusy = false,
+  sheetBusy = false,
+  cameraConnected = false,
   loadError = null,
   onRetryLoad,
   onSavePlan,
   onParsePhoto,
+  onScanSheet,
   onStartItemInDesk,
 }: Props) {
   const [collapsed, setCollapsed] = useState(false)
@@ -238,6 +244,25 @@ const DeskEveningPlanCard = React.memo(function DeskEveningPlanCard({
                   {photoBusy ? '识别清单中…' : '📷 拍作业清单自动拆'}
                 </Text>
               </Pressable>
+              {onScanSheet && (
+                <Pressable
+                  disabled={busy || sheetBusy}
+                  onPress={onScanSheet}
+                  style={({ pressed }) => [
+                    styles.sheetBtn,
+                    (busy || sheetBusy) && styles.disabled,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Text style={styles.sheetBtnText}>
+                    {sheetBusy
+                      ? '整页分诊切题中…'
+                      : cameraConnected
+                        ? '📄 灯杆俯拍整页切题'
+                        : '📄 拍整页试卷切题'}
+                  </Text>
+                </Pressable>
+              )}
             </View>
           ) : (
             <View style={styles.list}>
@@ -295,6 +320,11 @@ const DeskEveningPlanCard = React.memo(function DeskEveningPlanCard({
                         <Text style={styles.itemMin}>
                           {isParked ? '已留记号明晚复盘' : `预估 ${item.est_min} 分钟`}
                         </Text>
+                        {item.sheet_bbox && (
+                          <View style={styles.sheetTag}>
+                            <Text style={styles.sheetTagText}>📄 已定题框</Text>
+                          </View>
+                        )}
                       </View>
                     </View>
 
@@ -308,7 +338,9 @@ const DeskEveningPlanCard = React.memo(function DeskEveningPlanCard({
                           pressed && styles.pressed,
                         ]}
                       >
-                        <Text style={styles.startItemBtnText}>▶ 开陪练</Text>
+                        <Text style={styles.startItemBtnText}>
+                          {item.sheet_bbox ? '▶ 切这题' : '▶ 开陪练'}
+                        </Text>
                       </Pressable>
                     )}
 
@@ -373,17 +405,34 @@ const DeskEveningPlanCard = React.memo(function DeskEveningPlanCard({
                 <Text style={styles.addBtnText}>+ 添加</Text>
               </Pressable>
               {items.length > 0 && (
-                <Pressable
-                  disabled={busy || photoBusy}
-                  onPress={onParsePhoto}
-                  style={({ pressed }) => [
-                    styles.photoMiniBtn,
-                    (busy || photoBusy) && styles.disabled,
-                    pressed && styles.pressed,
-                  ]}
-                >
-                  <Text style={styles.photoMiniText}>{photoBusy ? '识别中…' : '📷'}</Text>
-                </Pressable>
+                <>
+                  {onScanSheet && (
+                    <Pressable
+                      disabled={busy || sheetBusy}
+                      onPress={onScanSheet}
+                      style={({ pressed }) => [
+                        styles.sheetMiniBtn,
+                        (busy || sheetBusy) && styles.disabled,
+                        pressed && styles.pressed,
+                      ]}
+                    >
+                      <Text style={styles.sheetMiniText}>
+                        {sheetBusy ? '切题中…' : '📄 整页切题'}
+                      </Text>
+                    </Pressable>
+                  )}
+                  <Pressable
+                    disabled={busy || photoBusy}
+                    onPress={onParsePhoto}
+                    style={({ pressed }) => [
+                      styles.photoMiniBtn,
+                      (busy || photoBusy) && styles.disabled,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <Text style={styles.photoMiniText}>{photoBusy ? '识别中…' : '📷'}</Text>
+                  </Pressable>
+                </>
               )}
             </View>
           </View>
@@ -745,6 +794,43 @@ const styles = StyleSheet.create({
   photoMiniText: {
     color: '#d8f0e4',
     fontSize: 12,
+  },
+  sheetBtn: {
+    backgroundColor: '#1a424d',
+    borderColor: '#3f8ea3',
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  sheetBtnText: {
+    color: '#dff6fc',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  sheetMiniBtn: {
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#3f8ea3',
+    backgroundColor: '#163842',
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+  },
+  sheetMiniText: {
+    color: '#d8f3fa',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  sheetTag: {
+    backgroundColor: '#163a44',
+    borderRadius: 5,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  sheetTagText: {
+    color: '#7dd3fc',
+    fontSize: 10,
+    fontWeight: '700',
   },
   disabled: {
     opacity: 0.45,

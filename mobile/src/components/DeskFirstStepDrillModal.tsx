@@ -272,6 +272,16 @@ const DeskFirstStepDrillModal = React.memo(function DeskFirstStepDrillModal({
             scrollEnabled={!drawingScrollLocked}
             contentContainerStyle={styles.body}
           >
+            {/* 跨年级前驱漏洞溯源条（打通 1 个前置漏洞，救活一串初三综合题） */}
+            {drill.top_prereq_gaps && drill.top_prereq_gaps.length > 0 && (
+              <View style={styles.prereqBanner}>
+                <Text style={styles.prereqTitle}>
+                  🔍 跨年级根因溯源：优先补强「{drill.top_prereq_gaps[0].grade} · {drill.top_prereq_gaps[0].name}」
+                </Text>
+                <Text style={styles.prereqTip}>{drill.top_prereq_gaps[0].remediation_tip}</Text>
+              </View>
+            )}
+
             {/* 90 秒柔和节奏指示条 */}
             <View style={styles.rhythmBox}>
               <View style={styles.rhythmHeader}>
@@ -483,6 +493,24 @@ const styles = StyleSheet.create({
     backgroundColor: '#102621',
     padding: 12,
     gap: 8,
+  },
+  prereqBanner: {
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(251, 191, 36, 0.42)',
+    backgroundColor: 'rgba(92, 56, 16, 0.35)',
+    padding: 11,
+    gap: 4,
+  },
+  prereqTitle: {
+    color: '#fde68a',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  prereqTip: {
+    color: '#e5e7eb',
+    fontSize: 12,
+    lineHeight: 17,
   },
   rhythmHeader: {
     flexDirection: 'row',

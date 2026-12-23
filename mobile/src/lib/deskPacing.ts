@@ -25,12 +25,14 @@ export type DeskPacingPrefs = {
   rhythmKey: DeskRhythmKey
   sleepGuardEnabled: boolean
   sleepGuardHour: DeskSleepGuardHour
+  slipSentinelEnabled?: boolean
 }
 
 export const DEFAULT_DESK_PACING_PREFS: DeskPacingPrefs = {
   rhythmKey: 'standard',
   sleepGuardEnabled: true,
   sleepGuardHour: 22,
+  slipSentinelEnabled: true,
 }
 
 const PACING_STORAGE_KEY = 'edu.desk.pacingPrefs.v1'
@@ -140,6 +142,10 @@ export async function loadDeskPacingPrefs(): Promise<DeskPacingPrefs> {
           ? parsed.sleepGuardEnabled
           : DEFAULT_DESK_PACING_PREFS.sleepGuardEnabled,
       sleepGuardHour: validHour,
+      slipSentinelEnabled:
+        typeof parsed?.slipSentinelEnabled === 'boolean'
+          ? parsed.slipSentinelEnabled
+          : true,
     }
   } catch {
     return DEFAULT_DESK_PACING_PREFS
@@ -179,12 +185,15 @@ export function isDeskSessionVisuallyEqual(
     prev.sleep_guard_enabled !== next.sleep_guard_enabled ||
     prev.sleep_guard_hour !== next.sleep_guard_hour ||
     prev.sleep_guard_active !== next.sleep_guard_active ||
+    Boolean(prev.slip_sentinel_enabled ?? true) !== Boolean(next.slip_sentinel_enabled ?? true) ||
     prev.pair_code !== next.pair_code ||
     prev.camera_connected !== next.camera_connected ||
     prev.camera_client !== next.camera_client ||
     prevStale !== nextStale ||
     Boolean(prev.has_preview_frame) !== Boolean(next.has_preview_frame) ||
     (prev.preview_revision ?? 0) !== (next.preview_revision ?? 0) ||
+    Boolean(prev.has_sheet_frame) !== Boolean(next.has_sheet_frame) ||
+    (prev.sheet_revision ?? 0) !== (next.sheet_revision ?? 0) ||
     prev.paused !== next.paused ||
     prev.occluded !== next.occluded ||
     prev.ended !== next.ended ||
@@ -224,6 +233,8 @@ export function isDeskSessionVisuallyEqual(
     (pp.pending_invite?.kind ?? null) !== (np.pending_invite?.kind ?? null) ||
     (pp.pending_invite?.message ?? null) !== (np.pending_invite?.message ?? null) ||
     (pp.pending_invite?.created_at ?? null) !== (np.pending_invite?.created_at ?? null) ||
+    (pp.slip_alert?.id ?? null) !== (np.slip_alert?.id ?? null) ||
+    (pp.slip_alert?.message ?? null) !== (np.slip_alert?.message ?? null) ||
     JSON.stringify(pp.problem_extract ?? null) !== JSON.stringify(np.problem_extract ?? null) ||
     JSON.stringify(pp.hints_given ?? []) !== JSON.stringify(np.hints_given ?? [])
   ) {
