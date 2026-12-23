@@ -209,7 +209,7 @@ const DeskSheetMapModal = React.memo(function DeskSheetMapModal({
                         ]}
                       >
                         <Text style={styles.bboxTagText} numberOfLines={1}>
-                          {isDone ? '✓ ' : isParked ? '🔖 ' : ''}
+                          {isDone ? '✓ ' : isParked ? '🔖 ' : it.subject === '科学' ? '🔬 ' : ''}
                           {it.label}
                         </Text>
                       </View>

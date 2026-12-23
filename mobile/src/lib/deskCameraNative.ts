@@ -34,7 +34,7 @@ type NativeCameraModuleType = {
   setQrScanEnabled: (enabled: boolean) => void
   setPaused: (paused: boolean) => void
   resetDiffState: () => void
-  setCameraConfig: (config: { zoom?: number; rotation?: number }) => void
+  setCameraConfig: (config: { zoom?: number; rotation?: number; exposureBias?: number }) => void
   captureStillJpeg: (options: {
     deskew?: boolean
     maxEdge?: number
@@ -50,13 +50,15 @@ type NativeCameraModuleType = {
   saveBase64TempFile?: (b64: string, filename: string) => Promise<CapturedStillFile>
 }
 
+const isNativeDeskPlatform = Platform.OS === 'ios' || Platform.OS === 'android'
+
 const rawModule: NativeCameraModuleType | undefined =
-  Platform.OS === 'ios' ? NativeModules.EduDeskCameraModule : undefined
+  isNativeDeskPlatform ? NativeModules.EduDeskCameraModule : undefined
 
 const emitter = rawModule ? new NativeEventEmitter(rawModule as any) : null
 
 export const NativeDeskCameraView =
-  Platform.OS === 'ios' && rawModule
+  isNativeDeskPlatform && rawModule
     ? requireNativeComponent<ViewProps>('EduDeskCameraView')
     : null
 
@@ -108,9 +110,13 @@ export const deskCameraNative = {
     }
   },
 
-  setCameraConfig(zoom: number, rotation: number): void {
+  setCameraConfig(zoom: number, rotation: number, exposureBias?: number): void {
     try {
-      rawModule?.setCameraConfig({ zoom, rotation })
+      const payload: { zoom: number; rotation: number; exposureBias?: number } = { zoom, rotation }
+      if (typeof exposureBias === 'number' && Number.isFinite(exposureBias)) {
+        payload.exposureBias = exposureBias
+      }
+      rawModule?.setCameraConfig(payload)
     } catch {
       /* ignore */
     }

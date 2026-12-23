@@ -16,8 +16,15 @@ import {
 } from 'react-native'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import { SafeAreaView } from 'react-native-safe-area-context'
-import { api } from '../lib/api'
+import { api, DeskCameraExposure } from '../lib/api'
 import { useResponsive } from '../lib/responsive'
+import {
+  clearDeskDeviceRole,
+  DESK_EXPOSURE_BIAS,
+  DESK_EXPOSURE_LABELS,
+  nextDeskExposure,
+  normalizeDeskExposure,
+} from '../lib/deskDeviceRole'
 import {
   deskCameraNative,
   DeskNativeCameraEvent,
@@ -63,16 +70,21 @@ export default function DeskCameraScreen({ navigation }: any) {
   const [cameraReady, setCameraReady] = useState(false)
   const [zoom, setZoom] = useState<ZoomPreset>(1)
   const [rotation, setRotation] = useState<RotationDeg>(0)
+  const [exposure, setExposure] = useState<DeskCameraExposure>('standard')
   const [dimScreen, setDimScreen] = useState(false)
+  const [remoteLiveView, setRemoteLiveView] = useState(false)
   const [remotePaused, setRemotePaused] = useState(false)
   const [remoteEnded, setRemoteEnded] = useState(false)
   const [problemLabel, setProblemLabel] = useState('')
   const [cleanLocked, setCleanLocked] = useState(false)
   const [draftCount, setDraftCount] = useState(0)
-  const [statusText, setStatusText] = useState('对准 iPad 上的二维码自动配对，或输入 6 位码')
+  const [statusText, setStatusText] = useState('对准观测台二维码自动配对，或输入 6 位配对码')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [netDegraded, setNetDegraded] = useState(false)
+
+  const camClientKind = Platform.OS === 'android' ? 'android-app' : 'ios-app'
+  const defaultCamDeviceName = Platform.OS === 'android' ? 'Android 观察眼' : '灯杆观察眼'
 
   const mountedRef = useRef(true)
   const pairingRef = useRef(false)
@@ -83,13 +95,14 @@ export default function DeskCameraScreen({ navigation }: any) {
   const remoteEndedRef = useRef(false)
   const remoteProblemIdRef = useRef<string | null>(null)
   const handledCmdIdsRef = useRef<Set<string>>(new Set())
-  const lastRemoteSettingsKeyRef = useRef<string>('1:0:false')
+  const lastRemoteSettingsKeyRef = useRef<string>('1:0:false:standard:false')
   const captureInFlightRef = useRef(false)
+  const livePushInFlightRef = useRef(false)
   const statusPollInFlightRef = useRef(false)
   const lastCamEtagRef = useRef<string | null>(null)
   const consecutivePollErrorsRef = useRef(0)
   const lastIdleTickTsRef = useRef(0)
-  const appActiveRef = useRef(AppState.currentState === 'active')
+  const appActiveRef = useRef(AppState.currentState !== 'background')
   const lastReportedTelemetryRef = useRef<{
     batteryPct: number | null
     charging: boolean
@@ -118,22 +131,38 @@ export default function DeskCameraScreen({ navigation }: any) {
     remoteEndedRef.current = remoteEnded
   }, [remoteEnded])
 
-  const savePrefs = useCallback((nextZoom: ZoomPreset, nextRot: RotationDeg) => {
-    void AsyncStorage.setItem(
-      CAM_PREFS_KEY,
-      JSON.stringify({ zoom: nextZoom, rotation: nextRot })
-    ).catch(() => {})
-  }, [])
+  const savePrefs = useCallback(
+    (nextZoom: ZoomPreset, nextRot: RotationDeg, nextExp: DeskCameraExposure) => {
+      void AsyncStorage.setItem(
+        CAM_PREFS_KEY,
+        JSON.stringify({ zoom: nextZoom, rotation: nextRot, exposure: nextExp })
+      ).catch(() => {})
+    },
+    []
+  )
 
   const applyLocalCameraConfig = useCallback(
-    (nextZoom: ZoomPreset, nextRot: RotationDeg) => {
+    (nextZoom: ZoomPreset, nextRot: RotationDeg, nextExp: DeskCameraExposure = 'standard') => {
       setZoom(nextZoom)
       setRotation(nextRot)
-      deskCameraNative.setCameraConfig(nextZoom, nextRot)
-      savePrefs(nextZoom, nextRot)
+      setExposure(nextExp)
+      deskCameraNative.setCameraConfig(nextZoom, nextRot, DESK_EXPOSURE_BIAS[nextExp])
+      savePrefs(nextZoom, nextRot, nextExp)
     },
     [savePrefs]
   )
+
+  const handleSwitchBackToObservatory = useCallback(() => {
+    deskCameraNative.stopCamera()
+    deskCameraNative.setIdleTimerDisabled(false)
+    void clearDeskDeviceRole().finally(() => {
+      if (navigation.canGoBack()) {
+        navigation.goBack()
+      } else {
+        navigation.navigate('Login', { switchRole: true })
+      }
+    })
+  }, [navigation])
 
   const startNativeCamera = useCallback(async (withQrScan: boolean) => {
     if (!deskCameraNative.isSupported) return
@@ -151,7 +180,7 @@ export default function DeskCameraScreen({ navigation }: any) {
       const code = String(e?.code || e?.message || '')
       setError(
         code.includes('permission')
-          ? '请在 iPhone 系统设置中允许 EduMobile 使用后置摄像头'
+          ? '请在手机系统设置中允许本 App 使用后置摄像头'
           : `相机启动失败：${code || '请重试'}`
       )
     }
@@ -198,8 +227,14 @@ export default function DeskCameraScreen({ navigation }: any) {
     async (
       info: PairedInfo,
       problem: { problem_id?: string; label?: string; has_clean_frame?: boolean; draft_frame_count?: number } | null,
-      cameraSettings?: { zoom?: number; rotation?: number; dim_screen?: boolean },
-      readyMsg = '✓ 原生视觉管道已就绪（10fps 防发热 + 铅笔增锐 + Neural Engine）'
+      cameraSettings?: {
+        zoom?: number
+        rotation?: number
+        dim_screen?: boolean
+        exposure?: DeskCameraExposure
+        live_view?: boolean
+      },
+      readyMsg = '✓ 原生观察眼已就绪（低功耗帧差 + 铅笔增锐 + 实时流待命）'
     ) => {
       await AsyncStorage.setItem(CAM_SESSION_KEY, JSON.stringify(info)).catch(() => {})
       if (!mountedRef.current) return
@@ -218,9 +253,12 @@ export default function DeskCameraScreen({ navigation }: any) {
           cameraSettings.rotation === 270
             ? cameraSettings.rotation
             : 0
-        lastRemoteSettingsKeyRef.current = `${nz}:${nr}:${Boolean(cameraSettings.dim_screen)}`
-        applyLocalCameraConfig(nz, nr)
+        const ne = normalizeDeskExposure(cameraSettings.exposure)
+        const nlv = Boolean(cameraSettings.live_view)
+        lastRemoteSettingsKeyRef.current = `${nz}:${nr}:${Boolean(cameraSettings.dim_screen)}:${ne}:${nlv}`
+        applyLocalCameraConfig(nz, nr, ne)
         setDimScreen(Boolean(cameraSettings.dim_screen))
+        setRemoteLiveView(nlv)
       }
       remoteProblemIdRef.current = problem?.problem_id || null
       setProblemLabel(problem?.label || '')
@@ -243,9 +281,9 @@ export default function DeskCameraScreen({ navigation }: any) {
       setBusy(true)
       setError(null)
       try {
-        const res = await api.pairDeskCamera(clean, 'ios-app', {
+        const res = await api.pairDeskCamera(clean, camClientKind, {
           rememberDevice: rememberDeviceRef.current,
-          deviceName: '灯杆观察眼',
+          deviceName: defaultCamDeviceName,
         })
         if (!mountedRef.current) return
         if (res.trusted_device?.device_token) {
@@ -269,7 +307,7 @@ export default function DeskCameraScreen({ navigation }: any) {
         const msg = String(e?.message || '')
         setError(
           msg === 'invalid_or_expired_pair_code'
-            ? '配对码无效或已过期，请在 iPad 刷新'
+            ? '配对码无效或已过期，请在观测台刷新'
             : msg === 'too_many_pair_attempts'
               ? '尝试次数过多，请稍后再试'
               : msg || '配对失败'
@@ -279,7 +317,7 @@ export default function DeskCameraScreen({ navigation }: any) {
         if (mountedRef.current) setBusy(false)
       }
     },
-    [enterConnectedSession]
+    [camClientKind, defaultCamDeviceName, enterConnectedSession]
   )
 
   const handleBindCurrentCamera = useCallback(async () => {
@@ -288,7 +326,12 @@ export default function DeskCameraScreen({ navigation }: any) {
     setBusy(true)
     setError(null)
     try {
-      const res = await api.bindDeskTrustedCamera(info.sessionId, info.cameraToken, '灯杆观察眼')
+      const res = await api.bindDeskTrustedCamera(
+        info.sessionId,
+        info.cameraToken,
+        defaultCamDeviceName,
+        camClientKind
+      )
       if (!mountedRef.current) return
       const td: TrustedCameraInfo = {
         deviceId: res.trusted_device.device_id,
@@ -324,6 +367,7 @@ export default function DeskCameraScreen({ navigation }: any) {
   const stopAndEndSession = useCallback((message: string) => {
     void AsyncStorage.removeItem(CAM_SESSION_KEY).catch(() => {})
     setRemoteEnded(true)
+    setRemoteLiveView(false)
     setDimScreen(false)
     deskCameraNative.stopCamera()
     setStatusText(message)
@@ -535,9 +579,11 @@ export default function DeskCameraScreen({ navigation }: any) {
           const z: ZoomPreset = p.zoom === 1.5 || p.zoom === 2 ? p.zoom : 1
           const r: RotationDeg =
             p.rotation === 90 || p.rotation === 180 || p.rotation === 270 ? p.rotation : 0
+          const e = normalizeDeskExposure(p.exposure)
           setZoom(z)
           setRotation(r)
-          deskCameraNative.setCameraConfig(z, r)
+          setExposure(e)
+          deskCameraNative.setCameraConfig(z, r, DESK_EXPOSURE_BIAS[e])
         }
       } catch {
         /* ignore */
@@ -582,7 +628,10 @@ export default function DeskCameraScreen({ navigation }: any) {
       // 若已绑定固定灯杆机位，先尝试自动接入当前活跃会话，否则关摄像头进入灯杆待机（免爬梯扫码）
       if (mountedRef.current && trustedRef.current?.deviceToken) {
         try {
-          const autoRes = await api.autoConnectDeskCamera(trustedRef.current.deviceToken, 'ios-app')
+          const autoRes = await api.autoConnectDeskCamera(
+            trustedRef.current.deviceToken,
+            camClientKind
+          )
           if (!mountedRef.current) return
           if (!autoRes.waiting) {
             await enterConnectedSession(
@@ -676,7 +725,7 @@ export default function DeskCameraScreen({ navigation }: any) {
       if (trustedRef.current?.deviceToken !== tokenSnapshot) return
       inFlight = true
       try {
-        const res = await api.autoConnectDeskCamera(tokenSnapshot, 'ios-app')
+        const res = await api.autoConnectDeskCamera(tokenSnapshot, camClientKind)
         if (
           !mountedRef.current ||
           pairedRef.current ||
@@ -778,6 +827,72 @@ export default function DeskCameraScreen({ navigation }: any) {
     return () => sub.remove()
   }, [])
 
+  // 按需实时推流：仅在观测台开启 live_view 且未暂停/未执行高清抓拍时，每秒推一帧 720p 轻量图到 /dev/shm
+  useEffect(() => {
+    if (!paired || remoteEnded || remotePaused || !remoteLiveView || !cameraReady) return
+    if (!deskCameraNative.isSupported) return
+    let cancelled = false
+    let timerId: ReturnType<typeof setTimeout> | null = null
+
+    const pushOnce = async () => {
+      if (cancelled) return
+      const info = pairedRef.current
+      if (
+        info &&
+        appActiveRef.current &&
+        !remotePausedRef.current &&
+        !remoteEndedRef.current &&
+        !captureInFlightRef.current &&
+        !livePushInFlightRef.current
+      ) {
+        livePushInFlightRef.current = true
+        let tempUri: string | null = null
+        try {
+          if (deskCameraNative.supportsFileCapture()) {
+            const cap = await deskCameraNative.captureStillFile({
+              deskew: false,
+              maxEdge: 720,
+              quality: 0.56,
+            })
+            tempUri = cap.uri
+            if (!cancelled) {
+              await api.uploadDeskLiveFrameFile(info.sessionId, cap.uri, info.cameraToken)
+            }
+          } else {
+            const b64 = await deskCameraNative.captureStillJpeg({
+              deskew: false,
+              maxEdge: 720,
+              quality: 0.56,
+            })
+            if (!cancelled) {
+              await api.uploadDeskLiveFrame(info.sessionId, b64, info.cameraToken)
+            }
+          }
+        } catch (err: any) {
+          if (err?.status === 401 && !cancelled) {
+            cancelled = true
+            stopAndEndSession('伴学会话已结束，摄像头已自动关闭')
+            return
+          }
+        } finally {
+          deskCameraNative.cleanupTempFile(tempUri)
+          livePushInFlightRef.current = false
+        }
+      }
+      if (!cancelled) {
+        timerId = setTimeout(() => {
+          void pushOnce()
+        }, 950)
+      }
+    }
+
+    void pushOnce()
+    return () => {
+      cancelled = true
+      if (timerId) clearTimeout(timerId)
+    }
+  }, [paired, remoteEnded, remotePaused, remoteLiveView, cameraReady, stopAndEndSession])
+
   // 自适应状态同步：ETag/304 零字节空转 + 做题态 1.5s 更快拾取远程快门 + 暂停态 4s 省电防发热
   useEffect(() => {
     lastCamEtagRef.current = null
@@ -828,14 +943,17 @@ export default function DeskCameraScreen({ navigation }: any) {
         setRemotePaused(st.paused)
         if (st.camera_settings) {
           const cs = st.camera_settings
-          const nextKey = `${cs.zoom}:${cs.rotation}:${Boolean(cs.dim_screen)}`
+          const ne = normalizeDeskExposure(cs.exposure)
+          const nlv = Boolean(cs.live_view)
+          const nextKey = `${cs.zoom}:${cs.rotation}:${Boolean(cs.dim_screen)}:${ne}:${nlv}`
           if (nextKey !== lastRemoteSettingsKeyRef.current) {
             lastRemoteSettingsKeyRef.current = nextKey
             const nz: ZoomPreset = cs.zoom === 1.5 || cs.zoom === 2 ? cs.zoom : 1
             const nr: RotationDeg =
               cs.rotation === 90 || cs.rotation === 180 || cs.rotation === 270 ? cs.rotation : 0
-            applyLocalCameraConfig(nz, nr)
+            applyLocalCameraConfig(nz, nr, ne)
             setDimScreen(Boolean(cs.dim_screen))
+            setRemoteLiveView(nlv)
           }
         }
         const pid = st.problem?.problem_id || null
@@ -901,7 +1019,12 @@ export default function DeskCameraScreen({ navigation }: any) {
 
   const cycleRotation = () => {
     const next = (((rotation + 90) % 360) as RotationDeg)
-    applyLocalCameraConfig(zoom, next)
+    applyLocalCameraConfig(zoom, next, exposure)
+  }
+
+  const cycleExposure = () => {
+    const next = nextDeskExposure(exposure)
+    applyLocalCameraConfig(zoom, rotation, next)
   }
 
   return (
@@ -960,6 +1083,9 @@ export default function DeskCameraScreen({ navigation }: any) {
             <Pressable onPress={() => void clearTrustedCameraAndScan()} style={styles.backBtn}>
               <Text style={styles.backText}>解除本机绑定</Text>
             </Pressable>
+            <Pressable onPress={handleSwitchBackToObservatory} style={styles.backBtn}>
+              <Text style={styles.backText}>📱 切回观测台</Text>
+            </Pressable>
           </View>
         </View>
         )
@@ -969,10 +1095,10 @@ export default function DeskCameraScreen({ navigation }: any) {
           style={styles.pairWrap}
         >
           <View style={styles.topBar}>
-            <Pressable onPress={() => navigation.goBack()} style={styles.backBtn}>
-              <Text style={styles.backText}>← 返回</Text>
+            <Pressable onPress={handleSwitchBackToObservatory} style={styles.backBtn}>
+              <Text style={styles.backText}>📱 切为观测台</Text>
             </Pressable>
-            <Text style={styles.topTitle}>📷 下一笔 · 原生观察眼</Text>
+            <Text style={styles.topTitle}>📷 下一笔 · 摄像头模式</Text>
             <View style={{ width: 56 }} />
           </View>
 
@@ -1126,7 +1252,7 @@ export default function DeskCameraScreen({ navigation }: any) {
                 {([1, 1.5, 2] as ZoomPreset[]).map((z) => (
                   <Pressable
                     key={z}
-                    onPress={() => applyLocalCameraConfig(z, rotation)}
+                    onPress={() => applyLocalCameraConfig(z, rotation, exposure)}
                     style={[styles.zoomBtn, zoom === z && styles.zoomBtnActive]}
                   >
                     <Text style={[styles.zoomBtnText, zoom === z && styles.zoomBtnTextActive]}>
@@ -1138,11 +1264,22 @@ export default function DeskCameraScreen({ navigation }: any) {
               <Pressable onPress={cycleRotation} style={styles.smallChip}>
                 <Text style={styles.smallChipText}>🔄 {rotation}°</Text>
               </Pressable>
+              <Pressable onPress={cycleExposure} style={styles.smallChip}>
+                <Text style={styles.smallChipText}>{DESK_EXPOSURE_LABELS[exposure]}</Text>
+              </Pressable>
+              {remoteLiveView && (
+                <View style={styles.smallChip}>
+                  <Text style={styles.smallChipText}>● 实时流推送中</Text>
+                </View>
+              )}
               {!trustedCamera && (
                 <Pressable onPress={() => void handleBindCurrentCamera()} style={styles.smallChip}>
                   <Text style={styles.smallChipText}>📌 设为固定机位</Text>
                 </Pressable>
               )}
+              <Pressable onPress={handleSwitchBackToObservatory} style={styles.smallChip}>
+                <Text style={styles.smallChipText}>📱 切回观测台</Text>
+              </Pressable>
             </View>
 
             {error && <Text style={styles.errText}>{error}</Text>}

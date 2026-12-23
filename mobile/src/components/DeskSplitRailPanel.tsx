@@ -8,8 +8,19 @@ import {
   Text,
   View,
 } from 'react-native'
-import type { DeskProblemState, DeskRegion, DeskSessionState } from '../lib/api'
+import type {
+  DeskCameraSettings,
+  DeskProblemState,
+  DeskRegion,
+  DeskSessionState,
+} from '../lib/api'
+import {
+  DESK_EXPOSURE_LABELS,
+  nextDeskExposure,
+  normalizeDeskExposure,
+} from '../lib/deskDeviceRole'
 import { isValidBbox } from '../lib/deskPacing'
+import DeskLiveCameraView from './DeskLiveCameraView'
 import MathText from './MathText'
 
 export type RailTabKey = 'clean' | 'draft' | 'preview' | 'extract'
@@ -18,6 +29,7 @@ export type RailFocusBox = { x1: number; y1: number; x2: number; y2: number }
 type Props = {
   problem: DeskProblemState
   session: DeskSessionState
+  authToken?: string | null
   railTab: RailTabKey
   cleanImgSource?: ImageSourcePropType
   draftImgSource?: ImageSourcePropType
@@ -42,8 +54,9 @@ type Props = {
   onCropCleanProblem: () => void
   onRequestFocusedHint: (box: RailFocusBox) => void
   onCapturePreview: () => void
+  onCaptureClean?: () => void
   onUpdateCameraSettings: (
-    patch: { zoom?: 1 | 1.5 | 2; rotation?: 0 | 90 | 180 | 270; dim_screen?: boolean },
+    patch: Partial<DeskCameraSettings>,
     triggerPreview?: boolean
   ) => void
 }
@@ -55,6 +68,7 @@ type Props = {
 const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
   problem,
   session,
+  authToken = null,
   railTab,
   cleanImgSource,
   draftImgSource,
@@ -73,8 +87,11 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
   onCropCleanProblem,
   onRequestFocusedHint,
   onCapturePreview,
+  onCaptureClean,
   onUpdateCameraSettings,
 }: Props) {
+  const exposure = normalizeDeskExposure(session.camera_settings?.exposure)
+  const liveViewOn = Boolean(session.camera_settings?.live_view)
   const [cleanImgSize, setCleanImgSize] = useState({ width: 0, height: 0 })
   const [draftImgSize, setDraftImgSize] = useState({ width: 0, height: 0 })
   const [cleanNaturalSize, setCleanNaturalSize] = useState({ width: 0, height: 0 })
@@ -411,17 +428,38 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
       )}
 
       <View style={[styles.railPane, railTab !== 'preview' && styles.hiddenPane]}>
-        {previewImgSource ? (
+        {session.camera_connected && !session.paused ? (
+          <DeskLiveCameraView
+            sessionId={session.session_id}
+            authToken={authToken}
+            cameraConnected={session.camera_connected}
+            paused={session.paused}
+            cameraSettings={session.camera_settings}
+            remoteShutterBusy={remoteShutterBusy}
+            compact
+            onToggleLiveView={(enabled) => onUpdateCameraSettings({ live_view: enabled }, false)}
+            onUpdateCameraSettings={onUpdateCameraSettings}
+            onCaptureClean={onCaptureClean}
+            onOpenLightbox={onOpenLightbox}
+          />
+        ) : null}
+        {!liveViewOn && !session.paused && previewImgSource ? (
           <View style={styles.railImageBox}>
             <Image source={previewImgSource} style={styles.railImage} resizeMode="contain" />
           </View>
-        ) : (
+        ) : session.paused ? (
           <View style={styles.railEmptyBox}>
             <Text style={styles.mutedSmall}>
-              点下方「🔭 看一眼取景」实时检查头顶 iPhone 画面构图（零 AI 费用）。
+              会话已暂停，已清空临时画面；点「继续写」后即可恢复实时画面与取景校准。
             </Text>
           </View>
-        )}
+        ) : !session.camera_connected ? (
+          <View style={styles.railEmptyBox}>
+            <Text style={styles.mutedSmall}>
+              连接观察眼或独立摄像头后，此处可直接查看实时画面与构图校准（零 AI 费用）。
+            </Text>
+          </View>
+        ) : null}
       </View>
 
       <View style={[styles.extractDrawer, railTab !== 'extract' && styles.hiddenPane]}>
@@ -480,6 +518,14 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
             </Pressable>
             <Pressable
               onPress={() =>
+                onUpdateCameraSettings({ exposure: nextDeskExposure(exposure) }, !liveViewOn)
+              }
+              style={styles.outlineChip}
+            >
+              <Text style={styles.outlineChipText}>{DESK_EXPOSURE_LABELS[exposure]}</Text>
+            </Pressable>
+            <Pressable
+              onPress={() =>
                 onUpdateCameraSettings(
                   { dim_screen: !session.camera_settings?.dim_screen },
                   false
@@ -488,7 +534,7 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
               style={styles.outlineChip}
             >
               <Text style={styles.outlineChipText}>
-                {session.camera_settings?.dim_screen ? '☀️ 亮起手机屏' : '🌙 熄暗手机屏'}
+                {session.camera_settings?.dim_screen ? '☀️ 亮起采集屏' : '🌙 熄暗采集屏'}
               </Text>
             </Pressable>
           </View>

@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import {
   View,
   Text,
@@ -14,13 +14,40 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 import { useAuth } from '../lib/auth'
 import { colors } from '../lib/theme'
 import { useResponsive } from '../lib/responsive'
+import {
+  loadDeskDeviceRole,
+  saveDeskDeviceRole,
+} from '../lib/deskDeviceRole'
 
-export default function LoginScreen({ navigation }: any) {
+export default function LoginScreen({ navigation, route }: any) {
   const { login } = useAuth()
   const { hPadding, maxContent } = useResponsive()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
+  const [savedRole, setSavedRole] = useState<'observatory' | 'camera' | null>(null)
+
+  const skipAutoCam = Boolean(route?.params?.switchRole)
+
+  useEffect(() => {
+    let active = true
+    void loadDeskDeviceRole().then((role) => {
+      if (!active) return
+      setSavedRole(role)
+      if (role === 'camera' && !skipAutoCam) {
+        navigation.navigate('DeskCamera')
+      }
+    })
+    return () => {
+      active = false
+    }
+  }, [navigation, skipAutoCam])
+
+  async function enterCameraRole() {
+    await saveDeskDeviceRole('camera')
+    setSavedRole('camera')
+    navigation.navigate('DeskCamera')
+  }
 
   async function submit() {
     if (!username.trim() || !password) {
@@ -29,6 +56,7 @@ export default function LoginScreen({ navigation }: any) {
     }
     setBusy(true)
     try {
+      await saveDeskDeviceRole('observatory')
       await login(username.trim().toLowerCase(), password)
     } catch (e: any) {
       const msg = String(e.message || e)
@@ -64,8 +92,26 @@ export default function LoginScreen({ navigation }: any) {
       >
         <ScrollView contentContainerStyle={[styles.scroll, { paddingHorizontal: hPadding }]}>
           <View style={[styles.card, maxContent ? { maxWidth: 480, alignSelf: 'center', width: '100%' } : null]}>
-            <Text style={styles.title}>学习系统</Text>
-            <Text style={styles.subtitle}>学生 / 家长 登录</Text>
+            <Text style={styles.title}>下一笔 · 学习系统</Text>
+            <Text style={styles.subtitle}>同一个安装包，自由指定本机角色（支持 Android / iPhone / iPad）</Text>
+
+            <View style={styles.roleSwitchRow}>
+              <View style={[styles.roleCard, styles.roleCardActive]}>
+                <Text style={styles.roleTitle}>📱 我是观测台</Text>
+                <Text style={styles.roleDesc}>登录查看实时画面与启发引导</Text>
+              </View>
+              <Pressable
+                onPress={() => void enterCameraRole()}
+                style={({ pressed }) => [
+                  styles.roleCard,
+                  savedRole === 'camera' && styles.roleCardCamHint,
+                  pressed && { opacity: 0.8 },
+                ]}
+              >
+                <Text style={styles.roleTitleCam}>📷 设为摄像头</Text>
+                <Text style={styles.roleDesc}>免登录 · 扫码即连观测台</Text>
+              </Pressable>
+            </View>
 
             <View style={styles.field}>
               <Text style={styles.label}>用户名</Text>
@@ -113,11 +159,11 @@ export default function LoginScreen({ navigation }: any) {
             </Pressable>
 
             <Pressable
-              onPress={() => navigation.navigate('DeskCamera')}
+              onPress={() => void enterCameraRole()}
               style={styles.deskCamBtn}
             >
               <Text style={styles.deskCamBtnText}>
-                📷 仅开启「下一笔」iPhone 俯拍观察眼（免登录）
+                📷 将本机指定为「下一笔」摄像头观察眼（免登录，支持 Android / iPhone）
               </Text>
             </Pressable>
           </View>
@@ -151,11 +197,48 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   subtitle: {
-    fontSize: 14,
+    fontSize: 13,
     color: colors.slate500,
     textAlign: 'center',
     marginTop: 6,
-    marginBottom: 24,
+    marginBottom: 16,
+  },
+  roleSwitchRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginBottom: 18,
+  },
+  roleCard: {
+    flex: 1,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    backgroundColor: '#f8fafc',
+    padding: 10,
+    gap: 4,
+  },
+  roleCardActive: {
+    borderColor: colors.brand,
+    backgroundColor: '#ecfdf5',
+  },
+  roleCardCamHint: {
+    borderColor: '#0f766e',
+    backgroundColor: '#f0fdfa',
+  },
+  roleTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.brand,
+  },
+  roleTitleCam: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#0f5132',
+  },
+  roleDesc: {
+    fontSize: 11,
+    color: colors.slate500,
+    lineHeight: 15,
   },
   field: { marginBottom: 16 },
   label: {

@@ -161,7 +161,7 @@ async function refreshSettings(): Promise<void> {
 }
 
 type SessionStartOpts = {
-  platform: 'ios'
+  platform: 'ios' | 'android' | 'web'
   version: string
   device_model?: string
 }

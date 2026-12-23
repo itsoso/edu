@@ -881,7 +881,13 @@ def test_remote_camera_calibration_settings_and_ephemeral_preview_frame(client, 
     )
     assert cfg_resp.status_code == 200
     st_body = cfg_resp.get_json()
-    assert st_body["camera_settings"] == {"zoom": 1.5, "rotation": 180, "dim_screen": True}
+    assert st_body["camera_settings"] == {
+        "zoom": 1.5,
+        "rotation": 180,
+        "dim_screen": True,
+        "exposure": "standard",
+        "live_view": False,
+    }
     assert st_body["pending_camera_cmd"]["action"] == "capture_preview"
 
     # 2. iPhone 相机在 camera-status 中读到新参数与 capture_preview 指令
@@ -889,7 +895,13 @@ def test_remote_camera_calibration_settings_and_ephemeral_preview_frame(client, 
         f"/api/desk/sessions/{sid}/camera-status",
         headers={"X-Desk-Camera-Token": cam_token},
     ).get_json()
-    assert cam_st["camera_settings"] == {"zoom": 1.5, "rotation": 180, "dim_screen": True}
+    assert cam_st["camera_settings"] == {
+        "zoom": 1.5,
+        "rotation": 180,
+        "dim_screen": True,
+        "exposure": "standard",
+        "live_view": False,
+    }
     assert cam_st["pending_command"]["action"] == "capture_preview"
 
     # 3. iPhone 上传纯内存取景预览帧 -> 清除 pending_command，学生可读、家长 403

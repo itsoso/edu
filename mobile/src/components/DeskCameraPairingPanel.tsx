@@ -1,10 +1,17 @@
-import React from 'react'
+import React, { useState } from 'react'
 import { Image, ImageSourcePropType, Pressable, StyleSheet, Text, View } from 'react-native'
 import type {
+  DeskCameraSettings,
   DeskConfig,
   DeskSessionState,
   DeskTrustedCameraItem,
 } from '../lib/api'
+import { API_BASE_URL } from '../lib/config'
+import {
+  DESK_EXPOSURE_LABELS,
+  nextDeskExposure,
+  normalizeDeskExposure,
+} from '../lib/deskDeviceRole'
 import QrCodeSvg from './QrCodeSvg'
 
 type Props = {
@@ -18,7 +25,7 @@ type Props = {
   onOpenSession: () => void
   onCapturePreview: () => void
   onUpdateCameraSettings: (
-    patch: { zoom?: 1 | 1.5 | 2; rotation?: 0 | 90 | 180 | 270; dim_screen?: boolean },
+    patch: Partial<DeskCameraSettings>,
     triggerPreview?: boolean
   ) => void
   onRefreshPairCode: () => void
@@ -26,7 +33,7 @@ type Props = {
 }
 
 /**
- * 右侧「iPhone 观察眼配对与远程机位校准」面板（从 DeskScreen 拆出并 React.memo 隔离渲染）。
+ * 右侧「观察眼配对与远程机位校准」面板（支持 Android / iPhone 双手机与独立 USB/RTSP 硬件摄像头）。
  */
 const DeskCameraPairingPanel = React.memo(function DeskCameraPairingPanel({
   isTablet,
@@ -42,6 +49,9 @@ const DeskCameraPairingPanel = React.memo(function DeskCameraPairingPanel({
   onRefreshPairCode,
   onRevokeTrustedCamera,
 }: Props) {
+  const [showHwGuide, setShowHwGuide] = useState(false)
+  const exposure = normalizeDeskExposure(session?.camera_settings?.exposure)
+  const liveViewOn = Boolean(session?.camera_settings?.live_view)
   const telemetry = session?.camera_telemetry
   const lowBat =
     telemetry &&
@@ -50,34 +60,48 @@ const DeskCameraPairingPanel = React.memo(function DeskCameraPairingPanel({
     !telemetry.charging
   const hotThermal =
     telemetry && (telemetry.thermal === 'serious' || telemetry.thermal === 'critical')
+  const sq = (v: string) => `'${v.replace(/'/g, "'\\''")}'`
+  const hwCmd = `python3 backend/desk_cam_bridge.py --server ${sq(API_BASE_URL)} --source usb:0 --code ${sq(session?.pair_code || '<6位配对码>')}`
 
   return (
     <View style={[styles.sidePanel, isTablet && { flex: 2 }]}>
-      <Text style={styles.eyebrow}>iPhone 观察眼配对</Text>
+      <Text style={styles.eyebrow}>观察眼配对（手机 / 硬件摄像头）</Text>
 
       {!session || session.ended ? (
         <View style={{ gap: 12 }}>
           <Text style={styles.heroDesc}>
-            开启双机会话后生成一次性二维码。在 iPhone 打开 EduMobile →「📷 下一笔观察眼」对准一扫即连，原生 Vision 10fps 防发热。
+            开启会话后生成一次性配对码。另一台 Android / iPhone 打开本 App 选「📷 设为摄像头」免登录一扫即连，或直接接入 USB / RTSP 硬件摄像头。
           </Text>
           <Pressable onPress={onOpenSession} style={styles.secondaryBtn}>
-            <Text style={styles.secondaryBtnText}>生成 iPhone 配对码</Text>
+            <Text style={styles.secondaryBtnText}>生成摄像头配对码</Text>
           </Pressable>
         </View>
       ) : session.camera_connected ? (
         <View style={styles.calibBox}>
           <View style={styles.calibHeader}>
-            <Text style={styles.calibOkTitle}>✓ iPhone 俯拍已就绪</Text>
-            <Pressable
-              disabled={remoteShutterBusy}
-              onPress={onCapturePreview}
-              style={[styles.primarySmallBtn, remoteShutterBusy && { opacity: 0.5 }]}
-            >
-              <Text style={styles.primarySmallBtnText}>🔭 看一眼取景</Text>
-            </Pressable>
+            <Text style={styles.calibOkTitle}>
+              ✓ 观察眼已就绪 ({session.camera_client || 'cam'})
+            </Text>
+            <View style={styles.zoomRow}>
+              <Pressable
+                onPress={() => onUpdateCameraSettings({ live_view: !liveViewOn }, false)}
+                style={[styles.primarySmallBtn, liveViewOn && styles.liveActiveBtn]}
+              >
+                <Text style={styles.primarySmallBtnText}>
+                  {liveViewOn ? '🌿 关闭实时流' : '📺 开启实时画面'}
+                </Text>
+              </Pressable>
+              <Pressable
+                disabled={remoteShutterBusy}
+                onPress={onCapturePreview}
+                style={[styles.outlineChip, remoteShutterBusy && { opacity: 0.5 }]}
+              >
+                <Text style={styles.outlineChipText}>🔭 看一眼取景</Text>
+              </Pressable>
+            </View>
           </View>
           <Text style={styles.mutedSmall}>
-            手机挂在灯杆屏幕朝天花板，直接在 iPad 远程看取景、调硬件变焦与旋转（零 AI 费用）。
+            摄像头俯拍纸面，可在观测台直接看实时画面、调变焦/旋转与大路灯抗反光曝光（零 AI 费用）。
           </Text>
 
           {telemetry && (lowBat || hotThermal || typeof telemetry.battery_pct === 'number') && (
@@ -110,7 +134,7 @@ const DeskCameraPairingPanel = React.memo(function DeskCameraPairingPanel({
                 return (
                   <Pressable
                     key={z}
-                    onPress={() => onUpdateCameraSettings({ zoom: z }, true)}
+                    onPress={() => onUpdateCameraSettings({ zoom: z }, !liveViewOn)}
                     style={[styles.zoomChip, active && styles.zoomChipActive]}
                   >
                     <Text style={[styles.zoomChipText, active && styles.zoomChipTextActive]}>
@@ -119,13 +143,21 @@ const DeskCameraPairingPanel = React.memo(function DeskCameraPairingPanel({
                   </Pressable>
                 )
               })}
+              <Pressable
+                onPress={() =>
+                  onUpdateCameraSettings({ exposure: nextDeskExposure(exposure) }, !liveViewOn)
+                }
+                style={styles.outlineChip}
+              >
+                <Text style={styles.outlineChipText}>{DESK_EXPOSURE_LABELS[exposure]}</Text>
+              </Pressable>
             </View>
             <View style={styles.zoomRow}>
               <Pressable
                 onPress={() => {
                   const cur = session.camera_settings?.rotation ?? 0
                   const next = (((cur + 90) % 360) as 0 | 90 | 180 | 270)
-                  onUpdateCameraSettings({ rotation: next }, true)
+                  onUpdateCameraSettings({ rotation: next }, !liveViewOn)
                 }}
                 style={styles.outlineChip}
               >
@@ -143,7 +175,7 @@ const DeskCameraPairingPanel = React.memo(function DeskCameraPairingPanel({
                 style={styles.outlineChip}
               >
                 <Text style={styles.outlineChipText}>
-                  {session.camera_settings?.dim_screen ? '☀️ 亮起手机屏' : '🌙 熄暗手机屏'}
+                  {session.camera_settings?.dim_screen ? '☀️ 亮起采集屏' : '🌙 熄暗采集屏'}
                 </Text>
               </Pressable>
             </View>
@@ -157,12 +189,35 @@ const DeskCameraPairingPanel = React.memo(function DeskCameraPairingPanel({
         <View style={styles.qrBlock}>
           {pairUrl ? <QrCodeSvg value={pairUrl} size={146} /> : null}
           <View style={styles.codeCard}>
-            <Text style={styles.mutedSmall}>iPhone 原生观察眼扫码或输入 6 位码</Text>
+            <Text style={styles.mutedSmall}>
+              另一台手机（Android / iPhone）扫码或输入 6 位码
+            </Text>
             <Text style={styles.bigPairCode}>{session.pair_code || '------'}</Text>
           </View>
-          <Pressable onPress={onRefreshPairCode} style={styles.outlineChip}>
-            <Text style={styles.outlineChipText}>刷新配对码</Text>
-          </Pressable>
+          <View style={styles.zoomRow}>
+            <Pressable onPress={onRefreshPairCode} style={styles.outlineChip}>
+              <Text style={styles.outlineChipText}>刷新配对码</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setShowHwGuide((v) => !v)}
+              style={styles.outlineChip}
+            >
+              <Text style={styles.outlineChipText}>
+                {showHwGuide ? '收起硬件摄像头指令' : '🔌 接 USB/RTSP 摄像头'}
+              </Text>
+            </Pressable>
+          </View>
+          {showHwGuide && (
+            <View style={styles.hwBox}>
+              <Text style={styles.hwTitle}>独立硬件摄像头（USB 4K AF / RTSP）接入命令</Text>
+              <Text style={styles.hwDesc}>
+                在书房电脑 / 树莓派运行下方命令（支持 --source rtsp://...），配对后自动记住机位，以后每晚免扫码：
+              </Text>
+              <Text selectable style={styles.hwCode}>
+                {hwCmd}
+              </Text>
+            </View>
+          )}
         </View>
       )}
 
@@ -239,6 +294,26 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   primarySmallBtnText: { color: '#11392e', fontSize: 12, fontWeight: '700' },
+  liveActiveBtn: { backgroundColor: '#a7f3d0' },
+  hwBox: {
+    width: '100%',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#29574b',
+    backgroundColor: '#0b1e1a',
+    padding: 10,
+    gap: 6,
+  },
+  hwTitle: { color: '#bce8d3', fontSize: 12, fontWeight: '700' },
+  hwDesc: { color: '#84ac9c', fontSize: 11, lineHeight: 16 },
+  hwCode: {
+    color: '#daf1ce',
+    fontSize: 11,
+    backgroundColor: '#06120f',
+    padding: 8,
+    borderRadius: 8,
+    fontFamily: 'Courier',
+  },
   mutedSmall: { color: '#8db2a2', fontSize: 12 },
   telemetryRow: {
     flexDirection: 'row',

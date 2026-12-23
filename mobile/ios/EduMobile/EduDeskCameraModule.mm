@@ -38,7 +38,9 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
 - (void)setQrScanEnabled:(BOOL)enabled;
 - (void)setPaused:(BOOL)paused;
 - (void)resetDiffState;
-- (void)applyZoom:(CGFloat)zoom rotationDeg:(NSInteger)rotationDeg;
+- (void)applyZoom:(CGFloat)zoom
+      rotationDeg:(NSInteger)rotationDeg
+     exposureBias:(NSNumber *_Nullable)exposureBias;
 - (void)captureStillWithDeskew:(BOOL)deskew
                        maxEdge:(CGFloat)maxEdge
                        quality:(CGFloat)quality
@@ -139,6 +141,7 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
   std::atomic<bool> _visionBusy;
   NSInteger _rotationDeg;
   CGFloat _requestedZoom;
+  float _requestedExposureBias;
 
   // _visionQueue-exclusive state (zero ObjC NSNumber allocations per tick)
   NSTimeInterval _lastSampleTs;
@@ -198,6 +201,7 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
     _darkenedBlockTs = [NSMutableDictionary dictionary];
     _eraseHistory = [NSMutableDictionary dictionary];
     _requestedZoom = 1.0;
+    _requestedExposureBias = -0.25f;
     _rotationDeg = 0;
     _atomicQrScan.store(false);
     _atomicPaused.store(false);
@@ -333,11 +337,11 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
     if ([_videoDevice isExposureModeSupported:AVCaptureExposureModeContinuousAutoExposure]) {
       _videoDevice.exposureMode = AVCaptureExposureModeContinuousAutoExposure;
     }
-    // 大路灯强照明下纸面高光易冲淡 2B 铅笔细字，轻度压暗 -0.25 EV（严格钳制在硬件支持范围）
+    // 大路灯强照明下纸面高光易冲淡 2B 铅笔细字，默认 -0.25 EV，支持观测台三档远程曝光调节
     float minBias = _videoDevice.minExposureTargetBias;
     float maxBias = _videoDevice.maxExposureTargetBias;
     if (minBias < maxBias) {
-      float targetBias = fmaxf(minBias, fminf(maxBias, -0.25f));
+      float targetBias = fmaxf(minBias, fminf(maxBias, _requestedExposureBias));
       [_videoDevice setExposureTargetBias:targetBias completionHandler:nil];
     }
     [_videoDevice unlockForConfiguration];
@@ -595,12 +599,34 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
   [self scheduleResetDiffState];
 }
 
-- (void)applyZoom:(CGFloat)zoom rotationDeg:(NSInteger)rotationDeg {
+- (void)applyExposureBiasOnQueue:(float)bias {
+  _requestedExposureBias = fmaxf(-1.5f, fminf(1.5f, bias));
+  if (!_videoDevice) return;
+  float minBias = _videoDevice.minExposureTargetBias;
+  float maxBias = _videoDevice.maxExposureTargetBias;
+  if (minBias >= maxBias) return;
+  float clamped = fmaxf(minBias, fminf(maxBias, _requestedExposureBias));
+  NSError *err = nil;
+  if ([_videoDevice lockForConfiguration:&err]) {
+    [_videoDevice setExposureTargetBias:clamped completionHandler:nil];
+    [_videoDevice unlockForConfiguration];
+  }
+}
+
+- (void)applyZoom:(CGFloat)zoom
+      rotationDeg:(NSInteger)rotationDeg
+     exposureBias:(NSNumber *_Nullable)exposureBias {
   NSInteger norm = ((rotationDeg % 360) + 360) % 360;
   dispatch_async(_sessionQueue, ^{
-    BOOL changed = (fabs(zoom - self->_requestedZoom) > 0.01) || (norm != self->_rotationDeg);
+    BOOL exposureChanged =
+        (exposureBias != nil) && (fabsf([exposureBias floatValue] - self->_requestedExposureBias) > 0.02f);
+    BOOL changed =
+        (fabs(zoom - self->_requestedZoom) > 0.01) || (norm != self->_rotationDeg) || exposureChanged;
     self->_rotationDeg = norm;
     [self applyZoomOnQueue:zoom];
+    if (exposureBias != nil) {
+      [self applyExposureBiasOnQueue:[exposureBias floatValue]];
+    }
     if (changed) {
       [self scheduleResetDiffState];
     }
@@ -1278,7 +1304,11 @@ RCT_EXPORT_METHOD(resetDiffState) {
 RCT_EXPORT_METHOD(setCameraConfig:(NSDictionary *)config) {
   CGFloat zoom = config[@"zoom"] ? [config[@"zoom"] doubleValue] : 1.0;
   NSInteger rotation = config[@"rotation"] ? [config[@"rotation"] integerValue] : 0;
-  [[EduDeskCameraCoordinator shared] applyZoom:zoom rotationDeg:rotation];
+  NSNumber *exposureBias =
+      [config[@"exposureBias"] isKindOfClass:[NSNumber class]] ? config[@"exposureBias"] : nil;
+  [[EduDeskCameraCoordinator shared] applyZoom:zoom
+                                   rotationDeg:rotation
+                                  exposureBias:exposureBias];
 }
 
 RCT_EXPORT_METHOD(captureStillJpeg:(NSDictionary *)options

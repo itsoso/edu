@@ -218,11 +218,19 @@ class DeskSession:
     camera_last_seen: float = 0.0
     camera_client: str = ""
     camera_settings: dict[str, Any] = field(
-        default_factory=lambda: {"zoom": 1, "rotation": 0, "dim_screen": False}
+        default_factory=lambda: {
+            "zoom": 1,
+            "rotation": 0,
+            "dim_screen": False,
+            "exposure": "standard",
+            "live_view": False,
+        }
     )
     camera_telemetry: dict[str, Any] | None = None
     has_preview_frame: bool = False
     preview_revision: int = 0
+    has_live_frame: bool = False
+    live_revision: int = 0
     has_sheet_frame: bool = False
     sheet_revision: int = 0
     sheet_items: list[dict[str, Any]] = field(default_factory=list)
@@ -257,6 +265,8 @@ class DeskSession:
             "camera_telemetry": dict(self.camera_telemetry) if self.camera_telemetry else None,
             "has_preview_frame": self.has_preview_frame,
             "preview_revision": self.preview_revision,
+            "has_live_frame": self.has_live_frame,
+            "live_revision": self.live_revision,
             "has_sheet_frame": self.has_sheet_frame,
             "sheet_revision": self.sheet_revision,
             "sheet_items": list(self.sheet_items),
@@ -377,10 +387,19 @@ class DeskSession:
             "camera_connected": self.camera_connected,
             "camera_client": self.camera_client,
             "camera_last_seen_age_sec": last_seen_age,
-            "camera_settings": dict(self.camera_settings),
+            "camera_settings": {
+                "zoom": 1,
+                "rotation": 0,
+                "dim_screen": False,
+                "exposure": "standard",
+                "live_view": False,
+                **dict(self.camera_settings or {}),
+            },
             "camera_telemetry": dict(self.camera_telemetry) if self.camera_telemetry else None,
             "has_preview_frame": self.has_preview_frame,
             "preview_revision": self.preview_revision,
+            "has_live_frame": bool(self.has_live_frame and not self.paused and not self.ended),
+            "live_revision": self.live_revision,
             "has_sheet_frame": self.has_sheet_frame,
             "sheet_revision": self.sheet_revision,
             "sheet_items": list(self.sheet_items),
@@ -822,6 +841,14 @@ class DeskSessionStore:
                 s.camera_token = None
                 s.camera_connected = False
                 s.pending_camera_cmd = None
+                s.has_live_frame = False
+                cfg = dict(s.camera_settings or {})
+                cfg["live_view"] = False
+                s.camera_settings = cfg
+                conn.execute(
+                    "DELETE FROM desk_frames WHERE session_id = ? AND kind = 'live'",
+                    (s.session_id,),
+                )
                 s.updated_at = now_ts
                 self._save(conn, s, "camera_revoked")
 
@@ -878,15 +905,24 @@ class DeskSessionStore:
         zoom: Any = None,
         rotation: Any = None,
         dim_screen: Any = None,
+        exposure: Any = None,
+        live_view: Any = None,
         trigger_preview: bool = False,
     ) -> DeskSession | None:
-        """从 iPad 远程调整头顶 iPhone 变焦/旋转/防发热罩, 可选顺手拍一张零成本取景预览."""
+        """从观测台远程调整摄像头变焦/旋转/防发热罩/曝光/实时预览开关, 可选顺手拍一张零成本取景预览."""
         now_ts = _now()
         with self._tx(write=True) as conn:
             s = self._load(conn, session_id)
             if not s or s.owner_user_id != owner_user_id or s.ended:
                 return None
-            cfg = dict(s.camera_settings or {"zoom": 1, "rotation": 0, "dim_screen": False})
+            cfg = {
+                "zoom": 1,
+                "rotation": 0,
+                "dim_screen": False,
+                "exposure": "standard",
+                "live_view": False,
+                **dict(s.camera_settings or {}),
+            }
             if zoom is not None:
                 try:
                     z = float(zoom)
@@ -901,6 +937,19 @@ class DeskSessionStore:
                 cfg["rotation"] = rot if rot in (0, 90, 180, 270) else 0
             if dim_screen is not None:
                 cfg["dim_screen"] = bool(dim_screen)
+            if exposure is not None:
+                exp = str(exposure).strip()
+                if exp in ("anti_glare", "standard", "bright"):
+                    cfg["exposure"] = exp
+            if live_view is not None:
+                lv = bool(live_view)
+                cfg["live_view"] = lv
+                if not lv:
+                    conn.execute(
+                        "DELETE FROM desk_frames WHERE session_id = ? AND kind = 'live'",
+                        (session_id,),
+                    )
+                    s.has_live_frame = False
             s.camera_settings = cfg
             if trigger_preview and not s.paused:
                 s.pending_camera_cmd = {
@@ -911,6 +960,63 @@ class DeskSessionStore:
             s.updated_at = now_ts
             self._save(conn, s, "camera_settings_updated")
             return s
+
+    def set_live_frame(self, session: DeskSession | str, image_bytes: bytes) -> int | None:
+        """保存单槽纯内存实时预览帧 (/dev/shm, 循环覆盖绝不落盘; 仅首次上线时递增 state_version 避免轮询风暴)."""
+        if not image_bytes or len(image_bytes) > 2 * 1024 * 1024:
+            return None
+        now_ts = _now()
+        sid = self._sid(session)
+        with self._tx(write=True) as conn:
+            s = self._load(conn, sid)
+            if not s or s.ended or s.paused:
+                return None
+            conn.execute("DELETE FROM desk_frames WHERE session_id = ? AND kind = 'live'", (sid,))
+            conn.execute(
+                "INSERT INTO desk_frames (session_id, problem_id, kind, seq, data) VALUES (?, '__live__', 'live', 1, ?)",
+                (sid, sqlite3.Binary(image_bytes)),
+            )
+            was_live = s.has_live_frame
+            was_connected = s.camera_connected
+            s.has_live_frame = True
+            s.live_revision += 1
+            s.camera_connected = True
+            s.camera_last_seen = now_ts
+            s.updated_at = now_ts
+            self._save(conn, s, "live_frame_started" if (not was_live or not was_connected) else None)
+            return s.live_revision
+
+    def get_live_frame_meta(self, session_id: str, owner_user_id: int) -> dict[str, Any] | None:
+        """极轻量只读查询实时画面修订号（供手机观测台零闪烁按需拉帧，绝不触发主屏重渲染）."""
+        with self._tx(write=False) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id:
+                return None
+            cfg = dict(s.camera_settings or {})
+            active = bool(s.has_live_frame and not s.paused and not s.ended)
+            return {
+                "has_live_frame": active,
+                "live_revision": int(s.live_revision) if active else 0,
+                "live_view": bool(cfg.get("live_view", False) and not s.paused and not s.ended),
+                "camera_connected": bool(s.camera_connected),
+                "paused": bool(s.paused),
+                "ended": bool(s.ended),
+            }
+
+    def get_live_frame_with_revision(
+        self, session_id: str, owner_user_id: int
+    ) -> tuple[int, bytes | None, bool]:
+        """读取当前实时帧及修订号；暂停/结束/无权限一律返回 (0, None, False)."""
+        with self._tx(write=False) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended or s.paused:
+                return 0, None, False
+            live_view_on = bool((s.camera_settings or {}).get("live_view", False))
+            row = conn.execute(
+                "SELECT data FROM desk_frames WHERE session_id = ? AND kind = 'live' ORDER BY seq DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            return int(s.live_revision), (bytes(row["data"]) if row else None), live_view_on
 
     def set_preview_frame(self, session: DeskSession | str, image_bytes: bytes) -> int | None:
         """保存单张纯内存取景校准图 (/dev/shm, 不触发任何模型调用, 开题/暂停/结束即清)."""
@@ -1088,6 +1194,10 @@ class DeskSessionStore:
         s.camera_token = None
         s.pending_camera_cmd = None
         s.has_preview_frame = False
+        s.has_live_frame = False
+        cfg = dict(s.camera_settings or {})
+        cfg["live_view"] = False
+        s.camera_settings = cfg
         s.has_sheet_frame = False
         s.sheet_items = []
         s.pair_code = ""
@@ -1127,7 +1237,7 @@ class DeskSessionStore:
             s = self._load(conn, session_id)
             if not s or s.owner_user_id != owner_user_id or s.ended:
                 return None
-            conn.execute("DELETE FROM desk_frames WHERE session_id = ? AND kind != 'sheet'", (session_id,))
+            conn.execute("DELETE FROM desk_frames WHERE session_id = ? AND kind NOT IN ('sheet', 'live')", (session_id,))
             s.has_preview_frame = False
             s.problem_seq += 1
             chosen_preset = preset if preset in PRESET_MINUTES else "standard"
@@ -1189,10 +1299,14 @@ class DeskSessionStore:
             s.paused = bool(paused)
             if s.paused:
                 conn.execute(
-                    "DELETE FROM desk_frames WHERE session_id = ? AND kind IN ('draft', 'preview')",
+                    "DELETE FROM desk_frames WHERE session_id = ? AND kind IN ('draft', 'preview', 'live')",
                     (session_id,),
                 )
                 s.has_preview_frame = False
+                s.has_live_frame = False
+                cfg = dict(s.camera_settings or {})
+                cfg["live_view"] = False
+                s.camera_settings = cfg
             if s.problem:
                 if s.paused:
                     s.problem.draft_frame_count = 0
@@ -1784,7 +1898,7 @@ class DeskSessionStore:
                 "redo_mode": p.redo_mode,
                 "max_hints": p.max_hints,
             }
-            conn.execute("DELETE FROM desk_frames WHERE session_id = ? AND kind != 'sheet'", (session_id,))
+            conn.execute("DELETE FROM desk_frames WHERE session_id = ? AND kind NOT IN ('sheet', 'live')", (session_id,))
             p.wipe_ephemeral()
             s.problem = None
             s.paused = False

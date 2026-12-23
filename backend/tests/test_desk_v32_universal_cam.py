@@ -1,0 +1,275 @@
+"""Build 32 tests: real-time live-frame channel, MJPEG stream, exposure settings, Science drills,
+and standalone hardware camera edge bridge (desk_cam_bridge.py)."""
+from __future__ import annotations
+
+import json
+import os
+from io import BytesIO
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+
+from desk_cam_bridge import DeskCameraBridgeClient, DeskFrameProcessor
+from routes.desk import _infer_stuck_reason
+
+
+def _make_jpeg(color: tuple[int, int, int] = (240, 240, 240), size: tuple[int, int] = (320, 240)) -> bytes:
+    img = Image.new("RGB", size, color)
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=80)
+    return buf.getvalue()
+
+
+def test_live_frame_channel_meta_etag_and_privacy_wipes(client, helpers):
+    student = helpers.register_student(client, username="live_kid")
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    pair = client.post("/api/desk/pair", json={"code": sess["pair_code"], "client": "android-app"}).get_json()
+    cam_token = pair["camera_token"]
+
+    # Default live_view is False, exposure is standard
+    assert pair["camera_settings"]["live_view"] is False
+    assert pair["camera_settings"]["exposure"] == "standard"
+
+    # Toggle live_view on + anti_glare exposure
+    r_cfg = client.post(
+        f"/api/desk/sessions/{sid}/camera-settings",
+        json={"live_view": True, "exposure": "anti_glare", "zoom": 1.5},
+    )
+    assert r_cfg.status_code == 200
+    body = r_cfg.get_json()
+    assert body["camera_settings"]["live_view"] is True
+    assert body["camera_settings"]["exposure"] == "anti_glare"
+
+    # Invalid exposure value is ignored safely
+    r_bad = client.post(
+        f"/api/desk/sessions/{sid}/camera-settings",
+        json={"exposure": "super_overdrive"},
+    )
+    assert r_bad.get_json()["camera_settings"]["exposure"] == "anti_glare"
+
+    # Before first frame -> meta says has_live_frame=False, GET image returns 404
+    meta0 = client.get(f"/api/desk/sessions/{sid}/live-frame?meta=1")
+    assert meta0.status_code == 200
+    assert meta0.get_json()["has_live_frame"] is False
+    assert meta0.get_json()["live_view"] is True
+    assert client.get(f"/api/desk/sessions/{sid}/live-frame").status_code == 404
+
+    # Camera uploads live frame #1 -> state_version bumps once, subsequent frames do NOT spam state_version
+    sv_before = client.get(f"/api/desk/sessions/{sid}").get_json()["state_version"]
+    jpg1 = _make_jpeg((220, 230, 225))
+    up1 = client.post(
+        f"/api/desk/sessions/{sid}/live-frame",
+        data={"file": (BytesIO(jpg1), "live.jpg")},
+        content_type="multipart/form-data",
+        headers={"X-Desk-Camera-Token": cam_token},
+    )
+    assert up1.status_code == 200
+    assert up1.get_json()["live_revision"] == 1
+    sv_after1 = client.get(f"/api/desk/sessions/{sid}").get_json()["state_version"]
+    assert sv_after1 == sv_before + 1
+
+    jpg2 = _make_jpeg((200, 210, 205))
+    up2 = client.post(
+        f"/api/desk/sessions/{sid}/live-frame",
+        data={"file": (BytesIO(jpg2), "live.jpg")},
+        content_type="multipart/form-data",
+        headers={"X-Desk-Camera-Token": cam_token},
+    )
+    assert up2.status_code == 200
+    assert up2.get_json()["live_revision"] == 2
+    sv_after2 = client.get(f"/api/desk/sessions/{sid}").get_json()["state_version"]
+    assert sv_after2 == sv_after1  # zero SSE/ETag churn on subsequent frames!
+
+    # Lightweight meta + ETag 304 on live-frame
+    meta2 = client.get(f"/api/desk/sessions/{sid}/live-frame?meta=1").get_json()
+    assert meta2["has_live_frame"] is True
+    assert meta2["live_revision"] == 2
+
+    img_resp = client.get(f"/api/desk/sessions/{sid}/live-frame")
+    assert img_resp.status_code == 200
+    assert img_resp.data == jpg2
+    assert img_resp.headers["X-Desk-Live-Revision"] == "2"
+    etag = img_resp.headers["ETag"]
+    assert client.get(f"/api/desk/sessions/{sid}/live-frame", headers={"If-None-Match": etag}).status_code == 304
+
+    # Turning off live_view immediately wipes live frame from /dev/shm
+    client.post(f"/api/desk/sessions/{sid}/camera-settings", json={"live_view": False})
+    assert client.get(f"/api/desk/sessions/{sid}/live-frame").status_code == 404
+    assert client.get(f"/api/desk/sessions/{sid}/live-frame?meta=1").get_json()["has_live_frame"] is False
+
+    # Re-enable live_view and upload again, then verify pause wipes live frame AND blocks further uploads
+    client.post(f"/api/desk/sessions/{sid}/camera-settings", json={"live_view": True})
+    assert client.post(
+        f"/api/desk/sessions/{sid}/live-frame",
+        data={"file": (BytesIO(jpg1), "live.jpg")},
+        content_type="multipart/form-data",
+        headers={"X-Desk-Camera-Token": cam_token},
+    ).status_code == 200
+    client.post(f"/api/desk/sessions/{sid}/pause", json={"paused": True})
+    assert client.get(f"/api/desk/sessions/{sid}/live-frame").status_code == 404
+    assert client.post(
+        f"/api/desk/sessions/{sid}/live-frame",
+        data={"file": (BytesIO(jpg1), "live.jpg")},
+        content_type="multipart/form-data",
+        headers={"X-Desk-Camera-Token": cam_token},
+    ).status_code == 409
+
+    # Parent is strictly blocked from live-frame & live-stream (403 student_only)
+    client.post("/api/auth/logout")
+    helpers.register_parent(client, username="live_parent", join_code=student["join_code"])
+    assert client.get(f"/api/desk/sessions/{sid}/live-frame").status_code == 403
+    assert client.get(f"/api/desk/sessions/{sid}/live-frame?meta=1").status_code == 403
+    assert client.get(f"/api/desk/sessions/{sid}/live-stream").status_code == 403
+
+
+def test_live_stream_mjpeg_emits_frame_and_terminates_cleanly(client, helpers):
+    helpers.register_student(client, username="mjpeg_kid")
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    pair = client.post("/api/desk/pair", json={"code": sess["pair_code"]}).get_json()
+    cam_token = pair["camera_token"]
+
+    jpg = _make_jpeg((190, 220, 210))
+    # Upload frame while live_view=False: stream emits frame then exits cleanly once it sees live_view is False
+    # Actually set live_view=True, upload frame, then verify first chunk from generator
+    client.post(f"/api/desk/sessions/{sid}/camera-settings", json={"live_view": True})
+    client.post(
+        f"/api/desk/sessions/{sid}/live-frame",
+        data={"file": (BytesIO(jpg), "live.jpg")},
+        content_type="multipart/form-data",
+        headers={"X-Desk-Camera-Token": cam_token},
+    )
+    resp = client.get(f"/api/desk/sessions/{sid}/live-stream", buffered=False)
+    assert resp.status_code == 200
+    assert "multipart/x-mixed-replace" in resp.content_type
+    first_chunk = next(resp.response)
+    assert b"--frame\r\n" in first_chunk
+    assert b"Content-Type: image/jpeg" in first_chunk
+    assert jpg in first_chunk
+    resp.close()
+
+    # Paused session returns 409 immediately
+    client.post(f"/api/desk/sessions/{sid}/pause", json={"paused": True})
+    assert client.get(f"/api/desk/sessions/{sid}/live-stream").status_code == 409
+
+
+def test_science_stuck_reason_and_weekend_drill_fallback(client, helpers, monkeypatch):
+    assert _infer_stuck_reason("", "受力分析漏了摩擦力", "浮力计算", []) == "aux_line"
+    assert _infer_stuck_reason("", "单位cm³没换算成m³", "密度", []) == "algebra_slip"
+    assert _infer_stuck_reason("", "过量反应后滤渣成分漏讨论", "酸碱盐", []) == "case_split"
+    assert _infer_stuck_reason("", "没看清图像坐标轴", "电路图像", []) == "read_miss"
+
+    helpers.register_student(client, username="sci_drill_kid")
+    # Force fallback path (unconfigured solver) to verify Zhejiang Science drill templates
+    from desk_models import get_desk_solver
+
+    solver = get_desk_solver()
+    monkeypatch.setattr(solver, "configured", lambda: False)
+
+    resp = client.post(
+        "/api/desk/weekend-drill",
+        json={"subject": "科学", "count": 2, "focus_reason": "aux_line"},
+    )
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data["subject"] == "科学"
+    assert len(data["drills"]) == 2
+    assert all(d["subject"] == "科学" for d in data["drills"])
+
+
+def test_hardware_camera_bridge_processor_and_client(client, helpers, tmp_path: Path):
+    # 1. Test DeskFrameProcessor: rotation, zoom, exposure, settled stroke & occlusion & repeated erase
+    proc = DeskFrameProcessor(motion_threshold=5.0, settle_sec=2.0, occlusion_ratio=0.4)
+    base_img = Image.new("RGB", (400, 300), (245, 245, 245))
+    rot_img = proc.apply_camera_settings(base_img, zoom=2.0, rotation=90, exposure="anti_glare", max_edge=300)
+    assert rot_img.size == (150, 200)  # 400x300 -> rotated 300x400 -> 2x zoom 150x200
+
+    # Motion state machine: initial frame -> stroke -> 2.1s stillness -> settled_stroke
+    r0 = proc.analyze_motion(base_img, now_ts=10.0)
+    assert r0.events == [] and not r0.settled_stroke
+
+    stroke_img = base_img.copy()
+    draw = ImageDraw.Draw(stroke_img)
+    draw.rectangle((40, 40, 120, 120), fill=(30, 30, 30))
+    r1 = proc.analyze_motion(stroke_img, now_ts=11.0)
+    assert "new_stroke" in r1.events
+    assert not r1.settled_stroke
+
+    r2 = proc.analyze_motion(stroke_img, now_ts=13.2)
+    assert r2.settled_stroke is True
+
+    # Big hand occlusion (>40% dark)
+    occluded_img = Image.new("RGB", (400, 300), (20, 20, 20))
+    r_occ = proc.analyze_motion(occluded_img, now_ts=15.0)
+    assert r_occ.hand_occluded is True
+    assert "hand_occluded" in r_occ.events
+
+    # Repeated erase on same cell (>=4 hits within 45s)
+    proc.reset_motion()
+    proc.analyze_motion(base_img, now_ts=100.0)
+    got_repeat = False
+    for i in range(6):
+        cur = stroke_img if i % 2 == 0 else base_img
+        res = proc.analyze_motion(cur, now_ts=101.0 + i * 2.0)
+        if "repeated_erase" in res.events:
+            got_repeat = True
+    assert got_repeat is True
+
+    # 2. Test DeskCameraBridgeClient against real Flask test client (zero network mocks!)
+    helpers.register_student(client, username="bridge_kid")
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+
+    def _flask_http(method: str, url: str, *, headers=None, body=None, timeout=12.0):
+        path = url.replace("http://test.local", "")
+        rv = client.open(path, method=method, headers=headers or {}, data=body)
+        return rv.status_code, {k.lower(): v for k, v in rv.headers.items()}, rv.data
+
+    state_file = tmp_path / "bridge_state.json"
+    bridge = DeskCameraBridgeClient(
+        "http://test.local",
+        device_name="书桌4K高拍仪",
+        client_kind="usb-bridge",
+        state_path=state_file,
+        http_request=_flask_http,
+    )
+    assert bridge.pair_with_code(sess["pair_code"], remember_device=True) is True
+    assert bridge.session_id == sid
+    assert state_file.is_file()
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved["device_token"] == bridge.device_token
+    if os.name == "posix":
+        assert (state_file.stat().st_mode & 0o777) == 0o600
+
+    # Live view is off initially -> push_live_frame_if_enabled does NOT push
+    assert bridge.push_live_frame_if_enabled(base_img) is None
+
+    # Observatory enables live_view + issues capture_preview command
+    client.post(
+        f"/api/desk/sessions/{sid}/camera-settings",
+        json={"live_view": True, "exposure": "bright", "trigger_preview": True},
+    )
+    cmd = bridge.poll_status()
+    assert cmd is not None and cmd["action"] == "capture_preview"
+    assert bridge.camera_settings["live_view"] is True
+    assert bridge.camera_settings["exposure"] == "bright"
+
+    # Bridge executes command & pushes live frame -> Observatory can fetch both!
+    assert bridge.execute_command(cmd, base_img) is True
+    assert client.get(f"/api/desk/sessions/{sid}/preview-frame").status_code == 200
+    jpg_live = bridge.push_live_frame_if_enabled(base_img)
+    assert jpg_live is not None and len(jpg_live) > 100
+    assert client.get(f"/api/desk/sessions/{sid}/live-frame").status_code == 200
+
+    # Next poll acks command cleanly (no duplicate execution)
+    assert bridge.poll_status() is None
+
+    # New instance loads saved trusted device_token and auto-connects without pair_code!
+    bridge2 = DeskCameraBridgeClient(
+        "http://test.local",
+        state_path=state_file,
+        http_request=_flask_http,
+    )
+    assert bridge2.auto_connect() is True
+    assert bridge2.session_id == sid

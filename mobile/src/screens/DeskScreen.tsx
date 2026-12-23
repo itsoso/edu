@@ -20,6 +20,7 @@ import { launchCamera } from 'react-native-image-picker'
 import {
   api,
   authedImageSource,
+  DeskCameraSettings,
   DeskConfig,
   DeskEveningPacing,
   DeskEveningPlan,
@@ -56,6 +57,12 @@ import { API_BASE_URL } from '../lib/config'
 import { useAuth } from '../lib/auth'
 import { useResponsive } from '../lib/responsive'
 import { deskCameraNative } from '../lib/deskCameraNative'
+import {
+  DESK_EXPOSURE_LABELS,
+  nextDeskExposure,
+  normalizeDeskExposure,
+  saveDeskDeviceRole,
+} from '../lib/deskDeviceRole'
 import { exportPrintableWorksheetPdf } from '../lib/deskWorksheetExport'
 import {
   DEFAULT_DESK_VOICE_PREFS,
@@ -72,6 +79,7 @@ import DeskEveningPlanCard from '../components/DeskEveningPlanCard'
 import DeskFinishSummaryCard from '../components/DeskFinishSummaryCard'
 import DeskFirstStepDrillModal from '../components/DeskFirstStepDrillModal'
 import DeskHistorySection from '../components/DeskHistorySection'
+import DeskLiveCameraView from '../components/DeskLiveCameraView'
 import DeskLiveStatusStrip from '../components/DeskLiveStatusStrip'
 import DeskMicroBoardCard from '../components/DeskMicroBoardCard'
 import DeskParentWeeklyCard from '../components/DeskParentWeeklyCard'
@@ -244,11 +252,7 @@ export default function DeskScreen({ navigation, route }: any) {
   const hintLoadingRef = useRef(false)
   hintLoadingRef.current = hintLoading
   const handleVoiceCommandRef = useRef<(cmd: ParsedVoiceCommand) => void>(() => {})
-  const confirmedSettingsRef = useRef<{
-    zoom: 1 | 1.5 | 2
-    rotation: 0 | 90 | 180 | 270
-    dim_screen: boolean
-  } | null>(null)
+  const confirmedSettingsRef = useRef<DeskCameraSettings | null>(null)
   const confirmedPausedRef = useRef<boolean>(false)
   const pacingPrefsRef = useRef({
     rhythmKey: DEFAULT_DESK_PACING_PREFS.rhythmKey as DeskRhythmKey,
@@ -1639,17 +1643,23 @@ export default function DeskScreen({ navigation, route }: any) {
 
   const handleUpdateCameraSettings = useCallback(
     async (
-      patch: { zoom?: 1 | 1.5 | 2; rotation?: 0 | 90 | 180 | 270; dim_screen?: boolean },
+      patch: Partial<DeskCameraSettings>,
       triggerPreview = false
     ) => {
       const cur = sessionRef.current
       if (!cur?.session_id) return
       const sid = cur.session_id
-      const fallbackSettings = confirmedSettingsRef.current ??
-        cur.camera_settings ?? { zoom: 1 as const, rotation: 0 as const, dim_screen: false }
+      const fallbackSettings: DeskCameraSettings = confirmedSettingsRef.current ??
+        cur.camera_settings ?? {
+          zoom: 1 as const,
+          rotation: 0 as const,
+          dim_screen: false,
+          exposure: 'standard' as const,
+          live_view: false,
+        }
       const seq = ++settingsSeqRef.current
       setError(null)
-      // 0ms 乐观更新：点击变焦/旋转/熄屏立刻切换视觉状态，无需苦等跨境往返
+      // 0ms 乐观更新：点击变焦/旋转/曝光/实时画面/熄屏立刻切换视觉状态，无需苦等跨境往返
       optimisticInFlightRef.current += 1
       setSession((prev) =>
         prev && prev.session_id === sid
@@ -1677,7 +1687,7 @@ export default function DeskScreen({ navigation, route }: any) {
         if (triggerPreview) {
           fastPollUntilRef.current = Date.now() + 6000
           triggerPollNowRef.current?.()
-          showToastNotice('已调整头顶 iPhone 构图，约 2 秒后刷新取景图…', 2800)
+          showToastNotice('已调整摄像头构图，约 2 秒后刷新取景图…', 2800)
         }
       } catch (e: any) {
         if (seq === settingsSeqRef.current) {
@@ -1883,14 +1893,20 @@ export default function DeskScreen({ navigation, route }: any) {
     void handleOpenSession()
   }, [handleOpenSession])
   const handleUpdateCameraSettingsVoid = useCallback(
-    (
-      patch: { zoom?: 1 | 1.5 | 2; rotation?: 0 | 90 | 180 | 270; dim_screen?: boolean },
-      triggerPreview?: boolean
-    ) => {
+    (patch: Partial<DeskCameraSettings>, triggerPreview?: boolean) => {
       void handleUpdateCameraSettings(patch, triggerPreview)
     },
     [handleUpdateCameraSettings]
   )
+  const handleToggleLiveView = useCallback(
+    (enabled: boolean) => {
+      void handleUpdateCameraSettings({ live_view: enabled }, false)
+    },
+    [handleUpdateCameraSettings]
+  )
+  const handleScanSheetVoid = useCallback(() => {
+    void handleScanSheet()
+  }, [handleScanSheet])
   const handleRevokeTrustedCameraVoid = useCallback(
     (id: number) => {
       void handleRevokeTrustedCamera(id)
@@ -2480,6 +2496,17 @@ export default function DeskScreen({ navigation, route }: any) {
         </View>
 
         <View style={styles.headerRight}>
+          {!problem && (
+            <Pressable
+              onPress={() => {
+                void saveDeskDeviceRole('camera')
+                navigation.navigate('DeskCamera')
+              }}
+              style={({ pressed }) => [styles.outlineChip, pressed && styles.btnPressed]}
+            >
+              <Text style={styles.outlineChipText}>📷 切为摄像头</Text>
+            </Pressable>
+          )}
           {netDegraded && (
             <View style={[styles.statusPill, styles.statusPillWarn]}>
               <Text style={styles.statusPillText}>📡 网络波动，自动重连中…</Text>
@@ -2571,9 +2598,24 @@ export default function DeskScreen({ navigation, route }: any) {
           </View>
         )}
 
-        {/* 场景 A: 尚未开题 -> 上一题收笔小结 + 昨晚 2 分钟微复盘 + 今晚编排 + 开题表单 */}
+        {/* 场景 A: 尚未开题 -> 实时画面窗（已连摄像头时）+ 收笔小结 + 昨晚微复盘 + 今晚编排 + 开题表单 */}
         {!problem && (
           <View style={{ gap: 16 }}>
+            {session && !session.ended && session.camera_connected && (
+              <DeskLiveCameraView
+                sessionId={session.session_id}
+                authToken={authToken}
+                cameraConnected={session.camera_connected}
+                paused={session.paused}
+                cameraSettings={session.camera_settings}
+                remoteShutterBusy={remoteShutterBusy}
+                onToggleLiveView={handleToggleLiveView}
+                onUpdateCameraSettings={handleUpdateCameraSettingsVoid}
+                onCaptureClean={triggerCaptureCleanFromStrip}
+                onScanSheet={handleScanSheetVoid}
+                onOpenLightbox={openLightboxSource}
+              />
+            )}
             {lastFinishSummary && (
               <DeskFinishSummaryCard
                 summary={lastFinishSummary}
@@ -2772,6 +2814,26 @@ export default function DeskScreen({ navigation, route }: any) {
                 </Pressable>
               </View>
             </View>
+
+            {/* 手机优先立式观测台：实时摄像头画面窗（一键在实时画面与🌿专注隐屏间切换） */}
+            {!(isWideSplit && showSplitRail) &&
+              session &&
+              !session.ended &&
+              session.camera_connected && (
+                <DeskLiveCameraView
+                  sessionId={session.session_id}
+                  authToken={authToken}
+                  cameraConnected={session.camera_connected}
+                  paused={session.paused}
+                  cameraSettings={session.camera_settings}
+                  remoteShutterBusy={remoteShutterBusy}
+                  compact
+                  onToggleLiveView={handleToggleLiveView}
+                  onUpdateCameraSettings={handleUpdateCameraSettingsVoid}
+                  onCaptureClean={triggerCaptureCleanFromStrip}
+                  onOpenLightbox={openLightboxSource}
+                />
+              )}
 
             {/* 实时答题管道态势条 + 关键画面缩略图（竖屏/单栏时常驻显示原题与最新草稿，轻点全屏放大） */}
             <DeskLiveStatusStrip
@@ -3447,6 +3509,20 @@ export default function DeskScreen({ navigation, route }: any) {
                         </Text>
                       </Pressable>
                       <Pressable
+                        onPress={() => {
+                          const curExp = normalizeDeskExposure(session.camera_settings?.exposure)
+                          void handleUpdateCameraSettings(
+                            { exposure: nextDeskExposure(curExp) },
+                            !session.camera_settings?.live_view
+                          )
+                        }}
+                        style={styles.outlineChip}
+                      >
+                        <Text style={styles.outlineChipText}>
+                          {DESK_EXPOSURE_LABELS[normalizeDeskExposure(session.camera_settings?.exposure)]}
+                        </Text>
+                      </Pressable>
+                      <Pressable
                         onPress={() =>
                           void handleUpdateCameraSettings(
                             { dim_screen: !session.camera_settings?.dim_screen },
@@ -3456,7 +3532,7 @@ export default function DeskScreen({ navigation, route }: any) {
                         style={styles.outlineChip}
                       >
                         <Text style={styles.outlineChipText}>
-                          {session.camera_settings?.dim_screen ? '☀️ 亮屏' : '🌙 熄暗手机屏'}
+                          {session.camera_settings?.dim_screen ? '☀️ 亮屏' : '🌙 熄暗采集屏'}
                         </Text>
                       </Pressable>
                     </View>
@@ -3486,6 +3562,7 @@ export default function DeskScreen({ navigation, route }: any) {
               <DeskSplitRailPanel
                 problem={problem}
                 session={session}
+                authToken={authToken}
                 railTab={railTab}
                 cleanImgSource={cleanImgSource}
                 draftImgSource={draftImgSource}
@@ -3504,6 +3581,7 @@ export default function DeskScreen({ navigation, route }: any) {
                 onCropCleanProblem={() => void handleCropCleanProblem()}
                 onRequestFocusedHint={(box) => void handleRequestHint({ focusRegion: box })}
                 onCapturePreview={handleCapturePreviewFromPanel}
+                onCaptureClean={triggerCaptureCleanFromStrip}
                 onUpdateCameraSettings={handleUpdateCameraSettingsVoid}
               />
             )}

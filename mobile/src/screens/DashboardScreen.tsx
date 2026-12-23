@@ -19,7 +19,9 @@ import {
   DashboardSummary,
   DailyTip,
   AgentSuggestion,
+  DeskEveningPacing,
 } from '../lib/api'
+import { saveDeskDeviceRole } from '../lib/deskDeviceRole'
 import { useAuth } from '../lib/auth'
 import { signals } from '../lib/signals'
 import { colors } from '../lib/theme'
@@ -99,6 +101,8 @@ export default function DashboardScreen() {
 
   // 本周笔记
   const [suggestion, setSuggestion] = useState<AgentSuggestion | null>(null)
+  const [deskPacing, setDeskPacing] = useState<DeskEveningPacing | null>(null)
+  const [deskReviewPending, setDeskReviewPending] = useState<number>(0)
 
   const [weekNote, setWeekNote] = useState('')
   const [weekNoteLoaded, setWeekNoteLoaded] = useState(false)
@@ -140,7 +144,7 @@ export default function DashboardScreen() {
     loadTasks()
   }, [loadTasks, isParent])
 
-  // 加载今日 Tutor 建议
+  // 加载今日 Tutor 建议 + 下一笔伴学概览
   useEffect(() => {
     if (isParent) return
     let cancelled = false
@@ -151,6 +155,24 @@ export default function DashboardScreen() {
         if (r.exists && r.suggestion) setSuggestion(r.suggestion)
       })
       .catch(() => {})
+    if (typeof api.getDeskEveningPlan === 'function') {
+      api
+        .getDeskEveningPlan()
+        .then((res) => {
+          if (!cancelled && res?.pacing) setDeskPacing(res.pacing)
+        })
+        .catch(() => {})
+    }
+    if (typeof api.getDeskYesterdayReview === 'function') {
+      api
+        .getDeskYesterdayReview(2, 3)
+        .then((rev) => {
+          if (!cancelled && typeof rev?.total_pending === 'number') {
+            setDeskReviewPending(rev.total_pending)
+          }
+        })
+        .catch(() => {})
+    }
     return () => {
       cancelled = true
     }
@@ -330,6 +352,47 @@ export default function DashboardScreen() {
               第 {week} 周 · 周{'一二三四五六日'[dow - 1]}
             </Text>
           </Text>
+        </View>
+
+        {/* 下一笔 · 今晚数理伴学首屏入口（支持本机当观测台或一键切换为摄像头） */}
+        <View style={styles.deskLaunchCard}>
+          <View style={styles.deskLaunchTop}>
+            <View style={{ flex: 1, gap: 4 }}>
+              <Text style={styles.deskLaunchEyebrow}>🖋️ 下一笔 · 实时数理智能家教</Text>
+              <Text style={styles.deskLaunchTitle}>
+                {deskPacing && deskPacing.total_count > 0
+                  ? deskPacing.remaining_count === 0
+                    ? '今晚作业清单已收笔 🌙'
+                    : `预计 ${deskPacing.projected_finish_time} 收笔 · 剩 ${deskPacing.remaining_count} 项`
+                  : deskReviewPending > 0
+                    ? `昨晚有 ${deskReviewPending} 道题待 2 分钟微复盘`
+                    : '接摄像头或另一台手机，不给答案只启发下一步'}
+              </Text>
+              <Text style={styles.deskLaunchSub}>
+                支持单手机 + 硬件摄像头、双手机（Android/iPhone）或 iPad 分屏
+              </Text>
+            </View>
+          </View>
+          <View style={styles.deskLaunchBtns}>
+            <Pressable
+              onPress={() => {
+                void saveDeskDeviceRole('observatory')
+                navigation.navigate('Desk')
+              }}
+              style={({ pressed }) => [styles.deskPrimaryBtn, pressed && { opacity: 0.82 }]}
+            >
+              <Text style={styles.deskPrimaryBtnText}>📱 进入观测台 →</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                void saveDeskDeviceRole('camera')
+                navigation.navigate('DeskCamera')
+              }}
+              style={({ pressed }) => [styles.deskCamSwitchBtn, pressed && { opacity: 0.82 }]}
+            >
+              <Text style={styles.deskCamSwitchBtnText}>📷 切为摄像头</Text>
+            </Pressable>
+          </View>
         </View>
 
         {/* P7 Guardian — 异常监控提示 */}
@@ -838,6 +901,69 @@ const styles = StyleSheet.create({
   title: { fontSize: 24, fontWeight: '700', color: colors.slate900 },
   subtitle: { fontSize: 14, color: colors.slate500, marginTop: 4 },
   subtitleStrong: { color: colors.brand, fontWeight: '600' },
+
+  deskLaunchCard: {
+    borderRadius: 16,
+    backgroundColor: '#102823',
+    borderWidth: 1,
+    borderColor: '#235247',
+    padding: 16,
+    gap: 12,
+  },
+  deskLaunchTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  deskLaunchEyebrow: {
+    color: '#8fd4b6',
+    fontSize: 12,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+  },
+  deskLaunchTitle: {
+    color: '#f2f7f3',
+    fontSize: 17,
+    fontWeight: '700',
+  },
+  deskLaunchSub: {
+    color: '#95b9ab',
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  deskLaunchBtns: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  deskPrimaryBtn: {
+    flex: 2,
+    borderRadius: 12,
+    backgroundColor: '#daf1ce',
+    paddingVertical: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  deskPrimaryBtnText: {
+    color: '#11392e',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  deskCamSwitchBtn: {
+    flex: 1,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#366f5f',
+    backgroundColor: '#15362f',
+    paddingVertical: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  deskCamSwitchBtnText: {
+    color: '#d4ece0',
+    fontSize: 13,
+    fontWeight: '600',
+  },
 
   card: {
     backgroundColor: '#fff',

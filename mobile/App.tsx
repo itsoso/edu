@@ -220,26 +220,31 @@ function Router() {
 }
 
 function deviceModel(): string {
-  // Platform.constants exists on iOS RN; degrade gracefully
   try {
     const c: any = (Platform as any).constants || {}
+    if (Platform.OS === 'android') {
+      const brand = c.Brand || c.Manufacturer || 'Android'
+      const model = c.Model ? ` ${c.Model}` : ''
+      return `${brand}${model} API ${Platform.Version}`
+    }
     const sysName = c.systemName || 'iOS'
     return `${sysName} ${Platform.Version}`
   } catch {
-    return `iOS ${Platform.Version}`
+    return `${Platform.OS} ${Platform.Version}`
   }
 }
 
 function SignalsLifecycle() {
   const appState = useRef<AppStateStatus>(AppState.currentState)
+  const platformName = Platform.OS === 'android' ? 'android' : 'ios'
 
   useEffect(() => {
     let cancelled = false
     void signals.refreshSettings().then(() => {
       if (cancelled) return
       signals.startSession({
-        platform: 'ios',
-        version: '0.0.1',
+        platform: platformName,
+        version: '1.0.0',
         device_model: deviceModel(),
       })
     })
@@ -255,8 +260,8 @@ function SignalsLifecycle() {
         void signals.flush()
       } else if (next === 'active' && prev !== 'active') {
         signals.startSession({
-          platform: 'ios',
-          version: '0.0.1',
+          platform: platformName,
+          version: '1.0.0',
           device_model: deviceModel(),
         })
       }

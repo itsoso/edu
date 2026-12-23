@@ -31,6 +31,7 @@ type UnifiedCard =
   | {
       key: string
       kind: 'photo'
+      subject?: '数学' | '科学'
       title: string
       topicTag: string
       stuckReasonLabel: string
@@ -44,6 +45,7 @@ type UnifiedCard =
   | {
       key: string
       kind: 'variant'
+      subject?: '数学' | '科学'
       title: string
       topicTag: string
       stuckReasonLabel: string
@@ -83,6 +85,7 @@ const DeskFirstStepDrillModal = React.memo(function DeskFirstStepDrillModal({
       out.push({
         key: `photo_${p.mistake_id}`,
         kind: 'photo',
+        subject: p.subject,
         title: p.title,
         topicTag: p.topic_tag,
         stuckReasonLabel: p.stuck_reason_label,
@@ -100,6 +103,7 @@ const DeskFirstStepDrillModal = React.memo(function DeskFirstStepDrillModal({
       out.push({
         key: `var_${i}`,
         kind: 'variant',
+        subject: v.subject,
         title: v.title,
         topicTag: v.topic_tag,
         stuckReasonLabel: v.stuck_reason_label,
@@ -305,7 +309,10 @@ const DeskFirstStepDrillModal = React.memo(function DeskFirstStepDrillModal({
 
             {/* 卡片题头 */}
             <View style={styles.metaRow}>
-              <Text style={styles.cardTitle}>{current.title}</Text>
+              <Text style={styles.cardTitle}>
+                {current.subject === '科学' ? '🔬 ' : ''}
+                {current.title}
+              </Text>
               <View style={styles.chip}>
                 <Text style={styles.chipText}>{current.topicTag}</Text>
               </View>
@@ -328,7 +335,9 @@ const DeskFirstStepDrillModal = React.memo(function DeskFirstStepDrillModal({
                     onPress={() => setPen('aux')}
                     style={[styles.penChip, pen === 'aux' && styles.penChipAux]}
                   >
-                    <Text style={styles.penChipText}>🩵 试画辅助线</Text>
+                    <Text style={styles.penChipText}>
+                      {current.subject === '科学' ? '🩵 试画受力/电路' : '🩵 试画辅助线'}
+                    </Text>
                   </Pressable>
                   <Pressable
                     disabled={strokes.length === 0}

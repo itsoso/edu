@@ -202,6 +202,7 @@ export function isDeskSessionVisuallyEqual(
     (prev.camera_telemetry?.thermal ?? 'nominal') !== (next.camera_telemetry?.thermal ?? 'nominal') ||
     Boolean(prev.has_preview_frame) !== Boolean(next.has_preview_frame) ||
     (prev.preview_revision ?? 0) !== (next.preview_revision ?? 0) ||
+    Boolean(prev.has_live_frame) !== Boolean(next.has_live_frame) ||
     Boolean(prev.has_sheet_frame) !== Boolean(next.has_sheet_frame) ||
     (prev.sheet_revision ?? 0) !== (next.sheet_revision ?? 0) ||
     prev.paused !== next.paused ||
@@ -210,6 +211,8 @@ export function isDeskSessionVisuallyEqual(
     prev.camera_settings?.zoom !== next.camera_settings?.zoom ||
     prev.camera_settings?.rotation !== next.camera_settings?.rotation ||
     Boolean(prev.camera_settings?.dim_screen) !== Boolean(next.camera_settings?.dim_screen) ||
+    (prev.camera_settings?.exposure ?? 'standard') !== (next.camera_settings?.exposure ?? 'standard') ||
+    Boolean(prev.camera_settings?.live_view) !== Boolean(next.camera_settings?.live_view) ||
     (prev.pending_camera_cmd?.id ?? null) !== (next.pending_camera_cmd?.id ?? null)
   ) {
     return false

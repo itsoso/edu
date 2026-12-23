@@ -42,7 +42,9 @@ type NativeVoiceModuleType = {
 }
 
 const rawVoiceModule: NativeVoiceModuleType | undefined =
-  Platform.OS === 'ios' ? NativeModules.EduDeskVoiceModule : undefined
+  Platform.OS === 'ios' || Platform.OS === 'android'
+    ? NativeModules.EduDeskVoiceModule
+    : undefined
 
 const voiceEmitter = rawVoiceModule ? new NativeEventEmitter(rawVoiceModule as any) : null
 

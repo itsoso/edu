@@ -1,0 +1,830 @@
+#!/usr/bin/env python3
+"""下一笔 (Desk Copilot) 独立硬件摄像头边缘桥接器 (USB 4K AF 高拍仪 / RTSP 中焦摄像头).
+
+用途:
+- 让「1 台独立硬件摄像头 + 1 台手机观测台」即可完整运行智能家教伴学（彻底省去第二台灯杆手机）。
+- 复用生产 `camera_token` + `trusted_device_token` 安全协议与 `/dev/shm` 纯内存隔离边界。
+- 内置边缘视觉预处理：数字变焦裁切、0/90/180/270 旋转、抗反光/提亮曝光与铅笔对比度增强、
+  可选 OpenCV 四点文档拉直、48x36 灰度帧差（2s 停笔自动推草稿 / 手部遮挡 / 6x4 区域反复涂改检测）。
+- 仅在观测台主动开启 `camera_settings.live_view` 时推 1~2fps 轻量 720p 实时帧（隐屏时零带宽消耗）；
+  可选本地局域网 MJPEG 预览服务 (`--lan-port`)。
+
+示例:
+    # 首次用 6 位配对码绑定 USB 摄像头（自动记住为固定书桌机位）
+    python3 backend/desk_cam_bridge.py --server https://edu.executor.life --source usb:0 --code 123456
+
+    # 接入局域网 RTSP 中焦摄像头，后续每晚开机免扫码自动静默待机连接
+    python3 backend/desk_cam_bridge.py --server https://edu.executor.life --source rtsp://user:pass@192.168.1.88:554/stream1
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import logging
+import os
+import secrets
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+from pathlib import Path
+from typing import Any, Callable
+
+from PIL import Image, ImageEnhance, ImageOps
+
+logger = logging.getLogger("desk_cam_bridge")
+
+EXPOSURE_BRIGHTNESS_FACTOR: dict[str, float] = {
+    "anti_glare": 0.88,
+    "standard": 1.0,
+    "bright": 1.16,
+}
+
+
+@dataclass
+class MotionAnalysisResult:
+    """单帧运动/遮挡/停笔/反复擦改分析结论."""
+
+    mean_diff: float = 0.0
+    changed_ratio: float = 0.0
+    hand_occluded: bool = False
+    events: list[str] = field(default_factory=list)
+    settled_stroke: bool = False
+
+
+class DeskFrameProcessor:
+    """边缘视觉预处理与 48x36 灰度帧差状态机（纯 Pillow 可运行，安装 OpenCV 时自动启用四点拉直）."""
+
+    def __init__(
+        self,
+        motion_threshold: float = 5.5,
+        settle_sec: float = 2.0,
+        occlusion_ratio: float = 0.42,
+        repeat_window_sec: float = 45.0,
+    ) -> None:
+        self.motion_threshold = motion_threshold
+        self.settle_sec = settle_sec
+        self.occlusion_ratio = occlusion_ratio
+        self.repeat_window_sec = repeat_window_sec
+        self._prev_grid: list[int] | None = None
+        self._writing_active = False
+        self._last_motion_ts = 0.0
+        self._occluded = False
+        self._cell_hits: dict[tuple[int, int], list[float]] = {}
+        self._last_repeat_emit_ts = 0.0
+
+    def reset_motion(self) -> None:
+        self._prev_grid = None
+        self._writing_active = False
+        self._last_motion_ts = 0.0
+        self._occluded = False
+        self._cell_hits.clear()
+
+    def apply_camera_settings(
+        self,
+        image: Image.Image,
+        *,
+        zoom: float = 1.0,
+        rotation: int = 0,
+        exposure: str = "standard",
+        deskew: bool = False,
+        pencil_boost: bool = False,
+        max_edge: int = 1600,
+    ) -> Image.Image:
+        """按观测台远程参数处理图像：旋转 -> 数字变焦 -> 可选四点拉直 -> 缩放 -> 曝光/铅笔增锐."""
+        img = image.convert("RGB")
+        rot = int(rotation or 0) % 360
+        if rot == 90:
+            img = img.transpose(Image.Transpose.ROTATE_270)
+        elif rot == 180:
+            img = img.transpose(Image.Transpose.ROTATE_180)
+        elif rot == 270:
+            img = img.transpose(Image.Transpose.ROTATE_90)
+
+        z = max(1.0, min(2.5, float(zoom or 1.0)))
+        if z > 1.02:
+            w, h = img.size
+            cw = max(1, int(round(w / z)))
+            ch = max(1, int(round(h / z)))
+            left = max(0, (w - cw) // 2)
+            top = max(0, (h - ch) // 2)
+            img = img.crop((left, top, left + cw, top + ch))
+
+        if deskew:
+            img = self._try_opencv_deskew(img)
+
+        w, h = img.size
+        long_edge = max(w, h)
+        if max_edge > 0 and long_edge > max_edge:
+            scale = max_edge / float(long_edge)
+            img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+
+        b_factor = EXPOSURE_BRIGHTNESS_FACTOR.get(str(exposure or "standard"), 1.0)
+        if abs(b_factor - 1.0) > 0.01:
+            img = ImageEnhance.Brightness(img).enhance(b_factor)
+
+        if pencil_boost:
+            img = ImageOps.autocontrast(img, cutoff=1)
+            img = ImageEnhance.Contrast(img).enhance(1.12)
+            img = ImageEnhance.Sharpness(img).enhance(1.3)
+        return img
+
+    @staticmethod
+    def _try_opencv_deskew(img: Image.Image) -> Image.Image:
+        """若运行环境安装了 opencv-python 与 numpy，则尝试检测纸张最大四边形并做四点透视拉直."""
+        try:
+            import cv2  # type: ignore
+            import numpy as np  # type: ignore
+        except Exception:
+            return img
+        try:
+            arr = np.array(img)
+            h, w = arr.shape[:2]
+            if w < 120 or h < 120:
+                return img
+            gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+            blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+            edges = cv2.Canny(blurred, 40, 140)
+            contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            contours = sorted(contours, key=cv2.contourArea, reverse=True)[:5]
+            quad = None
+            min_area = 0.25 * w * h
+            for c in contours:
+                area = cv2.contourArea(c)
+                if area < min_area:
+                    continue
+                peri = cv2.arcLength(c, True)
+                approx = cv2.approxPolyDP(c, 0.02 * peri, True)
+                if len(approx) == 4:
+                    quad = approx.reshape(4, 2).astype("float32")
+                    break
+            if quad is None:
+                return img
+            s = quad.sum(axis=1)
+            diff = np.diff(quad, axis=1)
+            ordered = np.array(
+                [
+                    quad[np.argmin(s)],
+                    quad[np.argmin(diff)],
+                    quad[np.argmax(s)],
+                    quad[np.argmax(diff)],
+                ],
+                dtype="float32",
+            )
+            tl, tr, br, bl = ordered
+            max_w = int(max(np.linalg.norm(br - bl), np.linalg.norm(tr - tl)))
+            max_h = int(max(np.linalg.norm(tr - br), np.linalg.norm(tl - bl)))
+            if max_w < 100 or max_h < 100:
+                return img
+            dst = np.array([[0, 0], [max_w - 1, 0], [max_w - 1, max_h - 1], [0, max_h - 1]], dtype="float32")
+            m = cv2.getPerspectiveTransform(ordered, dst)
+            warped = cv2.warpPerspective(arr, m, (max_w, max_h))
+            return Image.fromarray(warped)
+        except Exception:
+            return img
+
+    @staticmethod
+    def encode_jpeg(img: Image.Image, quality: int = 82) -> bytes:
+        buf = BytesIO()
+        img.convert("RGB").save(buf, format="JPEG", quality=max(35, min(95, int(quality))), optimize=True)
+        return buf.getvalue()
+
+    def analyze_motion(self, image: Image.Image, now_ts: float | None = None) -> MotionAnalysisResult:
+        """48x36 灰度网格帧差分析：检测落笔、手部大面积遮挡、2s 停笔结算与 6x4 局部反复擦改."""
+        ts = float(now_ts if now_ts is not None else time.monotonic())
+        small = image.convert("L").resize((48, 36), Image.Resampling.BILINEAR)
+        grid = list(small.tobytes())
+
+        if self._prev_grid is None:
+            self._prev_grid = grid
+            return MotionAnalysisResult()
+
+        prev = self._prev_grid
+        self._prev_grid = grid
+
+        total_diff = 0
+        changed_pixels = 0
+        cell_diffs = [[0 for _ in range(6)] for _ in range(4)]
+
+        for idx, (a, b) in enumerate(zip(prev, grid)):
+            d = abs(a - b)
+            total_diff += d
+            if d >= 14:
+                changed_pixels += 1
+            x = idx % 48
+            y = idx // 48
+            cell_diffs[min(3, y // 9)][min(5, x // 8)] += d
+
+        n_px = len(grid)
+        mean_diff = total_diff / float(n_px)
+        changed_ratio = changed_pixels / float(n_px)
+
+        res = MotionAnalysisResult(mean_diff=mean_diff, changed_ratio=changed_ratio)
+
+        # 1. 手部或大物体突然遮挡画面 (>42% 区域剧烈变化)
+        if changed_ratio >= self.occlusion_ratio:
+            res.hand_occluded = True
+            if not self._occluded:
+                self._occluded = True
+                res.events.append("hand_occluded")
+            self._last_motion_ts = ts
+            return res
+
+        if self._occluded and mean_diff < self.motion_threshold:
+            self._occluded = False
+            res.events.append("visible")
+
+        # 2. 正常落笔动作与局部反复擦改检测
+        if mean_diff >= self.motion_threshold:
+            if not self._writing_active:
+                self._writing_active = True
+                res.events.append("new_stroke")
+            self._last_motion_ts = ts
+
+            # 找出变化最大的 6x4 网格单元（每格 8x9=72 像素）
+            best_cell = (0, 0)
+            best_val = 0
+            for r in range(4):
+                for c in range(6):
+                    if cell_diffs[r][c] > best_val:
+                        best_val = cell_diffs[r][c]
+                        best_cell = (r, c)
+            if (best_val / 72.0) >= max(8.0, self.motion_threshold * 1.4):
+                hits = self._cell_hits.setdefault(best_cell, [])
+                hits.append(ts)
+                cutoff = ts - self.repeat_window_sec
+                hits[:] = [t for t in hits if t >= cutoff]
+                if len(hits) >= 4 and (ts - self._last_repeat_emit_ts) >= 20.0:
+                    self._last_repeat_emit_ts = ts
+                    res.events.append("repeated_erase")
+        elif self._writing_active and (ts - self._last_motion_ts) >= self.settle_sec:
+            # 手移开且画面连续静止 >= 2s -> 触发停笔高清草稿帧抓拍
+            self._writing_active = False
+            res.settled_stroke = True
+
+        return res
+
+
+class _LanMjpegServer:
+    """可选的局域网低延迟 MJPEG 预览服务（需携带启动时随机 token，会话暂停/结束时返回 503）."""
+
+    def __init__(self, host: str, port: int, token: str) -> None:
+        self.host = host
+        self.port = port
+        self.token = token
+        self._lock = threading.Lock()
+        self._latest_jpeg: bytes | None = None
+        self._revision = 0
+        self._active = False
+        self._httpd: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def set_frame(self, jpeg_bytes: bytes | None, active: bool) -> None:
+        with self._lock:
+            self._active = active
+            self._latest_jpeg = jpeg_bytes if active else None
+            if active and jpeg_bytes:
+                self._revision += 1
+
+    def start(self) -> None:
+        parent = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                got_tok = (qs.get("token") or [""])[0]
+                if not got_tok or not secrets.compare_digest(got_tok, parent.token):
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                if parsed.path == "/frame.jpg":
+                    with parent._lock:
+                        raw = parent._latest_jpeg if parent._active else None
+                    if not raw:
+                        self.send_response(503)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if parsed.path == "/stream.mjpg":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    last_rev = -1
+                    try:
+                        while True:
+                            with parent._lock:
+                                active = parent._active
+                                rev = parent._revision
+                                raw = parent._latest_jpeg
+                            if not active:
+                                break
+                            if raw and rev != last_rev:
+                                last_rev = rev
+                                hdr = (
+                                    f"--frame\r\nContent-Type: image/jpeg\r\n"
+                                    f"Content-Length: {len(raw)}\r\n\r\n"
+                                ).encode("ascii")
+                                self.wfile.write(hdr + raw + b"\r\n")
+                                self.wfile.flush()
+                            time.sleep(0.1)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        self._httpd = ThreadingHTTPServer((self.host, self.port), _Handler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.set_frame(None, active=False)
+        if self._httpd:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+
+
+class DeskCameraBridgeClient:
+    """统一硬件摄像头云端协议客户端（可注入自定义 http_request 以便单元测试）."""
+
+    def __init__(
+        self,
+        server_url: str,
+        *,
+        device_name: str = "书桌硬件摄像头",
+        client_kind: str = "hw-bridge",
+        state_path: Path | None = None,
+        processor: DeskFrameProcessor | None = None,
+        http_request: Callable[..., tuple[int, dict[str, str], bytes]] | None = None,
+    ) -> None:
+        self.server_url = server_url.rstrip("/")
+        self.device_name = device_name
+        self.client_kind = client_kind[:24]
+        self.state_path = state_path or (Path.home() / ".edu_desk_bridge.json")
+        self.processor = processor or DeskFrameProcessor()
+        self._http = http_request or self._default_http_request
+
+        self.device_token: str | None = None
+        self.session_id: str | None = None
+        self.camera_token: str | None = None
+        self.camera_settings: dict[str, Any] = {
+            "zoom": 1,
+            "rotation": 0,
+            "dim_screen": False,
+            "exposure": "standard",
+            "live_view": False,
+        }
+        self.paused: bool = False
+        self.ended: bool = False
+        self.has_active_problem: bool = False
+        self._status_etag: str | None = None
+        self._last_ack_cmd_id: str | None = None
+        self._load_state()
+
+    @staticmethod
+    def _default_http_request(
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+        timeout: float = 12.0,
+    ) -> tuple[int, dict[str, str], bytes]:
+        req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.status, resp_headers, resp.read()
+        except urllib.error.HTTPError as e:
+            resp_headers = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
+            return e.code, resp_headers, e.read()
+
+    def _load_state(self) -> None:
+        if not self.state_path.is_file():
+            return
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            tok = str(data.get("device_token") or "").strip()
+            if tok:
+                self.device_token = tok
+        except Exception:
+            pass
+
+    def _save_state(self) -> None:
+        if not self.device_token:
+            return
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "server": self.server_url,
+            "device_name": self.device_name,
+            "device_token": self.device_token,
+        }
+        self.state_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            os.chmod(self.state_path, 0o600)
+        except OSError:
+            pass
+
+    def _json_post(
+        self, path: str, payload: dict[str, Any], extra_headers: dict[str, str] | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        hdrs = {"Content-Type": "application/json"}
+        if self.camera_token:
+            hdrs["X-Desk-Camera-Token"] = self.camera_token
+        if extra_headers:
+            hdrs.update(extra_headers)
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        status, _rh, body = self._http("POST", f"{self.server_url}{path}", headers=hdrs, body=raw)
+        try:
+            data = json.loads(body.decode("utf-8")) if body else {}
+        except Exception:
+            data = {}
+        return status, data
+
+    def pair_with_code(self, code: str, remember_device: bool = True) -> bool:
+        clean_code = "".join(ch for ch in str(code or "").upper() if ch.isalnum())
+        if len(clean_code) < 4:
+            return False
+        status, data = self._json_post(
+            "/api/desk/pair",
+            {
+                "code": clean_code,
+                "client": self.client_kind,
+                "remember_device": remember_device,
+                "device_name": self.device_name,
+            },
+        )
+        if status != 200 or not data.get("session_id") or not data.get("camera_token"):
+            logger.warning("Pair failed: HTTP %s (%s)", status, data.get("error"))
+            return False
+        self.session_id = str(data["session_id"])
+        self.camera_token = str(data["camera_token"])
+        self.camera_settings = {**self.camera_settings, **dict(data.get("camera_settings") or {})}
+        self.has_active_problem = bool(data.get("problem"))
+        self.paused = False
+        self.ended = False
+        self._status_etag = None
+        td = data.get("trusted_device")
+        if isinstance(td, dict) and td.get("device_token"):
+            self.device_token = str(td["device_token"])
+            self._save_state()
+        return True
+
+    def auto_connect(self) -> bool:
+        if not self.device_token:
+            return False
+        status, data = self._json_post(
+            "/api/desk/camera/auto-connect",
+            {"client": self.client_kind},
+            extra_headers={"X-Desk-Device-Token": self.device_token},
+        )
+        if status == 401:
+            logger.warning("Saved trusted device token was revoked; please re-pair with --code.")
+            self.device_token = None
+            return False
+        if status != 200 or data.get("waiting") or not data.get("session_id"):
+            return False
+        self.session_id = str(data["session_id"])
+        self.camera_token = str(data["camera_token"])
+        self.camera_settings = {**self.camera_settings, **dict(data.get("camera_settings") or {})}
+        self.has_active_problem = bool(data.get("problem"))
+        self.paused = False
+        self.ended = False
+        self._status_etag = None
+        return True
+
+    def poll_status(self) -> dict[str, Any] | None:
+        """轮询观测台状态与远程快门指令 (支持 ETag/304 零负载)."""
+        if not self.session_id or not self.camera_token:
+            return None
+        qs = f"?ack_cmd_id={urllib.parse.quote(self._last_ack_cmd_id)}" if self._last_ack_cmd_id else ""
+        hdrs = {"X-Desk-Camera-Token": self.camera_token}
+        if self._status_etag and not self._last_ack_cmd_id:
+            hdrs["If-None-Match"] = self._status_etag
+        status, rh, body = self._http(
+            "GET", f"{self.server_url}/api/desk/sessions/{self.session_id}/camera-status{qs}", headers=hdrs
+        )
+        self._last_ack_cmd_id = None
+        if status == 304:
+            return None
+        if status == 401:
+            self.session_id = None
+            self.camera_token = None
+            self.ended = True
+            return None
+        if status != 200:
+            return None
+        if rh.get("etag"):
+            self._status_etag = rh["etag"]
+        data = json.loads(body.decode("utf-8")) if body else {}
+        self.paused = bool(data.get("paused", False))
+        self.ended = bool(data.get("ended", False))
+        self.has_active_problem = bool(data.get("problem"))
+        if isinstance(data.get("camera_settings"), dict):
+            self.camera_settings = {**self.camera_settings, **data["camera_settings"]}
+        if self.ended:
+            self.session_id = None
+            self.camera_token = None
+            return None
+        cmd = data.get("pending_command")
+        return cmd if isinstance(cmd, dict) else None
+
+    def upload_frame(self, endpoint: str, jpeg_bytes: bytes, extra: dict[str, Any] | None = None) -> bool:
+        if not self.session_id or not self.camera_token:
+            return False
+        payload: dict[str, Any] = {
+            "image_b64": base64.b64encode(jpeg_bytes).decode("ascii"),
+        }
+        if extra:
+            payload.update(extra)
+        status, _data = self._json_post(f"/api/desk/sessions/{self.session_id}/{endpoint}", payload)
+        return status in (200, 202)
+
+    def send_observation(self, event: str) -> bool:
+        if not self.session_id or not self.camera_token:
+            return False
+        status, _data = self._json_post(
+            f"/api/desk/sessions/{self.session_id}/observe",
+            {"event": event},
+        )
+        return status == 200
+
+    def execute_command(self, cmd: dict[str, Any], raw_image: Image.Image) -> bool:
+        action = str(cmd.get("action") or "")
+        cmd_id = str(cmd.get("id") or "")
+        cfg = self.camera_settings
+        zoom = float(cfg.get("zoom") or 1.0)
+        rot = int(cfg.get("rotation") or 0)
+        exp = str(cfg.get("exposure") or "standard")
+
+        if action == "capture_clean":
+            img = self.processor.apply_camera_settings(
+                raw_image, zoom=zoom, rotation=rot, exposure=exp, deskew=True, pencil_boost=True, max_edge=1800
+            )
+            ok = self.upload_frame("clean-frame", self.processor.encode_jpeg(img, quality=86))
+            self.processor.reset_motion()
+        elif action == "capture_sheet":
+            img = self.processor.apply_camera_settings(
+                raw_image, zoom=zoom, rotation=rot, exposure=exp, deskew=True, pencil_boost=True, max_edge=2200
+            )
+            ok = self.upload_frame("sheet-frame", self.processor.encode_jpeg(img, quality=88))
+        elif action == "capture_draft":
+            img = self.processor.apply_camera_settings(
+                raw_image, zoom=zoom, rotation=rot, exposure=exp, deskew=False, pencil_boost=True, max_edge=1600
+            )
+            ok = self.upload_frame(
+                "draft-frame", self.processor.encode_jpeg(img, quality=84), extra={"has_new_stroke": True}
+            )
+        elif action == "capture_preview":
+            img = self.processor.apply_camera_settings(
+                raw_image, zoom=zoom, rotation=rot, exposure=exp, deskew=False, pencil_boost=False, max_edge=960
+            )
+            ok = self.upload_frame("preview-frame", self.processor.encode_jpeg(img, quality=72))
+        else:
+            ok = False
+
+        if cmd_id:
+            self._last_ack_cmd_id = cmd_id
+        return ok
+
+    def push_live_frame_if_enabled(self, raw_image: Image.Image) -> bytes | None:
+        """仅当观测台打开实时取景时，推送 720p 轻量 JPEG 到 /live-frame 并返回字节供局域网复用."""
+        if self.paused or self.ended or not self.session_id:
+            return None
+        if not bool(self.camera_settings.get("live_view", False)):
+            return None
+        cfg = self.camera_settings
+        img = self.processor.apply_camera_settings(
+            raw_image,
+            zoom=float(cfg.get("zoom") or 1.0),
+            rotation=int(cfg.get("rotation") or 0),
+            exposure=str(cfg.get("exposure") or "standard"),
+            deskew=False,
+            pencil_boost=False,
+            max_edge=720,
+        )
+        jpg = self.processor.encode_jpeg(img, quality=62)
+        self.upload_frame("live-frame", jpg)
+        return jpg
+
+
+def _open_video_source(source: str) -> Any:
+    """打开 USB (usb:0 / 0) 或 RTSP (rtsp://...) 摄像头流."""
+    try:
+        import cv2  # type: ignore
+    except ImportError as e:
+        raise RuntimeError(
+            "缺少 opencv-python 依赖，请先执行: pip install opencv-python-headless pillow"
+        ) from e
+
+    src: Any = source
+    if source.startswith("usb:"):
+        src = int(source.split(":", 1)[1])
+    elif source.isdigit():
+        src = int(source)
+    cap = cv2.VideoCapture(src)
+    if not cap.isOpened():
+        raise RuntimeError(f"无法打开摄像头采集源: {source}")
+    if isinstance(src, int):
+        # 优先请求 4K / 1080p MJPG 自动对焦模式，清晰识别 2B 铅笔细字
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 2560)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1440)
+        cap.set(cv2.CAP_PROP_AUTOFOCUS, 1)
+    return cap
+
+
+def _read_pil_frame(cap: Any) -> Image.Image | None:
+    import cv2  # type: ignore
+
+    ok, frame = cap.read()
+    if not ok or frame is None:
+        return None
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    return Image.fromarray(rgb)
+
+
+def run_bridge_loop(args: argparse.Namespace) -> int:
+    stop_flag = False
+
+    def _on_signal(_sig: int, _frame: Any) -> None:
+        nonlocal stop_flag
+        stop_flag = True
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    client = DeskCameraBridgeClient(
+        server_url=args.server,
+        device_name=args.device_name,
+        client_kind="rtsp-bridge" if str(args.source).startswith("rtsp://") else "usb-bridge",
+        state_path=Path(args.state).expanduser(),
+    )
+
+    lan_srv: _LanMjpegServer | None = None
+    if args.lan_port > 0:
+        tok = secrets.token_urlsafe(12)
+        lan_srv = _LanMjpegServer(args.lan_host, args.lan_port, tok)
+        lan_srv.start()
+        logger.info(
+            "局域网低延迟预览已就绪: http://%s:%d/stream.mjpg?token=%s",
+            args.lan_host,
+            args.lan_port,
+            tok,
+        )
+
+    if args.code:
+        if not client.pair_with_code(args.code, remember_device=True):
+            logger.error("配对码无效或已过期，请在手机观测台重新查看 6 位配对码。")
+            if lan_srv:
+                lan_srv.stop()
+            return 1
+        logger.info("配对成功，已绑定固定书桌机位 (%s)", client.state_path)
+
+    cap = None
+    live_interval = 1.0 / max(0.5, min(3.0, float(args.live_fps)))
+    last_status_ts = 0.0
+    last_live_ts = 0.0
+    last_motion_ts = 0.0
+    last_idle_ts = 0.0
+
+    try:
+        while not stop_flag:
+            if not client.session_id:
+                if lan_srv:
+                    lan_srv.set_frame(None, active=False)
+                if cap is not None:
+                    cap.release()
+                    cap = None
+                if not client.device_token:
+                    logger.error("尚未绑定设备，请使用 --code <6位配对码> 完成首次配对。")
+                    return 1
+                if client.auto_connect():
+                    logger.info("检测到观测台已开启伴学会话 %s，自动唤醒摄像头！", client.session_id)
+                else:
+                    time.sleep(3.0)
+                    continue
+
+            if cap is None:
+                try:
+                    cap = _open_video_source(args.source)
+                    logger.info("摄像头采集源已开启: %s", args.source)
+                except Exception as e:
+                    logger.warning("打开摄像头失败，3s 后重试: %s", e)
+                    time.sleep(3.0)
+                    continue
+
+            now = time.monotonic()
+            if (now - last_status_ts) >= 0.8:
+                last_status_ts = now
+                cmd = client.poll_status()
+                if not client.session_id:
+                    logger.info("伴学会话已结束，进入静默待机（摄像头已关闭）。")
+                    continue
+                if cmd and not client.paused:
+                    img = _read_pil_frame(cap)
+                    if img is not None:
+                        ok = client.execute_command(cmd, img)
+                        logger.info("执行远程快门指令 %s -> %s", cmd.get("action"), "成功" if ok else "失败")
+                        continue
+
+            if client.paused:
+                if lan_srv:
+                    lan_srv.set_frame(None, active=False)
+                time.sleep(0.5)
+                continue
+
+            img = _read_pil_frame(cap)
+            if img is None:
+                logger.warning("读取帧失败，重连采集源...")
+                cap.release()
+                cap = None
+                time.sleep(1.0)
+                continue
+
+            now = time.monotonic()
+            # 1. 按需推送实时预览帧（仅在观测台展开实时画面时消耗带宽）
+            if bool(client.camera_settings.get("live_view", False)) and (now - last_live_ts) >= live_interval:
+                last_live_ts = now
+                jpg = client.push_live_frame_if_enabled(img)
+                if lan_srv and jpg:
+                    lan_srv.set_frame(jpg, active=True)
+            elif lan_srv and not bool(client.camera_settings.get("live_view", False)):
+                lan_srv.set_frame(None, active=False)
+
+            # 2. 本地 1fps 停笔 / 遮挡 / 反复擦改检测
+            if client.has_active_problem and (now - last_motion_ts) >= 1.0:
+                last_motion_ts = now
+                mres = client.processor.analyze_motion(img, now_ts=now)
+                for ev in mres.events:
+                    client.send_observation(ev)
+                if mres.settled_stroke:
+                    cfg = client.camera_settings
+                    draft_img = client.processor.apply_camera_settings(
+                        img,
+                        zoom=float(cfg.get("zoom") or 1.0),
+                        rotation=int(cfg.get("rotation") or 0),
+                        exposure=str(cfg.get("exposure") or "standard"),
+                        deskew=False,
+                        pencil_boost=True,
+                        max_edge=1600,
+                    )
+                    client.upload_frame(
+                        "draft-frame",
+                        client.processor.encode_jpeg(draft_img, quality=84),
+                        extra={"has_new_stroke": True},
+                    )
+                    logger.info("检测到停笔 2 秒，已自动上传高清草稿帧")
+                elif (now - last_idle_ts) >= 12.0:
+                    last_idle_ts = now
+                    client.send_observation("idle_tick")
+
+            time.sleep(0.08)
+    finally:
+        if cap is not None:
+            cap.release()
+        if lan_srv is not None:
+            lan_srv.stop()
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="下一笔 (Desk Copilot) 独立硬件摄像头边缘桥接器")
+    p.add_argument("--server", default="https://edu.executor.life", help="后端服务地址")
+    p.add_argument("--source", default="usb:0", help="采集源: usb:0 / 0 / rtsp://user:pass@ip:554/stream")
+    p.add_argument("--code", default="", help="首次配对的 6 位配对码（配对后自动保存信任凭证）")
+    p.add_argument("--device-name", default="书桌俯拍摄像头", help="在手机观测台显示的机位名称")
+    p.add_argument("--state", default="~/.edu_desk_bridge.json", help="本地信任凭证保存路径")
+    p.add_argument("--live-fps", type=float, default=1.5, help="实时预览推送帧率 (0.5~3.0)")
+    p.add_argument("--lan-host", default="127.0.0.1", help="局域网 MJPEG 服务监听地址 (0.0.0.0 供同网手机访问)")
+    p.add_argument("--lan-port", type=int, default=0, help="局域网 MJPEG 预览端口 (默认 0 关闭)")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s %(message)s")
+    args = build_arg_parser().parse_args(argv)
+    return run_bridge_loop(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

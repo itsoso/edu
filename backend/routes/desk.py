@@ -99,13 +99,25 @@ def _infer_stuck_reason(
     if norm in STUCK_REASON_LABELS:
         return norm
     hay = f"{park_note} {topic_tag} {' '.join(hint_reason_tags)}".lower()
-    if any(k in hay for k in ("分类", "讨论", "漏解", "取值范围", "两种情况", "多种情况")):
-        return "case_split"
-    if any(k in hay for k in ("辅助线", "相似", "全等", "圆", "几何", "中点", "垂线", "模型", "旋转")):
-        return "aux_line"
-    if any(k in hay for k in ("抄错", "漏看", "条件", "读题", "没看清", "看漏", "copy_slip")):
+    if any(
+        k in hay
+        for k in ("抄错", "漏看", "条件", "读题", "没看清", "看漏", "copy_slip", "坐标轴", "实验现象", "单一变量", "试剂")
+    ):
         return "read_miss"
-    if any(k in hay for k in ("算错", "符号", "配方", "因式", "化简", "方程", "变形", "计算", "移项")):
+    if any(
+        k in hay
+        for k in ("分类", "讨论", "漏解", "取值范围", "两种情况", "多种情况", "多档位", "过量", "滤渣", "滤液", "临界", "漂浮", "沉底")
+    ):
+        return "case_split"
+    if any(
+        k in hay
+        for k in ("辅助线", "相似", "全等", "圆", "几何", "中点", "垂线", "模型", "旋转", "受力", "电路", "等效", "光路", "装置", "杠杆", "滑轮", "浮力")
+    ):
+        return "aux_line"
+    if any(
+        k in hay
+        for k in ("算错", "符号", "配方", "因式", "化简", "方程", "变形", "计算", "移项", "单位", "换算", "配平", "密度", "功率", "压强", "质量分数", "欧姆", "化学式")
+    ):
         return "algebra_slip"
     return "concept_gap"
 
@@ -565,7 +577,7 @@ def issue_camera_command(session_id: str):
 @bp.post("/api/desk/sessions/<session_id>/camera-settings")
 @student_only
 def update_camera_settings(session_id: str):
-    """从 iPad 远程调整头顶 iPhone 裁切变焦、画面旋转与低亮省电罩 (因为俯拍时手机屏朝向天花板)."""
+    """从观测台远程调整摄像头裁切变焦、画面旋转、抗反光曝光、实时预览开关与低亮省电罩."""
     payload = request.get_json(silent=True) or {}
     s = desk_store.update_camera_settings(
         session_id=session_id,
@@ -573,6 +585,8 @@ def update_camera_settings(session_id: str):
         zoom=payload.get("zoom"),
         rotation=payload.get("rotation"),
         dim_screen=payload.get("dim_screen"),
+        exposure=payload.get("exposure"),
+        live_view=payload.get("live_view"),
         trigger_preview=bool(payload.get("trigger_preview", False)),
     )
     if not s:
@@ -580,7 +594,7 @@ def update_camera_settings(session_id: str):
     return jsonify(s.public_state())
 
 
-def _jpeg_frame_response(raw: bytes) -> Response:
+def _jpeg_frame_response(raw: bytes, extra_headers: dict[str, str] | None = None) -> Response:
     """返回私有 JPEG 帧并支持 ETag/304 条件校验（不改变暂停/结束即 404 的隐私边界）."""
     etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
     headers = {
@@ -588,6 +602,8 @@ def _jpeg_frame_response(raw: bytes) -> Response:
         "ETag": etag,
         "Vary": "Authorization, Cookie",
     }
+    if extra_headers:
+        headers.update(extra_headers)
     if _etag_matches(etag):
         return Response(status=304, headers=headers)
     return Response(raw, mimetype="image/jpeg", headers=headers)
@@ -601,6 +617,64 @@ def get_preview_frame(session_id: str):
     if not raw:
         return jsonify({"error": "no_preview_frame"}), 404
     return _jpeg_frame_response(raw)
+
+
+@bp.get("/api/desk/sessions/<session_id>/live-frame")
+@student_only
+def get_live_frame(session_id: str):
+    """仅限学生本人获取内存中的实时摄像头画面帧 (?meta=1 返回轻量修订号 JSON，暂停/结束即 404)."""
+    if request.args.get("meta") in ("1", "true", "True"):
+        meta = desk_store.get_live_frame_meta(session_id, g.owner_id)
+        if meta is None:
+            return jsonify({"error": "session_not_found"}), 404
+        resp = jsonify(meta)
+        resp.headers["Cache-Control"] = "private, no-store"
+        return resp
+    rev, raw, _live_on = desk_store.get_live_frame_with_revision(session_id, g.owner_id)
+    if not raw:
+        return jsonify({"error": "no_live_frame"}), 404
+    return _jpeg_frame_response(raw, extra_headers={"X-Desk-Live-Revision": str(rev)})
+
+
+@bp.get("/api/desk/sessions/<session_id>/live-stream")
+@student_only
+def stream_live_frames(session_id: str):
+    """仅限学生本人的有界 MJPEG 实时预览流 (40s 自动收口, 暂停/结束/关隐屏即秒断开, 绝不落盘)."""
+    owner_id = g.owner_id
+    meta = desk_store.get_live_frame_meta(session_id, owner_id)
+    if meta is None:
+        return jsonify({"error": "session_not_found"}), 404
+    if meta["ended"] or meta["paused"]:
+        return jsonify({"error": "session_paused_or_ended"}), 409
+
+    def _mjpeg_gen():
+        last_rev = -1
+        started = time.monotonic()
+        while (time.monotonic() - started) < 40.0:
+            rev, raw, live_on = desk_store.get_live_frame_with_revision(session_id, owner_id)
+            if not live_on and raw is None:
+                cur_meta = desk_store.get_live_frame_meta(session_id, owner_id)
+                if cur_meta is None or cur_meta["ended"] or cur_meta["paused"] or not cur_meta["live_view"]:
+                    break
+            if raw and rev != last_rev:
+                last_rev = rev
+                header = (
+                    f"--frame\r\n"
+                    f"Content-Type: image/jpeg\r\n"
+                    f"Content-Length: {len(raw)}\r\n"
+                    f"X-Desk-Live-Revision: {rev}\r\n\r\n"
+                ).encode("ascii")
+                yield header + raw + b"\r\n"
+            time.sleep(0.35)
+
+    return Response(
+        stream_with_context(_mjpeg_gen()),
+        mimetype="multipart/x-mixed-replace; boundary=frame",
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @bp.post("/api/desk/sessions/<session_id>/pair-code")
@@ -1023,7 +1097,7 @@ def camera_status(session_id: str):
 
 @bp.post("/api/desk/sessions/<session_id>/preview-frame")
 def upload_preview_frame(session_id: str):
-    """上传单张机位校准预览帧 (零 AI 模型开销，纯 /dev/shm 内存，便于 iPad 端查看俯拍构图)."""
+    """上传单张机位校准预览帧 (零 AI 模型开销，纯 /dev/shm 内存，便于观测台查看俯拍构图)."""
     s, err = _resolve_camera_or_student_session(session_id)
     if err:
         return err
@@ -1034,6 +1108,21 @@ def upload_preview_frame(session_id: str):
     if rev is None:
         return jsonify({"error": "session_paused_or_ended"}), 409
     return jsonify({"ok": True, "preview_revision": rev})
+
+
+@bp.post("/api/desk/sessions/<session_id>/live-frame")
+def upload_live_frame(session_id: str):
+    """接收摄像头/边缘桥接器推送的轻量实时预览帧 (单槽循环覆盖 /dev/shm，上限 2MB，零 AI 开销)."""
+    s, err = _resolve_camera_or_student_session(session_id)
+    if err:
+        return err
+    raw = _read_uploaded_image_bytes()
+    if not raw or len(raw) > 2 * 1024 * 1024:
+        return jsonify({"error": "invalid_live_image"}), 400
+    rev = desk_store.set_live_frame(s, raw)
+    if rev is None:
+        return jsonify({"error": "session_paused_or_ended"}), 409
+    return jsonify({"ok": True, "live_revision": rev})
 
 
 @bp.post("/api/desk/sessions/<session_id>/clean-frame")
@@ -2109,22 +2198,34 @@ def desk_experiment_stats():
 @bp.post("/api/desk/weekend-drill")
 @student_only
 def generate_weekend_drill():
-    """周末同类微练闭环: 按近两周最高频卡壳类型出 2-3 道「只写第一步」突破题."""
+    """周末同类微练闭环: 按近两周最高频卡壳类型出 2-3 道「只写第一步」突破题（支持数学 / 科学筛选）."""
     payload = request.get_json(silent=True) or {}
     days = max(1, min(60, _safe_int(payload.get("days"), 14)))
     count = max(1, min(3, _safe_int(payload.get("count"), 3)))
     focus_reason = str(payload.get("focus_reason") or "").strip()
+    req_subject = str(payload.get("subject") or "all").strip()
+    eff_subject = req_subject if req_subject in ("数学", "科学") else "all"
     cutoff = (dt.date.today() - dt.timedelta(days=days - 1)).isoformat()
 
     with db() as conn:
-        rows = conn.execute(
-            """SELECT problem_label, topic_tag, parked, hints_count, park_note,
-                      stuck_reason, transfer_status, knowledge_node_id
-               FROM desk_problem_logs
-               WHERE owner_user_id = ? AND study_date >= ?
-               ORDER BY id DESC LIMIT 40""",
-            (g.owner_id, cutoff),
-        ).fetchall()
+        if eff_subject != "all":
+            rows = conn.execute(
+                """SELECT problem_label, subject, topic_tag, parked, hints_count, park_note,
+                          stuck_reason, transfer_status, knowledge_node_id
+                   FROM desk_problem_logs
+                   WHERE owner_user_id = ? AND study_date >= ? AND subject = ?
+                   ORDER BY id DESC LIMIT 40""",
+                (g.owner_id, cutoff, eff_subject),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT problem_label, subject, topic_tag, parked, hints_count, park_note,
+                          stuck_reason, transfer_status, knowledge_node_id
+                   FROM desk_problem_logs
+                   WHERE owner_user_id = ? AND study_date >= ?
+                   ORDER BY id DESC LIMIT 40""",
+                (g.owner_id, cutoff),
+            ).fetchall()
 
     items = rows_to_dicts(rows)
     weak = [
@@ -2151,35 +2252,64 @@ def generate_weekend_drill():
         it["stuck_reason_label"] = STUCK_REASON_LABELS.get(str(it.get("stuck_reason") or ""), focus_label)
 
     solver = get_desk_solver()
-    drills = solver.generate_weekend_drill(filtered, focus_reason_label=focus_label, count=count)
+    drills = solver.generate_weekend_drill(
+        filtered, focus_reason_label=focus_label, count=count, subject=eff_subject
+    )
 
     # 优先挑选学生已存原题图的真实高频卡壳母题（严格不返回答案或解析，仅供 90 秒第一步破题直觉训练）
     photo_cutoff = (dt.date.today() - dt.timedelta(days=max(days, 30) - 1)).isoformat()
     with db() as conn:
-        photo_rows = conn.execute(
-            """SELECT m.id AS mistake_id, m.question_text, m.knowledge_point, m.mastered,
-                      m.image_path,
-                      (SELECT l.id FROM desk_problem_logs l
-                       WHERE l.saved_mistake_id = m.id AND l.owner_user_id = m.owner_user_id
-                       ORDER BY l.id DESC LIMIT 1) AS log_id,
-                      (SELECT l.problem_label FROM desk_problem_logs l
-                       WHERE l.saved_mistake_id = m.id AND l.owner_user_id = m.owner_user_id
-                       ORDER BY l.id DESC LIMIT 1) AS problem_label,
-                      (SELECT l.stuck_reason FROM desk_problem_logs l
-                       WHERE l.saved_mistake_id = m.id AND l.owner_user_id = m.owner_user_id
-                       ORDER BY l.id DESC LIMIT 1) AS stuck_reason,
-                      (SELECT l.transfer_prompt FROM desk_problem_logs l
-                       WHERE l.saved_mistake_id = m.id AND l.owner_user_id = m.owner_user_id
-                       ORDER BY l.id DESC LIMIT 1) AS transfer_prompt
-               FROM mistakes m
-               WHERE m.owner_user_id = ?
-                 AND m.image_path IS NOT NULL
-                 AND m.image_path != ''
-                 AND m.created_at >= ?
-               ORDER BY m.mastered ASC, m.id DESC
-               LIMIT 12""",
-            (g.owner_id, photo_cutoff),
-        ).fetchall()
+        if eff_subject != "all":
+            photo_rows = conn.execute(
+                """SELECT m.id AS mistake_id, m.subject, m.question_text, m.knowledge_point, m.mastered,
+                          m.image_path,
+                          (SELECT l.id FROM desk_problem_logs l
+                           WHERE l.saved_mistake_id = m.id AND l.owner_user_id = m.owner_user_id
+                           ORDER BY l.id DESC LIMIT 1) AS log_id,
+                          (SELECT l.problem_label FROM desk_problem_logs l
+                           WHERE l.saved_mistake_id = m.id AND l.owner_user_id = m.owner_user_id
+                           ORDER BY l.id DESC LIMIT 1) AS problem_label,
+                          (SELECT l.stuck_reason FROM desk_problem_logs l
+                           WHERE l.saved_mistake_id = m.id AND l.owner_user_id = m.owner_user_id
+                           ORDER BY l.id DESC LIMIT 1) AS stuck_reason,
+                          (SELECT l.transfer_prompt FROM desk_problem_logs l
+                           WHERE l.saved_mistake_id = m.id AND l.owner_user_id = m.owner_user_id
+                           ORDER BY l.id DESC LIMIT 1) AS transfer_prompt
+                   FROM mistakes m
+                   WHERE m.owner_user_id = ?
+                     AND m.subject = ?
+                     AND m.image_path IS NOT NULL
+                     AND m.image_path != ''
+                     AND m.created_at >= ?
+                   ORDER BY m.mastered ASC, m.id DESC
+                   LIMIT 12""",
+                (g.owner_id, eff_subject, photo_cutoff),
+            ).fetchall()
+        else:
+            photo_rows = conn.execute(
+                """SELECT m.id AS mistake_id, m.subject, m.question_text, m.knowledge_point, m.mastered,
+                          m.image_path,
+                          (SELECT l.id FROM desk_problem_logs l
+                           WHERE l.saved_mistake_id = m.id AND l.owner_user_id = m.owner_user_id
+                           ORDER BY l.id DESC LIMIT 1) AS log_id,
+                          (SELECT l.problem_label FROM desk_problem_logs l
+                           WHERE l.saved_mistake_id = m.id AND l.owner_user_id = m.owner_user_id
+                           ORDER BY l.id DESC LIMIT 1) AS problem_label,
+                          (SELECT l.stuck_reason FROM desk_problem_logs l
+                           WHERE l.saved_mistake_id = m.id AND l.owner_user_id = m.owner_user_id
+                           ORDER BY l.id DESC LIMIT 1) AS stuck_reason,
+                          (SELECT l.transfer_prompt FROM desk_problem_logs l
+                           WHERE l.saved_mistake_id = m.id AND l.owner_user_id = m.owner_user_id
+                           ORDER BY l.id DESC LIMIT 1) AS transfer_prompt
+                   FROM mistakes m
+                   WHERE m.owner_user_id = ?
+                     AND m.image_path IS NOT NULL
+                     AND m.image_path != ''
+                     AND m.created_at >= ?
+                   ORDER BY m.mastered ASC, m.id DESC
+                   LIMIT 12""",
+                (g.owner_id, photo_cutoff),
+            ).fetchall()
 
     photo_candidates = rows_to_dicts(photo_rows)
     photo_candidates.sort(
@@ -2194,7 +2324,8 @@ def generate_weekend_drill():
         mid = int(r["mistake_id"])
         sr = str(r.get("stuck_reason") or "").strip()
         sr_label = STUCK_REASON_LABELS.get(sr, focus_label)
-        topic = str(r.get("knowledge_point") or "初三数学").strip()[:24]
+        card_sub = "科学" if str(r.get("subject") or "").strip() == "科学" else "数学"
+        topic = str(r.get("knowledge_point") or f"初三{card_sub}").strip()[:24]
         title = str(r.get("problem_label") or f"原图母题 · {topic}").strip()[:32]
         clue = str(r.get("transfer_prompt") or "").strip()
         if not clue:
@@ -2203,12 +2334,17 @@ def generate_weekend_drill():
             {
                 "mistake_id": mid,
                 "log_id": int(r["log_id"]) if r.get("log_id") else None,
+                "subject": card_sub,
                 "title": title,
                 "topic_tag": topic,
                 "stuck_reason_label": sr_label,
                 "question_text": str(r.get("question_text") or "")[:360],
                 "image_url": f"/api/mistakes/{mid}/image",
-                "first_step_goal": "限 90 秒：用笔直接在图上圈出漏看条件或试画第 1 条草线，无需算完。",
+                "first_step_goal": (
+                    "限 90 秒：在图上标出受力/电路/关键量并列出第一步核心公式，无需算完。"
+                    if card_sub == "科学"
+                    else "限 90 秒：用笔直接在图上圈出漏看条件或试画第 1 条草线，无需算完。"
+                ),
                 "self_check_clue": clue[:140],
             }
         )
@@ -2217,6 +2353,7 @@ def generate_weekend_drill():
 
     return jsonify(
         {
+            "subject": eff_subject,
             "focus_reason": focus_reason,
             "focus_label": focus_label,
             "source_count": len(filtered),

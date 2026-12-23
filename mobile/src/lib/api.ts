@@ -1542,6 +1542,7 @@ export const api = {
     days?: number
     focus_reason?: DeskStuckReason | ''
     count?: number
+    subject?: DeskSubject | 'all'
   }) =>
     request<DeskWeekendDrillResponse>('/api/desk/weekend-drill', {
       method: 'POST',
@@ -1580,14 +1581,19 @@ export const api = {
         device_name: opts?.deviceName || '灯杆观察眼',
       }),
     }),
-  bindDeskTrustedCamera: (sessionId: string, cameraToken: string, deviceName = '灯杆观察眼') =>
+  bindDeskTrustedCamera: (
+    sessionId: string,
+    cameraToken: string,
+    deviceName = '灯杆观察眼',
+    client = 'ios-app'
+  ) =>
     request<{ ok: boolean; trusted_device: DeskTrustedDeviceCredentials }>(
       `/api/desk/sessions/${sessionId}/camera/bind`,
       {
         method: 'POST',
         skipAuth: true,
         headers: { 'X-Desk-Camera-Token': cameraToken },
-        body: JSON.stringify({ device_name: deviceName, client: 'ios-app' }),
+        body: JSON.stringify({ device_name: deviceName, client }),
       }
     ),
   autoConnectDeskCamera: (deviceToken: string, client = 'ios-app') =>
@@ -1746,6 +1752,35 @@ export const api = {
         body: JSON.stringify({ image_b64: imageB64 }),
       }
     ),
+  getDeskLiveFrameMeta: (sessionId: string) =>
+    request<DeskLiveFrameMeta>(`/api/desk/sessions/${sessionId}/live-frame?meta=1`, {
+      timeoutMs: 4500,
+    }),
+  uploadDeskLiveFrame: (sessionId: string, imageB64: string, cameraToken?: string) =>
+    request<{ ok: boolean; live_revision: number }>(
+      `/api/desk/sessions/${sessionId}/live-frame`,
+      {
+        method: 'POST',
+        skipAuth: Boolean(cameraToken),
+        timeoutMs: 8000,
+        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        body: JSON.stringify({ image_b64: imageB64 }),
+      }
+    ),
+  uploadDeskLiveFrameFile: (sessionId: string, fileUri: string, cameraToken?: string) =>
+    requestForm<{ ok: boolean; live_revision: number }>(
+      `/api/desk/sessions/${sessionId}/live-frame`,
+      () => {
+        const fd = new FormData()
+        fd.append('file', { uri: fileUri, name: 'live.jpg', type: 'image/jpeg' } as any)
+        return fd
+      },
+      {
+        skipAuth: Boolean(cameraToken),
+        timeoutMs: 8000,
+        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+      }
+    ),
   uploadDeskSheetFrameFile: (sessionId: string, fileUri: string, cameraToken?: string) =>
     requestForm<{ ok: boolean; sheet_revision: number }>(
       `/api/desk/sessions/${sessionId}/sheet-frame`,
@@ -1779,7 +1814,7 @@ export function authedImageSource(path: string, authToken: string | null) {
 
 export function deskImageSource(
   sessionId: string,
-  kind: 'clean-frame' | 'draft-frame' | 'preview-frame' | 'sheet-frame',
+  kind: 'clean-frame' | 'draft-frame' | 'preview-frame' | 'sheet-frame' | 'live-frame',
   rev: number,
   authToken: string | null
 ) {
@@ -2261,10 +2296,23 @@ export type DeskCameraCommand = {
   ts: number
 }
 
+export type DeskCameraExposure = 'anti_glare' | 'standard' | 'bright'
+
 export type DeskCameraSettings = {
   zoom: 1 | 1.5 | 2
   rotation: 0 | 90 | 180 | 270
   dim_screen: boolean
+  exposure?: DeskCameraExposure
+  live_view?: boolean
+}
+
+export type DeskLiveFrameMeta = {
+  has_live_frame: boolean
+  live_revision: number
+  live_view: boolean
+  camera_connected: boolean
+  paused: boolean
+  ended: boolean
 }
 
 export type DeskSessionState = {
@@ -2284,6 +2332,8 @@ export type DeskSessionState = {
   camera_telemetry?: DeskCameraTelemetry | null
   has_preview_frame?: boolean
   preview_revision?: number
+  has_live_frame?: boolean
+  live_revision?: number
   has_sheet_frame?: boolean
   sheet_revision?: number
   sheet_items?: DeskSheetItem[]
@@ -2382,6 +2432,7 @@ export type DeskAutoConnectResponse =
 
 export type DeskWeekendDrillItem = {
   title: string
+  subject?: DeskSubject
   topic_tag: string
   stuck_reason_label: string
   problem_text: string
@@ -2392,6 +2443,7 @@ export type DeskWeekendDrillItem = {
 export type DeskRealPhotoDrillCard = {
   mistake_id: number
   log_id: number | null
+  subject?: DeskSubject
   title: string
   topic_tag: string
   stuck_reason_label: string
@@ -2402,6 +2454,7 @@ export type DeskRealPhotoDrillCard = {
 }
 
 export type DeskWeekendDrillResponse = {
+  subject?: string
   focus_reason: string
   focus_label: string
   source_count: number
