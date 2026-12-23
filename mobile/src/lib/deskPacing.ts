@@ -200,6 +200,7 @@ export function isDeskSessionVisuallyEqual(
     (prev.camera_telemetry?.battery_pct ?? null) !== (next.camera_telemetry?.battery_pct ?? null) ||
     Boolean(prev.camera_telemetry?.charging) !== Boolean(next.camera_telemetry?.charging) ||
     (prev.camera_telemetry?.thermal ?? 'nominal') !== (next.camera_telemetry?.thermal ?? 'nominal') ||
+    (prev.camera_telemetry?.lan_preview_url ?? null) !== (next.camera_telemetry?.lan_preview_url ?? null) ||
     Boolean(prev.has_preview_frame) !== Boolean(next.has_preview_frame) ||
     (prev.preview_revision ?? 0) !== (next.preview_revision ?? 0) ||
     Boolean(prev.has_live_frame) !== Boolean(next.has_live_frame) ||

@@ -98,6 +98,8 @@ export default function DeskCameraScreen({ navigation }: any) {
   const lastRemoteSettingsKeyRef = useRef<string>('1:0:false:standard:false')
   const captureInFlightRef = useRef(false)
   const livePushInFlightRef = useRef(false)
+  const thermalLevelRef = useRef<'nominal' | 'fair' | 'serious' | 'critical'>('nominal')
+  const netDegradedRef = useRef(false)
   const statusPollInFlightRef = useRef(false)
   const lastCamEtagRef = useRef<string | null>(null)
   const consecutivePollErrorsRef = useRef(0)
@@ -798,6 +800,7 @@ export default function DeskCameraScreen({ navigation }: any) {
       } else if (ev.type === 'low_sharpness') {
         setStatusText('⚠️ 画面略偏糊，建议稳定灯杆或调整纸面反光')
       } else if (ev.type === 'thermal_state') {
+        thermalLevelRef.current = ev.level
         void reportDeviceTelemetry(true, ev.level)
         if (ev.level === 'critical') {
           setDimScreen(true)
@@ -827,17 +830,30 @@ export default function DeskCameraScreen({ navigation }: any) {
     return () => sub.remove()
   }, [])
 
-  // 按需实时推流：优先走零快门原生预览帧直出（2fps、零快门声、零对焦干扰），老桥接回退至轻拍
+  // 按需实时推流：优先走零快门原生预览帧直出 + 温控/弱网 RTT 自适应节流（绝不积压上传、过热自动降频）
   useEffect(() => {
     if (!paired || remoteEnded || remotePaused || !remoteLiveView || !cameraReady) return
     if (!deskCameraNative.isSupported) return
     let cancelled = false
     let timerId: ReturnType<typeof setTimeout> | null = null
     const useZeroShutter = deskCameraNative.supportsLiveFrameGrab()
-    const intervalMs = useZeroShutter ? 500 : 950
 
     const pushOnce = async () => {
       if (cancelled) return
+      const thermal = thermalLevelRef.current
+      const degraded = netDegradedRef.current
+      const baseIntervalMs =
+        thermal === 'critical'
+          ? 2500
+          : thermal === 'serious' || degraded
+            ? 1200
+            : useZeroShutter
+              ? 500
+              : 950
+      const targetEdge = thermal === 'critical' ? 480 : thermal === 'serious' || degraded ? 560 : 720
+      const targetQuality = thermal === 'critical' ? 0.45 : thermal === 'serious' || degraded ? 0.5 : 0.58
+
+      let nextDelayMs = baseIntervalMs
       const info = pairedRef.current
       const busyBlocked = !useZeroShutter && captureInFlightRef.current
       if (
@@ -849,12 +865,13 @@ export default function DeskCameraScreen({ navigation }: any) {
         !livePushInFlightRef.current
       ) {
         livePushInFlightRef.current = true
+        const startedAt = Date.now()
         let tempUri: string | null = null
         try {
           if (useZeroShutter) {
             const cap = await deskCameraNative.grabLiveFrameFile({
-              maxEdge: 720,
-              quality: 0.58,
+              maxEdge: targetEdge,
+              quality: targetQuality,
             })
             tempUri = cap.uri
             if (!cancelled) {
@@ -863,8 +880,8 @@ export default function DeskCameraScreen({ navigation }: any) {
           } else if (deskCameraNative.supportsFileCapture()) {
             const cap = await deskCameraNative.captureStillFile({
               deskew: false,
-              maxEdge: 720,
-              quality: 0.56,
+              maxEdge: targetEdge,
+              quality: targetQuality,
             })
             tempUri = cap.uri
             if (!cancelled) {
@@ -873,19 +890,22 @@ export default function DeskCameraScreen({ navigation }: any) {
           } else {
             const b64 = await deskCameraNative.captureStillJpeg({
               deskew: false,
-              maxEdge: 720,
-              quality: 0.56,
+              maxEdge: targetEdge,
+              quality: targetQuality,
             })
             if (!cancelled) {
               await api.uploadDeskLiveFrame(info.sessionId, b64, info.cameraToken)
             }
           }
+          const rttMs = Date.now() - startedAt
+          nextDelayMs = Math.max(baseIntervalMs, Math.min(4000, Math.round(rttMs * 1.4)))
         } catch (err: any) {
           if (err?.status === 401 && !cancelled) {
             cancelled = true
             stopAndEndSession('伴学会话已结束，摄像头已自动关闭')
             return
           }
+          nextDelayMs = Math.min(4000, baseIntervalMs * 2)
         } finally {
           deskCameraNative.cleanupTempFile(tempUri)
           livePushInFlightRef.current = false
@@ -894,7 +914,7 @@ export default function DeskCameraScreen({ navigation }: any) {
       if (!cancelled) {
         timerId = setTimeout(() => {
           void pushOnce()
-        }, intervalMs)
+        }, nextDelayMs)
       }
     }
 
@@ -941,6 +961,7 @@ export default function DeskCameraScreen({ navigation }: any) {
         )
         if (cancelled || !mountedRef.current) return
         consecutivePollErrorsRef.current = 0
+        netDegradedRef.current = false
         setNetDegraded(false)
         if (res.notModified) {
           return
@@ -1005,6 +1026,7 @@ export default function DeskCameraScreen({ navigation }: any) {
         }
         consecutivePollErrorsRef.current += 1
         if (consecutivePollErrorsRef.current >= 2) {
+          netDegradedRef.current = true
           setNetDegraded(true)
         }
       } finally {

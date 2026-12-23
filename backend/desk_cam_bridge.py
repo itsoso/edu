@@ -25,6 +25,7 @@ import logging
 import os
 import secrets
 import signal
+import socket
 import sys
 import threading
 import time
@@ -591,6 +592,23 @@ class DeskCameraBridgeClient:
         )
         return status == 200
 
+    def send_telemetry(self, lan_preview_url: str | None = None) -> bool:
+        """上报硬件摄像头桥接状态及可选局域网直连地址，供观测台同 Wi-Fi 下开启 5fps 低延迟直连."""
+        if not self.session_id or not self.camera_token:
+            return False
+        payload: dict[str, Any] = {
+            "battery_pct": None,
+            "charging": True,
+            "thermal": "nominal",
+        }
+        if lan_preview_url:
+            payload["lan_preview_url"] = lan_preview_url
+        status, _data = self._json_post(
+            f"/api/desk/sessions/{self.session_id}/camera-telemetry",
+            payload,
+        )
+        return status == 200
+
     def execute_command(self, cmd: dict[str, Any], raw_image: Image.Image) -> bool:
         action = str(cmd.get("action") or "")
         cmd_id = str(cmd.get("id") or "")
@@ -645,18 +663,31 @@ class DeskCameraBridgeClient:
         )
         return status == 200
 
+    def _safe_cam_params(self) -> tuple[float, int, str]:
+        cfg = self.camera_settings or {}
+        try:
+            zoom = float(cfg.get("zoom") or 1.0)
+        except (TypeError, ValueError):
+            zoom = 1.0
+        try:
+            rot = int(cfg.get("rotation") or 0)
+        except (TypeError, ValueError):
+            rot = 0
+        exp = str(cfg.get("exposure") or "standard")
+        return zoom, rot, exp
+
     def push_live_frame_if_enabled(self, raw_image: Image.Image) -> bytes | None:
         """仅当观测台打开实时取景时，推送 720p 轻量裸 JPEG 到 /live-frame 并返回字节供局域网复用."""
         if self.paused or self.ended or not self.session_id:
             return None
         if not bool(self.camera_settings.get("live_view", False)):
             return None
-        cfg = self.camera_settings
+        zoom, rot, exp = self._safe_cam_params()
         img = self.processor.apply_camera_settings(
             raw_image,
-            zoom=float(cfg.get("zoom") or 1.0),
-            rotation=int(cfg.get("rotation") or 0),
-            exposure=str(cfg.get("exposure") or "standard"),
+            zoom=zoom,
+            rotation=rot,
+            exposure=exp,
             deskew=False,
             pencil_boost=False,
             max_edge=720,
@@ -777,6 +808,19 @@ def _open_video_source(source: str) -> Any:
     return cap
 
 
+def _detect_lan_ipv4() -> str | None:
+    """探测本机局域网 IPv4（纯本地路由表查询，不向外发包）."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("192.0.2.1", 80))
+        ip = sock.getsockname()[0]
+        return ip if ip and not ip.startswith("127.") else None
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
 def _read_pil_frame(cap: Any) -> Image.Image | None:
     import cv2  # type: ignore
 
@@ -805,13 +849,17 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
     )
 
     lan_srv: _LanMjpegServer | None = None
+    lan_advertised_url: str | None = None
     if args.lan_port > 0:
         tok = secrets.token_urlsafe(12)
         lan_srv = _LanMjpegServer(args.lan_host, args.lan_port, tok)
         lan_srv.start()
+        pub_ip = _detect_lan_ipv4() if args.lan_host == "0.0.0.0" else args.lan_host
+        if pub_ip and not pub_ip.startswith("127."):
+            lan_advertised_url = f"http://{pub_ip}:{args.lan_port}/frame.jpg?token={tok}"
         logger.info(
             "局域网低延迟预览已就绪: http://%s:%d/stream.mjpg?token=%s",
-            args.lan_host,
+            pub_ip or args.lan_host,
             args.lan_port,
             tok,
         )
@@ -823,11 +871,13 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
                 lan_srv.stop()
             return 1
         logger.info("配对成功，已绑定固定书桌机位 (%s)", client.state_path)
+        client.send_telemetry(lan_preview_url=lan_advertised_url)
 
     grabber: LatestFrameGrabber | None = None
     live_interval = 1.0 / max(0.5, min(3.0, float(args.live_fps)))
     last_status_ts = 0.0
     last_live_ts = 0.0
+    last_lan_ts = 0.0
     last_motion_ts = 0.0
     last_idle_ts = 0.0
 
@@ -844,6 +894,7 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
                     return 1
                 if client.auto_connect():
                     logger.info("检测到观测台已开启伴学会话 %s，自动唤醒摄像头！", client.session_id)
+                    client.send_telemetry(lan_preview_url=lan_advertised_url)
                 else:
                     time.sleep(3.0)
                     continue
@@ -885,13 +936,32 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
                 continue
 
             now = time.monotonic()
-            # 1. 按需推送实时预览帧（裸 JPEG 直传，仅观测台展开实时画面时消耗带宽）
-            if bool(client.camera_settings.get("live_view", False)) and (now - last_live_ts) >= live_interval:
-                last_live_ts = now
-                jpg = client.push_live_frame_if_enabled(img)
-                if lan_srv and jpg:
-                    lan_srv.set_frame(jpg, active=True)
-            elif lan_srv and not bool(client.camera_settings.get("live_view", False)):
+            # 1. 按需推送实时预览帧：局域网 LAN 服务以 ~5fps 极速刷新，云中继按 live_fps 节流推送（异常隔离防崩溃）
+            live_on = bool(client.camera_settings.get("live_view", False))
+            if live_on:
+                if lan_srv and (now - last_lan_ts) >= 0.2:
+                    last_lan_ts = now
+                    try:
+                        z, rot, exp = client._safe_cam_params()
+                        lan_img = client.processor.apply_camera_settings(
+                            img,
+                            zoom=z,
+                            rotation=rot,
+                            exposure=exp,
+                            deskew=False,
+                            pencil_boost=False,
+                            max_edge=840,
+                        )
+                        lan_srv.set_frame(client.processor.encode_jpeg(lan_img, quality=68), active=True)
+                    except Exception as e:
+                        logger.warning("局域网预览帧编码失败，已跳过本帧: %s", e)
+                if (now - last_live_ts) >= live_interval:
+                    last_live_ts = now
+                    try:
+                        client.push_live_frame_if_enabled(img)
+                    except Exception as e:
+                        logger.warning("云端实时预览推帧失败，已跳过本帧: %s", e)
+            elif lan_srv:
                 lan_srv.set_frame(None, active=False)
 
             # 2. 本地 1fps 停笔 / 遮挡 / 反复擦改检测

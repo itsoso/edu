@@ -1459,6 +1459,7 @@ export default function DeskScreen({ navigation, route }: any) {
       latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
       latestCameraAgeRef.current = st.camera_last_seen_age_sec ?? 0
       setSession(st)
+      setLastFinishSummary(null)
       setActiveHint(null)
       setActiveVerification(null)
       setShowCleanOverlay(false)
@@ -1611,23 +1612,32 @@ export default function DeskScreen({ navigation, route }: any) {
   )
 
   const handleRemoteCameraCapture = useCallback(
-    async (action: 'capture_clean' | 'capture_draft' | 'capture_preview') => {
+    async (
+      action: 'capture_clean' | 'capture_draft' | 'capture_preview',
+      cropRegion?: FocusBox
+    ) => {
       const sid = sessionRef.current?.session_id
       if (!sid || remoteShutterBusyRef.current) return
       setError(null)
       remoteShutterBusyRef.current = true
       setRemoteShutterBusy(true)
       try {
-        await api.sendDeskCameraCommand(sid, action)
+        if (cropRegion) {
+          await api.sendDeskCameraCommand(sid, action, { cropRegion })
+        } else {
+          await api.sendDeskCameraCommand(sid, action)
+        }
         // 触发 6 秒 700ms 快刷突发期，缩短头顶相机出图回显延迟
         fastPollUntilRef.current = Date.now() + 6000
         triggerPollNowRef.current?.()
         showToastNotice(
           action === 'capture_clean'
-            ? '已通知头顶 iPhone 拍摄干净原题，请移开手静止约 2 秒…'
+            ? cropRegion
+              ? '✂️ 已通知摄像头高分抓拍并自动裁出框中单题，请移开手静止约 2 秒…'
+              : '已通知摄像头拍摄干净原题，请移开手静止约 2 秒…'
             : action === 'capture_preview'
-              ? '正在让头顶 iPhone 回传一张取景校准图（约 2 秒）…'
-              : '已通知头顶 iPhone 同步最新草稿…',
+              ? '正在让摄像头回传一张取景校准图（约 2 秒）…'
+              : '已通知摄像头同步最新草稿…',
           3500
         )
       } catch (e: any) {
@@ -1640,6 +1650,13 @@ export default function DeskScreen({ navigation, route }: any) {
       }
     },
     [showToastNotice]
+  )
+
+  const handleCaptureCleanCropped = useCallback(
+    (cropRegion: FocusBox) => {
+      void handleRemoteCameraCapture('capture_clean', cropRegion)
+    },
+    [handleRemoteCameraCapture]
   )
 
   const handleUpdateCameraSettings = useCallback(
@@ -2638,10 +2655,12 @@ export default function DeskScreen({ navigation, route }: any) {
                 cameraConnected={session.camera_connected}
                 paused={session.paused}
                 cameraSettings={session.camera_settings}
+                lanPreviewUrl={session.camera_telemetry?.lan_preview_url}
                 remoteShutterBusy={remoteShutterBusy}
                 onToggleLiveView={handleToggleLiveView}
                 onUpdateCameraSettings={handleUpdateCameraSettingsVoid}
                 onCaptureClean={triggerCaptureCleanFromStrip}
+                onCaptureCleanCropped={handleCaptureCleanCropped}
                 onScanSheet={handleScanSheetVoid}
                 onOpenLightbox={openLightboxSource}
               />
@@ -2650,6 +2669,18 @@ export default function DeskScreen({ navigation, route }: any) {
               <DeskFinishSummaryCard
                 summary={lastFinishSummary}
                 formatDuration={formatDuration}
+                nextPlanTitle={
+                  eveningPlan?.items?.find((it) => it.status === 'pending')?.title ?? null
+                }
+                startingNext={startingProblem}
+                onStartNextProblem={() => {
+                  const nextPending = eveningPlan?.items?.find((it) => it.status === 'pending')
+                  if (nextPending) {
+                    void handleStartFromEveningPlan(nextPending)
+                  } else {
+                    void handleStartProblem('')
+                  }
+                }}
                 onDismiss={handleDismissFinishSummary}
               />
             )}
@@ -2856,11 +2887,13 @@ export default function DeskScreen({ navigation, route }: any) {
                   cameraConnected={session.camera_connected}
                   paused={session.paused}
                   cameraSettings={session.camera_settings}
+                  lanPreviewUrl={session.camera_telemetry?.lan_preview_url}
                   remoteShutterBusy={remoteShutterBusy}
                   compact
                   onToggleLiveView={handleToggleLiveView}
                   onUpdateCameraSettings={handleUpdateCameraSettingsVoid}
                   onCaptureClean={triggerCaptureCleanFromStrip}
+                  onCaptureCleanCropped={handleCaptureCleanCropped}
                   onCaptureDraft={triggerCaptureDraftFromStrip}
                   onOpenLightbox={openLightboxSource}
                 />
@@ -3613,6 +3646,7 @@ export default function DeskScreen({ navigation, route }: any) {
                 onRequestFocusedHint={(box) => void handleRequestHint({ focusRegion: box })}
                 onCapturePreview={handleCapturePreviewFromPanel}
                 onCaptureClean={triggerCaptureCleanFromStrip}
+                onCaptureCleanCropped={handleCaptureCleanCropped}
                 onUpdateCameraSettings={handleUpdateCameraSettingsVoid}
               />
             )}

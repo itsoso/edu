@@ -310,3 +310,75 @@ def test_raw_jpeg_live_upload_and_bridge_sharpness_gate(client, helpers):
         d.line((20, y, 300, y), fill=(20, 20, 20), width=2)
     assert DeskFrameProcessor.compute_sharpness_score(crisp) > DeskFrameProcessor.compute_sharpness_score(flat) + 10.0
     assert DeskFrameProcessor.pick_sharpest_frame([flat, crisp, flat]) is crisp
+
+
+def test_capture_clean_with_crop_region_and_lan_url_validation(client, helpers, monkeypatch):
+    helpers.register_student(client, username="crop_lan_kid")
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    pair = client.post("/api/desk/pair", json={"code": sess["pair_code"]}).get_json()
+    cam_token = pair["camera_token"]
+
+    # Disable real T0 background LLM calls during image crop test
+    from desk_models import get_desk_vision
+
+    monkeypatch.setattr(get_desk_vision(), "configured", lambda: False)
+
+    # 1. Valid RFC1918 LAN preview URL is accepted; external/loopback/privileged ports are rejected
+    good_lan = "http://192.168.1.88:8765/frame.jpg?token=Abc_123-xyz"
+    r_ok = client.post(
+        f"/api/desk/sessions/{sid}/camera-telemetry",
+        json={"thermal": "nominal", "charging": True, "lan_preview_url": good_lan},
+        headers={"X-Desk-Camera-Token": cam_token},
+    )
+    assert r_ok.status_code == 200
+    st1 = client.get(f"/api/desk/sessions/{sid}").get_json()
+    assert st1["camera_telemetry"]["lan_preview_url"] == good_lan
+
+    for bad_url in (
+        "http://8.8.8.8:8765/frame.jpg?token=abc",
+        "http://127.0.0.1:8765/frame.jpg?token=abc",
+        "http://169.254.169.254:8765/frame.jpg?token=abc",
+        "http://192.168.1.88:80/frame.jpg?token=abc",
+        "http://192.168.1.88:8765/admin?token=abc",
+        "https://evil.example.com:8765/frame.jpg?token=abc",
+    ):
+        client.post(
+            f"/api/desk/sessions/{sid}/camera-telemetry",
+            json={"thermal": "nominal", "lan_preview_url": bad_url},
+            headers={"X-Desk-Camera-Token": cam_token},
+        )
+        st_chk = client.get(f"/api/desk/sessions/{sid}").get_json()
+        assert "lan_preview_url" not in (st_chk.get("camera_telemetry") or {})
+
+    # 2. Issue capture_clean with crop_region -> clean-frame is cropped automatically in /dev/shm
+    r_cmd = client.post(
+        f"/api/desk/sessions/{sid}/camera-command",
+        json={"action": "capture_clean", "crop_region": {"x1": 0.1, "y1": 0.1, "x2": 0.5, "y2": 0.5}},
+    )
+    assert r_cmd.status_code == 200
+
+    big_jpg = _make_jpeg((235, 235, 235), size=(1000, 1000))
+    r_up = client.post(
+        f"/api/desk/sessions/{sid}/clean-frame",
+        data={"file": (BytesIO(big_jpg), "clean.jpg")},
+        content_type="multipart/form-data",
+        headers={"X-Desk-Camera-Token": cam_token},
+    )
+    assert r_up.status_code == 202
+    cropped_bytes = client.get(f"/api/desk/sessions/{sid}/clean-frame").data
+    with Image.open(BytesIO(cropped_bytes)) as cropped_img:
+        # 0.4 + 2*0.03 pad = 0.46 -> ~460x460, much smaller than 1000x1000
+        assert cropped_img.width < 600 and cropped_img.height < 600
+
+    # Second upload without crop_region stays full 1000x1000 (pending_clean_crop was consumed once)
+    r_up2 = client.post(
+        f"/api/desk/sessions/{sid}/clean-frame",
+        data={"file": (BytesIO(big_jpg), "clean2.jpg")},
+        content_type="multipart/form-data",
+        headers={"X-Desk-Camera-Token": cam_token},
+    )
+    assert r_up2.status_code == 202
+    full_bytes = client.get(f"/api/desk/sessions/{sid}/clean-frame").data
+    with Image.open(BytesIO(full_bytes)) as full_img:
+        assert full_img.width == 1000 and full_img.height == 1000

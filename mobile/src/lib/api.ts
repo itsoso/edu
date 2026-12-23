@@ -1317,14 +1317,18 @@ export const api = {
     }),
   sendDeskCameraCommand: (
     sessionId: string,
-    action: 'capture_clean' | 'capture_draft' | 'capture_preview' | 'capture_sheet'
+    action: 'capture_clean' | 'capture_draft' | 'capture_preview' | 'capture_sheet',
+    opts?: { cropRegion?: { x1: number; y1: number; x2: number; y2: number } }
   ) =>
     request<{ ok: boolean; command: DeskCameraCommand }>(
       `/api/desk/sessions/${sessionId}/camera-command`,
       {
         method: 'POST',
         timeoutMs: 8000,
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({
+          action,
+          ...(opts?.cropRegion ? { crop_region: opts.cropRegion } : {}),
+        }),
       }
     ),
   updateDeskCameraSettings: (
@@ -2066,6 +2070,7 @@ export type DeskCameraTelemetry = {
   battery_pct: number | null
   charging: boolean
   thermal: 'nominal' | 'fair' | 'serious' | 'critical'
+  lan_preview_url?: string | null
   updated_at?: number
 }
 

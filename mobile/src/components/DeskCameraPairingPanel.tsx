@@ -61,7 +61,7 @@ const DeskCameraPairingPanel = React.memo(function DeskCameraPairingPanel({
   const hotThermal =
     telemetry && (telemetry.thermal === 'serious' || telemetry.thermal === 'critical')
   const sq = (v: string) => `'${v.replace(/'/g, "'\\''")}'`
-  const hwCmd = `python3 backend/desk_cam_bridge.py --server ${sq(API_BASE_URL)} --source usb:0 --code ${sq(session?.pair_code || '<6位配对码>')}`
+  const hwCmd = `python3 backend/desk_cam_bridge.py --server ${sq(API_BASE_URL)} --source usb:0 --code ${sq(session?.pair_code || '<6位配对码>')} --lan-host 0.0.0.0 --lan-port 8765`
 
   return (
     <View style={[styles.sidePanel, isTablet && { flex: 2 }]}>

@@ -55,6 +55,7 @@ type Props = {
   onRequestFocusedHint: (box: RailFocusBox) => void
   onCapturePreview: () => void
   onCaptureClean?: () => void
+  onCaptureCleanCropped?: (box: RailFocusBox) => void
   onUpdateCameraSettings: (
     patch: Partial<DeskCameraSettings>,
     triggerPreview?: boolean
@@ -88,6 +89,7 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
   onRequestFocusedHint,
   onCapturePreview,
   onCaptureClean,
+  onCaptureCleanCropped,
   onUpdateCameraSettings,
 }: Props) {
   const exposure = normalizeDeskExposure(session.camera_settings?.exposure)
@@ -435,11 +437,13 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
             cameraConnected={session.camera_connected}
             paused={session.paused}
             cameraSettings={session.camera_settings}
+            lanPreviewUrl={session.camera_telemetry?.lan_preview_url}
             remoteShutterBusy={remoteShutterBusy}
             compact
             onToggleLiveView={(enabled) => onUpdateCameraSettings({ live_view: enabled }, false)}
             onUpdateCameraSettings={onUpdateCameraSettings}
             onCaptureClean={onCaptureClean}
+            onCaptureCleanCropped={onCaptureCleanCropped}
             onOpenLightbox={onOpenLightbox}
           />
         ) : null}

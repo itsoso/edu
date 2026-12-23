@@ -292,6 +292,7 @@ def post_camera_telemetry(session_id: str):
         battery_pct=payload.get("battery_pct"),
         charging=bool(payload.get("charging", False)),
         thermal=str(payload.get("thermal") or "nominal").strip().lower(),
+        lan_preview_url=payload.get("lan_preview_url"),
     )
     if not ok:
         return jsonify({"error": "session_not_found"}), 404
@@ -571,12 +572,17 @@ def get_desk_session(session_id: str):
 @bp.post("/api/desk/sessions/<session_id>/camera-command")
 @student_only
 def issue_camera_command(session_id: str):
-    """由 iPad 远程触发头顶 iPhone 拍照 (capture_clean / capture_draft / capture_preview / capture_sheet), 避免起身晃动灯杆."""
+    """由观测台远程触发摄像头拍照 (capture_clean / capture_draft / capture_preview / capture_sheet)，支持实时画面单题选区直裁."""
     payload = request.get_json(silent=True) or {}
     action = str(payload.get("action", "")).strip()
     if action not in ("capture_clean", "capture_draft", "capture_preview", "capture_sheet"):
         return jsonify({"error": "invalid_camera_action"}), 400
-    cmd = desk_store.issue_camera_command(session_id, g.owner_id, action)
+    cmd = desk_store.issue_camera_command(
+        session_id,
+        g.owner_id,
+        action,
+        crop_region=payload.get("crop_region"),
+    )
     if not cmd:
         return jsonify({"error": "session_not_active"}), 409
     return jsonify({"ok": True, "command": cmd})
@@ -1135,13 +1141,18 @@ def upload_live_frame(session_id: str):
 
 @bp.post("/api/desk/sessions/<session_id>/clean-frame")
 def upload_clean_frame(session_id: str):
-    """T0 定格干净原题图 -> 后台异步触发 Qwen 读题 + Gemini 预解蓝图."""
+    """T0 定格干净原题图 -> 若观测台从实时画面点选了单题框则先在纯内存自动高分直裁，再异步触发 Qwen 读题 + Gemini 预解."""
     s, err = _resolve_camera_or_student_session(session_id)
     if err:
         return err
     raw = _read_uploaded_image_bytes()
     if not raw:
         return jsonify({"error": "invalid_image"}), 400
+    crop_box = desk_store.consume_pending_clean_crop(s.session_id)
+    if crop_box:
+        cropped = crop_clean_problem_region(raw, crop_box)
+        if cropped:
+            raw = cropped
     res = desk_store.set_clean_frame(s, raw)
     if not res:
         return jsonify({"error": "session_paused_or_ended"}), 409

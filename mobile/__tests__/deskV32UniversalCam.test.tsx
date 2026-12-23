@@ -6,6 +6,7 @@ import DeskLiveCameraView from '../src/components/DeskLiveCameraView'
 import DeskCameraPairingPanel from '../src/components/DeskCameraPairingPanel'
 import DeskPhoneThumbBar from '../src/components/DeskPhoneThumbBar'
 import DeskHistorySection from '../src/components/DeskHistorySection'
+import DeskFinishSummaryCard from '../src/components/DeskFinishSummaryCard'
 import { parseVoiceCommand } from '../src/lib/deskVoice'
 import {
   clearDeskDeviceRole,
@@ -405,5 +406,54 @@ describe('Build 32 双角色持久化、实时画面窗与硬件摄像头桥接�
     })
     expect(onGen).toHaveBeenCalledWith('', '科学')
     act(() => tree.unmount())
+  })
+
+  it('DeskFinishSummaryCard 支持收笔后 1 键直达下一题，且 isDeskSessionVisuallyEqual 感知 lan_preview_url', () => {
+    const onNext = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskFinishSummaryCard
+          summary={{
+            ok: true,
+            log_id: 9,
+            saved_mistake_id: null,
+            summary: {
+              problem_label: '第 23 题',
+              subject: '数学',
+              topic_tag: '圆的切线',
+              duration_sec: 240,
+              hints_count: 1,
+              misread_count: 0,
+              parked: false,
+              park_note: '',
+              transfer_prompt: '',
+            },
+          }}
+          formatDuration={(s) => `${s}s`}
+          nextPlanTitle="科学力学第 28 题"
+          onStartNextProblem={onNext}
+          onDismiss={jest.fn()}
+        />
+      )
+    })
+    act(() => {
+      findPressableWithText(tree.root, '继续下一项：科学力学第 28 题').props.onPress()
+    })
+    expect(onNext).toHaveBeenCalledTimes(1)
+    act(() => tree.unmount())
+
+    const s1 = makeSession({
+      camera_telemetry: { battery_pct: null, charging: true, thermal: 'nominal', lan_preview_url: null },
+    })
+    const s2 = makeSession({
+      camera_telemetry: {
+        battery_pct: null,
+        charging: true,
+        thermal: 'nominal',
+        lan_preview_url: 'http://192.168.1.50:8765/frame.jpg?token=abc',
+      },
+    })
+    expect(isDeskSessionVisuallyEqual(s1, s2)).toBe(false)
   })
 })

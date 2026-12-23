@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Allow home LAN private-IP hardware camera direct previews (192.168.x.x / 10.x.x.x / 172.16-31.x.x) -->
+    <base-config cleartextTrafficPermitted="true" />
+    <!-- Strictly enforce HTTPS-only for production backend -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">edu.executor.life</domain>
+    </domain-config>
+</network-security-config>

@@ -11,14 +11,17 @@
 from __future__ import annotations
 
 import datetime as dt
+import ipaddress
 import json
 import os
 import random
+import re
 import secrets
 import sqlite3
 import tempfile
 import threading
 import time
+import urllib.parse
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -235,6 +238,7 @@ class DeskSession:
     sheet_revision: int = 0
     sheet_items: list[dict[str, Any]] = field(default_factory=list)
     pending_camera_cmd: dict[str, Any] | None = None
+    pending_clean_crop: dict[str, Any] | None = None
 
     paused: bool = False
     occluded: bool = False
@@ -271,6 +275,7 @@ class DeskSession:
             "sheet_revision": self.sheet_revision,
             "sheet_items": list(self.sheet_items),
             "pending_camera_cmd": self.pending_camera_cmd,
+            "pending_clean_crop": self.pending_clean_crop,
             "paused": self.paused,
             "occluded": self.occluded,
             "ended": self.ended,
@@ -653,28 +658,86 @@ class DeskSessionStore:
             self._save(conn, s, "session_created")
             return s
 
+    @staticmethod
+    def _sanitize_lan_preview_url(raw_url: Any) -> str | None:
+        """严格校验硬件摄像头上报的局域网直连地址：仅允许 RFC1918 私有 IPv4 + 非特权端口 + /frame.jpg?token=..."""
+        if not isinstance(raw_url, str):
+            return None
+        url = raw_url.strip()
+        if not url or len(url) > 200:
+            return None
+        try:
+            parsed = urllib.parse.urlparse(url)
+        except ValueError:
+            return None
+        if parsed.scheme != "http" or parsed.path != "/frame.jpg":
+            return None
+        host = parsed.hostname or ""
+        try:
+            ip = ipaddress.IPv4Address(host)
+        except ValueError:
+            return None
+        if not ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast:
+            return None
+        port = parsed.port
+        if port is None or not (1024 <= port <= 65535):
+            return None
+        qs = urllib.parse.parse_qs(parsed.query)
+        tok = (qs.get("token") or [""])[0]
+        if not tok or len(tok) > 64 or not re.fullmatch(r"[A-Za-z0-9_-]+", tok):
+            return None
+        return f"http://{host}:{port}/frame.jpg?token={tok}"
+
+    @staticmethod
+    def _sanitize_crop_region(raw: Any) -> dict[str, float] | None:
+        if not isinstance(raw, dict):
+            return None
+        try:
+            x1 = float(raw["x1"])
+            y1 = float(raw["y1"])
+            x2 = float(raw["x2"])
+            y2 = float(raw["y2"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not all(0.0 <= c <= 1.0 for c in (x1, y1, x2, y2)):
+            return None
+        lx1, lx2 = min(x1, x2), max(x1, x2)
+        ly1, ly2 = min(y1, y2), max(y1, y2)
+        if (lx2 - lx1) < 0.08 or (ly2 - ly1) < 0.08:
+            return None
+        return {"x1": round(lx1, 4), "y1": round(ly1, 4), "x2": round(lx2, 4), "y2": round(ly2, 4)}
+
     def update_camera_telemetry(
         self,
         session: DeskSession | str,
         battery_pct: int | None = None,
         charging: bool = False,
         thermal: str = "nominal",
+        lan_preview_url: str | None = None,
     ) -> bool:
-        """记录灯杆手机电量与温控状态，仅状态明显变化时落库通知 iPad 顶栏."""
+        """记录灯杆手机电量/温控状态或硬件摄像头局域网直连地址."""
         now_ts = _now()
         sid = self._sid(session)
         clean_thermal = thermal if thermal in ("nominal", "fair", "serious", "critical") else "nominal"
         clean_bat = max(0, min(100, int(battery_pct))) if isinstance(battery_pct, (int, float)) else None
+        clean_lan = self._sanitize_lan_preview_url(lan_preview_url)
         with self._tx(write=True) as conn:
             s = self._load(conn, sid)
             if not s or s.ended:
                 return False
-            s.camera_telemetry = {
+            prev_lan = (s.camera_telemetry or {}).get("lan_preview_url")
+            tel: dict[str, Any] = {
                 "battery_pct": clean_bat,
                 "charging": bool(charging),
                 "thermal": clean_thermal,
                 "updated_at": int(now_ts * 1000),
             }
+            if lan_preview_url is not None:
+                if clean_lan:
+                    tel["lan_preview_url"] = clean_lan
+            elif prev_lan:
+                tel["lan_preview_url"] = prev_lan
+            s.camera_telemetry = tel
             s.camera_last_seen = now_ts
             s.camera_connected = True
             s.updated_at = now_ts
@@ -840,7 +903,9 @@ class DeskSessionStore:
                     continue
                 s.camera_token = None
                 s.camera_connected = False
+                s.camera_telemetry = None
                 s.pending_camera_cmd = None
+                s.pending_clean_crop = None
                 s.has_live_frame = False
                 cfg = dict(s.camera_settings or {})
                 cfg["live_view"] = False
@@ -878,12 +943,17 @@ class DeskSessionStore:
             return s
 
     def issue_camera_command(
-        self, session_id: str, owner_user_id: int, action: str
+        self,
+        session_id: str,
+        owner_user_id: int,
+        action: str,
+        crop_region: Any = None,
     ) -> dict[str, Any] | None:
-        """由 iPad 发出远程快门指令 (capture_clean / capture_draft / capture_preview / capture_sheet), 供头顶 iPhone 自动执行."""
+        """由观测台发出远程快门指令 (capture_clean / capture_draft / capture_preview / capture_sheet), 可附带实时画面点选裁切区."""
         if action not in ("capture_clean", "capture_draft", "capture_preview", "capture_sheet"):
             return None
         now_ts = _now()
+        clean_crop = self._sanitize_crop_region(crop_region) if action == "capture_clean" else None
         with self._tx(write=True) as conn:
             s = self._load(conn, session_id)
             if not s or s.owner_user_id != owner_user_id or s.ended or s.paused:
@@ -894,9 +964,25 @@ class DeskSessionStore:
                 "ts": now_ts,
             }
             s.pending_camera_cmd = cmd
+            if action == "capture_clean":
+                s.pending_clean_crop = {**clean_crop, "ts": now_ts} if clean_crop else None
             s.updated_at = now_ts
             self._save(conn, s, "camera_cmd_issued")
             return cmd
+
+    def consume_pending_clean_crop(self, session_id: str) -> dict[str, float] | None:
+        """原子取出并清空 25 秒内有效的单题定格裁切区，供 clean-frame 高清入库前自动直裁."""
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.ended or not s.pending_clean_crop:
+                return None
+            crop = dict(s.pending_clean_crop)
+            s.pending_clean_crop = None
+            self._save(conn, s)
+            if (now_ts - float(crop.get("ts", 0))) > 25.0:
+                return None
+            return {k: float(crop[k]) for k in ("x1", "y1", "x2", "y2") if k in crop}
 
     def update_camera_settings(
         self,
@@ -1192,7 +1278,9 @@ class DeskSessionStore:
         s.paused = True
         s.camera_connected = False
         s.camera_token = None
+        s.camera_telemetry = None
         s.pending_camera_cmd = None
+        s.pending_clean_crop = None
         s.has_preview_frame = False
         s.has_live_frame = False
         cfg = dict(s.camera_settings or {})
@@ -1304,6 +1392,7 @@ class DeskSessionStore:
                 )
                 s.has_preview_frame = False
                 s.has_live_frame = False
+                s.pending_clean_crop = None
                 cfg = dict(s.camera_settings or {})
                 cfg["live_view"] = False
                 s.camera_settings = cfg

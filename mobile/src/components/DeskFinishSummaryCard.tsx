@@ -5,15 +5,21 @@ import type { DeskFinishResponse } from '../lib/api'
 type Props = {
   summary: DeskFinishResponse
   formatDuration: (sec: number) => string
+  nextPlanTitle?: string | null
+  startingNext?: boolean
+  onStartNextProblem?: () => void
   onDismiss: () => void
 }
 
 /**
- * 上一题收笔小结卡片（展示用时、考点、FIRe 隐式前置巩固减负与体面止损溯源）。
+ * 上一题收笔小结卡片（展示用时、考点、FIRe 隐式前置巩固减负、体面止损溯源及一键开下一题）。
  */
 const DeskFinishSummaryCard = React.memo(function DeskFinishSummaryCard({
   summary,
   formatDuration,
+  nextPlanTitle = null,
+  startingNext = false,
+  onStartNextProblem,
   onDismiss,
 }: Props) {
   const subj = summary.summary.subject === '科学' ? '🔬 科学 · ' : ''
@@ -60,6 +66,27 @@ const DeskFinishSummaryCard = React.memo(function DeskFinishSummaryCard({
           （已加入周末 5 分钟破题溯源）
         </Text>
       )}
+      {onStartNextProblem && (
+        <View style={styles.nextRow}>
+          <Pressable
+            disabled={startingNext}
+            onPress={onStartNextProblem}
+            style={({ pressed }) => [
+              styles.nextBtn,
+              startingNext && { opacity: 0.5 },
+              pressed && { opacity: 0.8 },
+            ]}
+          >
+            <Text style={styles.nextBtnText} numberOfLines={1}>
+              {startingNext
+                ? '准备下一题…'
+                : nextPlanTitle
+                  ? `➡️ 继续下一项：${nextPlanTitle}`
+                  : '➡️ 立刻开始下一题'}
+            </Text>
+          </Pressable>
+        </View>
+      )}
     </View>
   )
 })
@@ -86,4 +113,14 @@ const styles = StyleSheet.create({
   meta: { color: '#9fc5b6', fontSize: 12 },
   fireLine: { color: '#6ee7b7', fontSize: 12, fontWeight: '600', lineHeight: 18 },
   prereqLine: { color: '#fde68a', fontSize: 12, lineHeight: 18 },
+  nextRow: { flexDirection: 'row', marginTop: 4 },
+  nextBtn: {
+    borderRadius: 12,
+    backgroundColor: '#daf1ce',
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  nextBtnText: { color: '#11392e', fontSize: 13, fontWeight: '800' },
 })

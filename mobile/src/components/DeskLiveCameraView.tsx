@@ -1,10 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   AppState,
   AppStateStatus,
+  GestureResponderEvent,
   Image,
   ImageSourcePropType,
+  LayoutChangeEvent,
   Pressable,
   StyleSheet,
   Text,
@@ -20,6 +22,7 @@ import {
   nextDeskExposure,
   normalizeDeskExposure,
 } from '../lib/deskDeviceRole'
+import { expandBoxToProblemCrop, NormalizedBox } from '../lib/deskPacing'
 
 type Props = {
   sessionId: string
@@ -27,6 +30,7 @@ type Props = {
   cameraConnected: boolean
   paused: boolean
   cameraSettings?: DeskCameraSettings
+  lanPreviewUrl?: string | null
   remoteShutterBusy?: boolean
   compact?: boolean
   onToggleLiveView: (enabled: boolean) => void
@@ -35,15 +39,18 @@ type Props = {
     triggerPreview?: boolean
   ) => void
   onCaptureClean?: () => void
+  onCaptureCleanCropped?: (cropRegion: NormalizedBox) => void
   onCaptureDraft?: () => void
   onScanSheet?: () => void
   onOpenLightbox?: (source: ImageSourcePropType, title: string, subtitle?: string) => void
 }
 
 /**
- * 手机观测台 / 大屏侧栏通用「实时摄像头画面窗」（双缓冲零闪烁 + 按需推流 + 专注隐屏）：
- * - 展开态：750ms 轻量轮询 /live-frame?meta=1，仅当 live_revision 变化时向离屏槽加载新帧，加载完毕原子切槽，零白屏闪烁；
- * - 折叠态（🌿 专注隐屏）：立即下发 live_view=false 通知摄像头停止推送实时帧，实现零带宽零发热零分心。
+ * 手机观测台 / 大屏侧栏通用「实时摄像头画面窗」：
+ * - 双缓冲零闪烁：后台离屏槽加载完再原子切槽；
+ * - 局域网 5fps 直连优先：硬件摄像头同 Wi-Fi 下自动直连 (~220ms 刷新、零公网流量)，不通时无缝回退云中继 (~2fps)；
+ * - 点图框单题：轻点实时画面任意一道题即可出现选框，一键「✂️ 只定格框中这题」让后端直接高分裁出单题做 T0 识题；
+ * - 专注隐屏 & 切后台 3 秒自动省电关流。
  */
 const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   sessionId,
@@ -51,11 +58,13 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   cameraConnected,
   paused,
   cameraSettings,
+  lanPreviewUrl = null,
   remoteShutterBusy = false,
   compact = false,
   onToggleLiveView,
   onUpdateCameraSettings,
   onCaptureClean,
+  onCaptureCleanCropped,
   onCaptureDraft,
   onScanSheet,
   onOpenLightbox,
@@ -70,9 +79,16 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   const [liveReady, setLiveReady] = useState(false)
   const [liveError, setLiveError] = useState<string | null>(null)
   const [shownRev, setShownRev] = useState(0)
+  const [useLanDirect, setUseLanDirect] = useState<boolean>(Boolean(lanPreviewUrl))
+  const [lanConfirmed, setLanConfirmed] = useState(false)
+  const [tapBox, setTapBox] = useState<NormalizedBox | null>(null)
+  const [vpSize, setVpSize] = useState({ width: 0, height: 0 })
+  const [natSize, setNatSize] = useState({ width: 0, height: 0 })
+
   const latestRevRef = useRef(0)
   const slotsRef = useRef<[number, number]>([0, 0])
   const frontSlotRef = useRef<0 | 1>(0)
+  const lanFailCountRef = useRef(0)
   const appActiveRef = useRef(AppState.currentState !== 'background')
   const liveViewOnRef = useRef(liveViewOn)
   const onToggleLiveViewRef = useRef(onToggleLiveView)
@@ -83,13 +99,19 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   liveViewOnRef.current = liveViewOn
   onToggleLiveViewRef.current = onToggleLiveView
 
+  // lanPreviewUrl 变更时重新尝试局域网 5fps 直连
+  useEffect(() => {
+    lanFailCountRef.current = 0
+    setLanConfirmed(false)
+    setUseLanDirect(Boolean(lanPreviewUrl))
+  }, [lanPreviewUrl, sessionId])
+
   useEffect(() => {
     let unmounted = false
     const sub = AppState.addEventListener('change', (next: AppStateStatus) => {
       const active = next !== 'background'
       appActiveRef.current = active
       if (!active) {
-        // 观测台切入后台超过 3 秒自动关掉实时流，替灯杆摄像头省电降温
         if (liveViewOnRef.current && !bgSleepTimerRef.current) {
           bgSleepTimerRef.current = setTimeout(() => {
             bgSleepTimerRef.current = null
@@ -113,7 +135,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
     }
   }, [])
 
-  // sessionId 切换时无条件清零，防止新会话 revision 从 1 开始被旧 latestRevRef 拦截
+  // sessionId 切换时无条件清零
   useEffect(() => {
     latestRevRef.current = 0
     slotsRef.current = [0, 0]
@@ -122,9 +144,10 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
     setShownRev(0)
     setLiveReady(false)
     setLiveError(null)
+    setTapBox(null)
   }, [sessionId])
 
-  // 关闭实时画面、断开相机或暂停时清理缓冲槽与错误态
+  // 关闭实时画面、断开相机或暂停时清理缓冲槽与选框
   useEffect(() => {
     if (!liveViewOn || !cameraConnected || paused) {
       latestRevRef.current = 0
@@ -133,11 +156,33 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
       setShownRev(0)
       setLiveReady(false)
       setLiveError(null)
+      setTapBox(null)
     }
   }, [liveViewOn, cameraConnected, paused])
 
+  // 局域网直连 5fps 驱动（硬件摄像头同 Wi-Fi 时优先，失败 2 次自动无感切云中继）
+  useEffect(() => {
+    if (!liveViewOn || !cameraConnected || paused || !sessionId || !lanPreviewUrl || !useLanDirect) {
+      return
+    }
+    let cancelled = false
+    let seq = 0
+    const timer = setInterval(() => {
+      if (cancelled || !appActiveRef.current) return
+      seq += 1
+      const backSlot: 0 | 1 = frontSlotRef.current === 0 ? 1 : 0
+      setSlots((prev) => (backSlot === 0 ? [seq, prev[1]] : [prev[0], seq]))
+    }, 220)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [sessionId, liveViewOn, cameraConnected, paused, lanPreviewUrl, useLanDirect])
+
+  // 云中继 2fps 驱动（当无 LAN 地址或离开局域网自动回退时启用）
   useEffect(() => {
     if (!liveViewOn || !cameraConnected || paused || !sessionId) return
+    if (lanPreviewUrl && useLanDirect) return
     let cancelled = false
     let inFlight = false
     let failCount = 0
@@ -193,17 +238,85 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
       cancelled = true
       if (timerId) clearTimeout(timerId)
     }
-  }, [sessionId, liveViewOn, cameraConnected, paused])
+  }, [sessionId, liveViewOn, cameraConnected, paused, lanPreviewUrl, useLanDirect])
 
-  const slot0Source = useMemo(
-    () => (slots[0] > 0 ? deskImageSource(sessionId, 'live-frame', slots[0], authToken) : undefined),
-    [sessionId, slots, authToken]
+  const makeSlotSource = useCallback(
+    (rev: number): ImageSourcePropType | undefined => {
+      if (rev <= 0) return undefined
+      if (lanPreviewUrl && useLanDirect && lanPreviewUrl.startsWith('http://')) {
+        const sep = lanPreviewUrl.includes('?') ? '&' : '?'
+        return { uri: `${lanPreviewUrl}${sep}t=${rev}` }
+      }
+      return deskImageSource(sessionId, 'live-frame', rev, authToken)
+    },
+    [sessionId, authToken, lanPreviewUrl, useLanDirect]
   )
-  const slot1Source = useMemo(
-    () => (slots[1] > 0 ? deskImageSource(sessionId, 'live-frame', slots[1], authToken) : undefined),
-    [sessionId, slots, authToken]
-  )
+
+  const slot0Source = useMemo(() => makeSlotSource(slots[0]), [makeSlotSource, slots])
+  const slot1Source = useMemo(() => makeSlotSource(slots[1]), [makeSlotSource, slots])
   const activeSource = frontSlot === 0 ? slot0Source ?? slot1Source : slot1Source ?? slot0Source
+
+  const renderRect = useMemo(() => {
+    const bw = vpSize.width
+    const bh = vpSize.height
+    if (!bw || !bh) return { offX: 0, offY: 0, renderW: 0, renderH: 0 }
+    const nw = natSize.width
+    const nh = natSize.height
+    if (!nw || !nh) return { offX: 0, offY: 0, renderW: bw, renderH: bh }
+    const imgAspect = nw / nh
+    const boxAspect = bw / bh
+    if (imgAspect > boxAspect) {
+      const renderH = bw / imgAspect
+      return { offX: 0, offY: (bh - renderH) / 2, renderW: bw, renderH }
+    }
+    const renderW = bh * imgAspect
+    return { offX: (bw - renderW) / 2, offY: 0, renderW, renderH: bh }
+  }, [vpSize, natSize])
+
+  const handleViewportLayout = useCallback((e: LayoutChangeEvent) => {
+    const { width, height } = e.nativeEvent.layout
+    if (width > 0 && height > 0) {
+      setVpSize((prev) =>
+        prev.width === width && prev.height === height ? prev : { width, height }
+      )
+    }
+  }, [])
+
+  const handleTapViewport = useCallback(
+    (e: GestureResponderEvent) => {
+      if (!onCaptureCleanCropped || paused || !liveReady) return
+      const { offX, offY, renderW, renderH } = renderRect
+      if (!renderW || !renderH) return
+      const nx = Math.max(0, Math.min(1, (e.nativeEvent.locationX - offX) / renderW))
+      const ny = Math.max(0, Math.min(1, (e.nativeEvent.locationY - offY) / renderH))
+      const box = expandBoxToProblemCrop(
+        {
+          x1: Math.max(0, nx - 0.22),
+          y1: Math.max(0, ny - 0.16),
+          x2: Math.min(1, nx + 0.22),
+          y2: Math.min(1, ny + 0.16),
+        },
+        0.48,
+        0.34
+      )
+      setTapBox(box)
+    },
+    [onCaptureCleanCropped, paused, liveReady, renderRect]
+  )
+
+  const handleSlotImageError = useCallback(() => {
+    if (lanPreviewUrl && useLanDirect) {
+      lanFailCountRef.current += 1
+      if (lanFailCountRef.current >= 2) {
+        // 离开家庭 Wi-Fi 或局域网不可达 -> 无感回退云中继
+        setUseLanDirect(false)
+        setLanConfirmed(false)
+        latestRevRef.current = 0
+        slotsRef.current = [0, 0]
+        setSlots([0, 0])
+      }
+    }
+  }, [lanPreviewUrl, useLanDirect])
 
   if (!cameraConnected) {
     return null
@@ -214,7 +327,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
       <View style={styles.collapsedBar}>
         <View style={styles.collapsedMeta}>
           <Text style={styles.collapsedTitle}>🌿 专注隐屏中（摄像头后台静默守护）</Text>
-          <Text style={styles.collapsedSub}>展开即可实时查看书桌画面、调焦或定格原题</Text>
+          <Text style={styles.collapsedSub}>展开即可实时看图、点哪题定格哪题或调焦曝光</Text>
         </View>
         <Pressable
           disabled={paused}
@@ -242,7 +355,9 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
               : liveError
                 ? liveError
                 : liveReady
-                  ? `实时画面${shownRev > 0 ? ` · #${shownRev}` : ''}`
+                  ? lanConfirmed && useLanDirect
+                    ? '⚡ 局域网直连 · 5fps'
+                    : `实时画面${shownRev > 0 ? ` · #${shownRev}` : ''}`
                   : '连接实时画面中…'}
           </Text>
         </View>
@@ -270,21 +385,38 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
         </View>
       </View>
 
-      <View style={[styles.viewport, compact && styles.viewportCompact]}>
+      <Pressable
+        onLayout={handleViewportLayout}
+        onPress={handleTapViewport}
+        style={[styles.viewport, compact && styles.viewportCompact]}
+      >
         {slot0Source && (
           <Image
             source={slot0Source}
             style={[styles.liveImg, frontSlot === 0 ? styles.slotFront : styles.slotBack]}
             resizeMode="contain"
             fadeDuration={0}
-            onLoad={() => {
+            onLoad={(e) => {
+              const s = e.nativeEvent?.source
+              if (s?.width && s?.height) {
+                setNatSize((prev) =>
+                  prev.width === s.width && prev.height === s.height
+                    ? prev
+                    : { width: s.width, height: s.height }
+                )
+              }
               setLiveReady(true)
+              if (useLanDirect && lanPreviewUrl) {
+                lanFailCountRef.current = 0
+                setLanConfirmed(true)
+              }
               const [r0, r1] = slotsRef.current
               if (r0 > r1) {
                 setFrontSlot(0)
                 setShownRev(r0)
               }
             }}
+            onError={handleSlotImageError}
           />
         )}
         {slot1Source && (
@@ -293,14 +425,41 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
             style={[styles.liveImg, frontSlot === 1 ? styles.slotFront : styles.slotBack]}
             resizeMode="contain"
             fadeDuration={0}
-            onLoad={() => {
+            onLoad={(e) => {
+              const s = e.nativeEvent?.source
+              if (s?.width && s?.height) {
+                setNatSize((prev) =>
+                  prev.width === s.width && prev.height === s.height
+                    ? prev
+                    : { width: s.width, height: s.height }
+                )
+              }
               setLiveReady(true)
+              if (useLanDirect && lanPreviewUrl) {
+                lanFailCountRef.current = 0
+                setLanConfirmed(true)
+              }
               const [r0, r1] = slotsRef.current
               if (r1 > r0) {
                 setFrontSlot(1)
                 setShownRev(r1)
               }
             }}
+            onError={handleSlotImageError}
+          />
+        )}
+        {tapBox && renderRect.renderW > 0 && (
+          <View
+            pointerEvents="none"
+            style={[
+              styles.tapCropBox,
+              {
+                left: renderRect.offX + tapBox.x1 * renderRect.renderW,
+                top: renderRect.offY + tapBox.y1 * renderRect.renderH,
+                width: (tapBox.x2 - tapBox.x1) * renderRect.renderW,
+                height: (tapBox.y2 - tapBox.y1) * renderRect.renderH,
+              },
+            ]}
           />
         )}
         {!liveReady && (
@@ -309,7 +468,35 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
             <Text style={styles.loadingText}>正在等待摄像头回传实时帧…</Text>
           </View>
         )}
-      </View>
+      </Pressable>
+
+      {tapBox && onCaptureCleanCropped ? (
+        <View style={styles.cropConfirmRow}>
+          <Pressable
+            disabled={remoteShutterBusy || paused}
+            onPress={() => {
+              const chosen = tapBox
+              setTapBox(null)
+              onCaptureCleanCropped(chosen)
+            }}
+            style={({ pressed }) => [
+              styles.captureBtn,
+              (remoteShutterBusy || paused) && { opacity: 0.45 },
+              pressed && styles.pressed,
+            ]}
+          >
+            <Text style={styles.captureBtnText}>✂️ 只定格框中这题</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => setTapBox(null)}
+            style={({ pressed }) => [styles.miniChip, pressed && styles.pressed]}
+          >
+            <Text style={styles.miniChipText}>✕ 取消选框</Text>
+          </Pressable>
+        </View>
+      ) : onCaptureCleanCropped && liveReady ? (
+        <Text style={styles.tapHint}>💡 轻点画面中任意一道题，可高分直裁「只定格这一题」</Text>
+      ) : null}
 
       <View style={styles.controlsRow}>
         <View style={styles.ctrlGroup}>
@@ -461,6 +648,23 @@ const styles = StyleSheet.create({
   },
   slotFront: { zIndex: 2, opacity: 1 },
   slotBack: { zIndex: 1, opacity: 0.01 },
+  tapCropBox: {
+    position: 'absolute',
+    zIndex: 4,
+    borderRadius: 10,
+    borderWidth: 2,
+    borderColor: '#6ee7b7',
+    backgroundColor: 'rgba(110,231,183,0.18)',
+  },
+  cropConfirmRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  tapHint: {
+    color: '#7da898',
+    fontSize: 11,
+  },
   loadingOverlay: {
     zIndex: 3,
     alignItems: 'center',
