@@ -8,6 +8,7 @@ type Props = {
   busyId?: number | null
   authToken?: string | null
   onMarkTransfer: (logId: number, status: 'step1_ok' | 'full_ok' | 'skipped') => void
+  onRedo?: (item: DeskYesterdayReviewItem, mode: 'fading_1' | 'solo_0') => void
   onOpenImage?: (url: string, title: string, subtitle?: string) => void
 }
 
@@ -17,6 +18,7 @@ const DeskYesterdayReviewCard = React.memo(function DeskYesterdayReviewCard({
   busyId = null,
   authToken = null,
   onMarkTransfer,
+  onRedo,
   onOpenImage,
 }: Props) {
   const [collapsed, setCollapsed] = useState(false)
@@ -102,6 +104,32 @@ const DeskYesterdayReviewCard = React.memo(function DeskYesterdayReviewCard({
                 </View>
 
                 <View style={styles.actions}>
+                  {onRedo ? (
+                    <>
+                      <Pressable
+                        disabled={isBusy}
+                        onPress={() => onRedo(item, 'fading_1')}
+                        style={({ pressed }) => [
+                          styles.redoChip,
+                          isBusy && styles.disabled,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Text style={styles.redoChipText}>🔁 上灯杆重做 (限1线索)</Text>
+                      </Pressable>
+                      <Pressable
+                        disabled={isBusy}
+                        onPress={() => onRedo(item, 'solo_0')}
+                        style={({ pressed }) => [
+                          styles.soloChip,
+                          isBusy && styles.disabled,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Text style={styles.soloChipText}>🏆 零提示挑战</Text>
+                      </Pressable>
+                    </>
+                  ) : null}
                   <Pressable
                     disabled={isBusy}
                     onPress={() => onMarkTransfer(item.id, 'step1_ok')}
@@ -286,6 +314,32 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 7,
     borderRadius: 8,
+  },
+  redoChip: {
+    backgroundColor: '#1f5e4b',
+    borderColor: '#48a889',
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 8,
+  },
+  redoChipText: {
+    color: '#e8fbf1',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  soloChip: {
+    backgroundColor: '#463212',
+    borderColor: '#b47a1f',
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 8,
+  },
+  soloChipText: {
+    color: '#fde68a',
+    fontSize: 12,
+    fontWeight: '700',
   },
   primaryChipText: {
     color: '#f2fbf5',

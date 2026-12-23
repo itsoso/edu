@@ -1,5 +1,6 @@
 import React from 'react'
 import { Image, ImageSourcePropType, Pressable, StyleSheet, Text, View } from 'react-native'
+import type { DeskRegion } from '../lib/api'
 
 type Props = {
   hasCleanFrame: boolean
@@ -9,6 +10,7 @@ type Props = {
   draftAnalysisWarm: boolean
   hintsUsed: number
   maxHints: number
+  redoMode?: '' | 'fading_1' | 'solo_0'
   paused: boolean
   occluded: boolean
   cameraConnected: boolean
@@ -16,7 +18,15 @@ type Props = {
   cleanImgSource?: ImageSourcePropType
   draftImgSource?: ImageSourcePropType
   previewImgSource?: ImageSourcePropType
-  onOpenImage: (source: ImageSourcePropType, title: string, subtitle?: string) => void
+  cleanHighlightRegion?: DeskRegion | null
+  draftHighlightRegion?: DeskRegion | null
+  onOpenImage: (
+    source: ImageSourcePropType,
+    title: string,
+    subtitle?: string,
+    highlightRegion?: DeskRegion | null,
+    highlightTone?: 'clean' | 'draft'
+  ) => void
   onTriggerCaptureClean?: () => void
   onTriggerCaptureDraft?: () => void
   remoteBusy?: boolean
@@ -85,6 +95,7 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
   draftAnalysisWarm,
   hintsUsed,
   maxHints,
+  redoMode = '',
   paused,
   occluded,
   cameraConnected,
@@ -92,6 +103,8 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
   cleanImgSource,
   draftImgSource,
   previewImgSource,
+  cleanHighlightRegion = null,
+  draftHighlightRegion = null,
   onOpenImage,
   onTriggerCaptureClean,
   onTriggerCaptureDraft,
@@ -132,14 +145,34 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
     s3Text = draftAnalysisWarm ? `已同步${draftFrameCount}帧·热缓存` : `已同步${draftFrameCount}帧`
   }
 
-  const s4Tone: StepTone = hintsUsed >= maxHints ? 'warn' : hintsUsed > 0 ? 'done' : 'idle'
-  const s4Text = hintsUsed >= maxHints ? `${hintsUsed}/${maxHints} 已给齐` : `${hintsUsed}/${maxHints} 可随时求助`
+  let s4Tone: StepTone = 'idle'
+  let s4Text = `${hintsUsed}/${maxHints} 可随时求助`
+  if (maxHints === 0) {
+    s4Tone = 'done'
+    s4Text = '🏆 零提示挑战'
+  } else if (hintsUsed >= maxHints) {
+    s4Tone = 'warn'
+    s4Text = `${hintsUsed}/${maxHints} 已给齐`
+  } else if (hintsUsed > 0) {
+    s4Tone = 'done'
+    s4Text = `已用 ${hintsUsed}/${maxHints} · 还可求助`
+  }
 
   const liveSecondarySource = draftImgSource || previewImgSource
   const liveSecondaryTitle = draftImgSource ? '最新纸面草稿 (Tn)' : '实时机位取景'
 
   return (
     <View style={styles.wrap}>
+      {redoMode ? (
+        <View style={[styles.redoBanner, redoMode === 'solo_0' && styles.redoBannerSolo]}>
+          <Text style={[styles.redoBannerText, redoMode === 'solo_0' && styles.redoBannerTextSolo]}>
+            {redoMode === 'solo_0'
+              ? '🏆 零提示独立挑战（已撤除脚手架 · 独立写完自动打卡掌握）'
+              : '🔁 错题撤脚手架重做（线索收紧至 1 条 · 独立写完自动打卡掌握）'}
+          </Text>
+        </View>
+      ) : null}
+
       {/* 4 步实时答题管道态势条 */}
       <View style={styles.stepperRow}>
         <StepNode stepNum="①" title="原题定格" status={s1Text} tone={s1Tone} />
@@ -154,17 +187,35 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
           <Pressable
             onPress={() => {
               if (cleanImgSource) {
-                onOpenImage(cleanImgSource, '干净原题 (T0)', '仅核对题干与几何配图，不含解答')
+                onOpenImage(
+                  cleanImgSource,
+                  '干净原题 (T0)',
+                  cleanHighlightRegion
+                    ? `已标出待核对条件：${cleanHighlightRegion.label}`
+                    : '仅核对题干与几何配图，不含解答',
+                  cleanHighlightRegion,
+                  'clean'
+                )
               } else if (cameraConnected && !paused && onTriggerCaptureClean && !remoteBusy) {
                 onTriggerCaptureClean()
               }
             }}
-            style={({ pressed }) => [styles.thumbCard, pressed && styles.pressed]}
+            style={({ pressed }) => [
+              styles.thumbCard,
+              cleanHighlightRegion && styles.thumbCardHighlight,
+              pressed && styles.pressed,
+            ]}
           >
             <View style={styles.thumbHeader}>
               <Text style={styles.thumbLabel}>📄 干净原题 (T0)</Text>
-              <Text style={styles.thumbHint}>
-                {cleanImgSource ? '🔍 放大' : cameraConnected ? '点击拍摄' : '未定格'}
+              <Text style={cleanHighlightRegion ? styles.thumbHintAmber : styles.thumbHint}>
+                {cleanImgSource
+                  ? cleanHighlightRegion
+                    ? '🎯 已标条件·放大'
+                    : '🔍 放大'
+                  : cameraConnected
+                    ? '点击拍摄'
+                    : '未定格'}
               </Text>
             </View>
             {cleanImgSource ? (
@@ -185,26 +236,36 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
                   liveSecondarySource,
                   liveSecondaryTitle,
                   draftImgSource
-                    ? draftAnalysisWarm
-                      ? '草稿预分析已热缓存，求助可 3 秒内响应'
-                      : '最新同步的草稿画面（暂停即清空）'
-                    : '头顶 iPhone 当前取景构图'
+                    ? draftHighlightRegion
+                      ? `已标出草稿疑点行：${draftHighlightRegion.label}`
+                      : draftAnalysisWarm
+                        ? '草稿预分析已热缓存，求助可 3 秒内响应'
+                        : '最新同步的草稿画面（暂停即清空）'
+                    : '头顶 iPhone 当前取景构图',
+                  draftImgSource ? draftHighlightRegion : null,
+                  'draft'
                 )
               } else if (cameraConnected && !paused && onTriggerCaptureDraft && !remoteBusy) {
                 onTriggerCaptureDraft()
               }
             }}
-            style={({ pressed }) => [styles.thumbCard, pressed && styles.pressed]}
+            style={({ pressed }) => [
+              styles.thumbCard,
+              draftHighlightRegion && styles.thumbCardHighlight,
+              pressed && styles.pressed,
+            ]}
           >
             <View style={styles.thumbHeader}>
               <Text style={styles.thumbLabel}>
                 {draftImgSource ? '✍️ 最新草稿' : '🔭 实时取景'}
               </Text>
-              <Text style={styles.thumbHint}>
+              <Text style={draftHighlightRegion ? styles.thumbHintAmber : styles.thumbHint}>
                 {liveSecondarySource
-                  ? draftAnalysisWarm
-                    ? '🔥 已预热·放大'
-                    : '🔍 放大'
+                  ? draftHighlightRegion
+                    ? '🎯 已标疑点·放大'
+                    : draftAnalysisWarm
+                      ? '🔥 已预热·放大'
+                      : '🔍 放大'
                   : cameraConnected
                     ? '点击同步'
                     : '待落笔'}
@@ -231,6 +292,26 @@ export default DeskLiveStatusStrip
 const styles = StyleSheet.create({
   wrap: {
     gap: 10,
+  },
+  redoBanner: {
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(110, 231, 183, 0.35)',
+    backgroundColor: 'rgba(16, 70, 56, 0.4)',
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  redoBannerSolo: {
+    borderColor: 'rgba(250, 204, 21, 0.45)',
+    backgroundColor: 'rgba(92, 62, 16, 0.38)',
+  },
+  redoBannerText: {
+    color: '#a7f3d0',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  redoBannerTextSolo: {
+    color: '#fde68a',
   },
   stepperRow: {
     flexDirection: 'row',
@@ -298,6 +379,9 @@ const styles = StyleSheet.create({
     backgroundColor: '#0c201c',
     overflow: 'hidden',
   },
+  thumbCardHighlight: {
+    borderColor: '#fcd34d',
+  },
   thumbHeader: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -317,6 +401,11 @@ const styles = StyleSheet.create({
     color: '#8fd4b6',
     fontSize: 10,
     fontWeight: '600',
+  },
+  thumbHintAmber: {
+    color: '#fcd34d',
+    fontSize: 10,
+    fontWeight: '700',
   },
   thumbImg: {
     width: '100%',

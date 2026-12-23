@@ -1302,11 +1302,25 @@ export const api = {
       preset?: 'standard' | 'challenge'
       early_min?: number
       late_min?: number
+      max_hints?: number
     }
   ) =>
     request<DeskSessionState>(`/api/desk/sessions/${sessionId}/problem`, {
       method: 'POST',
       timeoutMs: 10000,
+      body: JSON.stringify(payload),
+    }),
+  startDeskProblemFromMistake: (
+    sessionId: string,
+    payload: {
+      mistake_id?: number
+      review_log_id?: number
+      scaffold_mode?: 'fading_1' | 'solo_0'
+    }
+  ) =>
+    request<DeskSessionState>(`/api/desk/sessions/${sessionId}/start-from-mistake`, {
+      method: 'POST',
+      timeoutMs: 12000,
       body: JSON.stringify(payload),
     }),
   pauseDeskSession: (sessionId: string, paused: boolean) =>
@@ -1902,6 +1916,7 @@ export type DeskHintItem = {
   question: string
   reason_tag: string
   region: DeskRegion | null
+  draft_region?: DeskRegion | null
   show_clean_diagram: boolean
   source: string
   ts: number
@@ -1931,6 +1946,9 @@ export type DeskProblemState = {
   hints_given: DeskHintItem[]
   hints_used: number
   max_hints: number
+  source_mistake_id?: number | null
+  source_log_id?: number | null
+  redo_mode?: '' | 'fading_1' | 'solo_0'
   misread_count: number
   pending_invite: DeskPendingInvite | null
   late_reminded: boolean
@@ -1973,6 +1991,7 @@ export type DeskHintResponse = {
   action: 'ask_question' | 'clarify_reading' | 'hold' | 'stale_discarded' | 'limit_reached'
   question?: string
   region?: DeskRegion | null
+  draft_region?: DeskRegion | null
   show_clean_diagram?: boolean
   hint_level?: number
   hints_used?: number
@@ -2071,6 +2090,8 @@ export type DeskFinishResponse = {
   ok: boolean
   log_id: number
   saved_mistake_id: number | null
+  auto_transfer_status?: string | null
+  auto_mastered_mistake_id?: number | null
   clean_image_url?: string | null
   summary: {
     problem_label: string

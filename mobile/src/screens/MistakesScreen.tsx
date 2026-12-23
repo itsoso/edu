@@ -15,6 +15,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { useNavigation } from '@react-navigation/native'
 import { api, authedImageSource, getCachedToken, loadToken, Mistake } from '../lib/api'
+import { useAuth } from '../lib/auth'
 import { signals } from '../lib/signals'
 import { colors } from '../lib/theme'
 import { useResponsive } from '../lib/responsive'
@@ -722,6 +723,8 @@ function ExpandedDetail({
   onDelete: () => void
 }) {
   const navigation = useNavigation<any>()
+  const { user } = useAuth()
+  const isStudent = user?.role === 'student'
 
   return (
     <View style={styles.detailBlock}>
@@ -766,6 +769,20 @@ function ExpandedDetail({
       />
 
       <View style={styles.actionRow}>
+        {isStudent && (
+          <Pressable
+            onPress={() =>
+              navigation.navigate('Desk', {
+                redoMistakeId: mistake.id,
+                redoMode: 'fading_1',
+                redoNonce: Date.now(),
+              })
+            }
+            style={[styles.actionBtn, styles.actionBtnRedo]}
+          >
+            <Text style={styles.actionBtnRedoText}>🔁 上灯杆重做</Text>
+          </Pressable>
+        )}
         <Pressable
           onPress={onGenerate}
           disabled={generating}
@@ -1011,6 +1028,11 @@ const styles = StyleSheet.create({
     borderColor: '#e9d5ff',
   },
   actionBtnFeynmanText: { fontSize: 12, color: '#7c3aed', fontWeight: '500' },
+  actionBtnRedo: {
+    backgroundColor: '#ecfdf5',
+    borderColor: '#6ee7b7',
+  },
+  actionBtnRedoText: { fontSize: 12, color: '#047857', fontWeight: '600' },
 
   modalContainer: { flex: 1, backgroundColor: colors.bg },
   modalHeader: {

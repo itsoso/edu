@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
+  Alert,
   AppState,
   AppStateStatus,
   Image,
@@ -24,6 +25,7 @@ import {
   DeskHintResponse,
   deskImageSource,
   DeskLogItem,
+  DeskRegion,
   DeskSessionState,
   DeskStuckReason,
   DeskTrustedCameraItem,
@@ -39,6 +41,7 @@ import {
   DeskSleepGuardHour,
   expandBoxToProblemCrop,
   isDeskSessionVisuallyEqual,
+  isValidBbox,
   loadDeskPacingPrefs,
   saveDeskPacingPrefs,
 } from '../lib/deskPacing'
@@ -64,7 +67,7 @@ function formatDuration(sec: number): string {
   return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
 }
 
-export default function DeskScreen({ navigation }: any) {
+export default function DeskScreen({ navigation, route }: any) {
   const { user } = useAuth()
   const { width, isTablet, isLandscape } = useResponsive()
   const isStudent = user?.role === 'student'
@@ -132,6 +135,8 @@ export default function DeskScreen({ navigation }: any) {
     source: ImageSourcePropType
     title: string
     subtitle?: string
+    highlightRegion?: DeskRegion | null
+    highlightTone?: 'clean' | 'draft'
   } | null>(null)
 
   const reqSeqRef = useRef(0)
@@ -151,6 +156,7 @@ export default function DeskScreen({ navigation }: any) {
   const startingProblemRef = useRef(false)
   const parkBusyRef = useRef(false)
   const remoteShutterBusyRef = useRef(false)
+  const consumedRedoKeyRef = useRef('')
   const transferInFlightRef = useRef<Set<number>>(new Set())
   const sessionRef = useRef<DeskSessionState | null>(null)
   sessionRef.current = session
@@ -634,6 +640,135 @@ export default function DeskScreen({ navigation }: any) {
     }
   }, [])
 
+  const runStartRedoProblem = useCallback(
+    async (opts: {
+      mistakeId?: number
+      reviewLogId?: number
+      scaffoldMode: 'fading_1' | 'solo_0'
+    }) => {
+      if (startingProblemRef.current) return
+      startingProblemRef.current = true
+      setStartingProblem(true)
+      setError(null)
+      try {
+        let current = sessionRef.current
+        if (!current || current.ended) {
+          current = await api.createDeskSession({
+            experiment_mode: experimentModeRef.current,
+            sleep_guard_enabled: pacingPrefsRef.current.sleepGuardEnabled,
+            sleep_guard_hour: pacingPrefsRef.current.sleepGuardHour,
+          })
+        }
+        const st = await api.startDeskProblemFromMistake(current.session_id, {
+          mistake_id: opts.mistakeId,
+          review_log_id: opts.reviewLogId,
+          scaffold_mode: opts.scaffoldMode,
+        })
+        reqSeqRef.current += 1
+        lastDraftRevRef.current = st.problem?.draft_revision || 0
+        lastDraftSyncedAtRef.current = 0
+        latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
+        latestCameraAgeRef.current = st.camera_last_seen_age_sec ?? 0
+        setSession(st)
+        setActiveHint(null)
+        setShowCleanOverlay(false)
+        setShowExtractPreview(false)
+        setShowCorrection(false)
+        setFocusBox(null)
+        setRailFocusBox(null)
+        setCorrectionNote('')
+        setClarifyReply('')
+        setSubQuestionFocus('')
+        setShowParkModal(false)
+        if (st.problem?.has_clean_frame) {
+          setRailTab('clean')
+        }
+        showToastNotice(
+          opts.scaffoldMode === 'solo_0'
+            ? '🏆 已载入错题原图，进入零提示独立挑战！写完点「写完了」自动打卡掌握'
+            : '🔁 已载入错题原图（撤脚手架：最多 1 条线索），放心在纸上独立重写第一步',
+          4000
+        )
+      } catch (e: any) {
+        setError(e?.message || '载入错题重做失败，请稍后重试')
+      } finally {
+        startingProblemRef.current = false
+        setStartingProblem(false)
+      }
+    },
+    [showToastNotice]
+  )
+
+  const handleStartRedoProblem = useCallback(
+    (opts: {
+      mistakeId?: number
+      reviewLogId?: number
+      scaffoldMode: 'fading_1' | 'solo_0'
+    }) => {
+      const cur = sessionRef.current
+      if (cur && !cur.ended && cur.problem) {
+        Alert.alert(
+          '切换为错题重做？',
+          `当前正在做「${cur.problem.label}」，切换后会清空当前草稿进度，确认现在开始重做这道错题吗？`,
+          [
+            { text: '继续做当前题', style: 'cancel' },
+            {
+              text: '确认切换',
+              onPress: () => {
+                void runStartRedoProblem(opts)
+              },
+            },
+          ]
+        )
+        return
+      }
+      void runStartRedoProblem(opts)
+    },
+    [runStartRedoProblem]
+  )
+
+  // 支持从错题本一键跳转「🔁 上灯杆重做」（幂等去重，防止 setParams 异步提交前重复触发）
+  const redoParamMistakeId = route?.params?.redoMistakeId as number | undefined
+  const redoParamLogId = route?.params?.redoLogId as number | undefined
+  const redoParamMode = route?.params?.redoMode === 'solo_0' ? 'solo_0' : 'fading_1'
+  const redoParamNonce = route?.params?.redoNonce as number | undefined
+  useEffect(() => {
+    if (!isStudent) return
+    if (!redoParamMistakeId && !redoParamLogId) return
+    const key = `${redoParamMistakeId ?? ''}|${redoParamLogId ?? ''}|${redoParamMode}|${redoParamNonce ?? ''}`
+    if (consumedRedoKeyRef.current === key) return
+    consumedRedoKeyRef.current = key
+    navigation?.setParams?.({
+      redoMistakeId: undefined,
+      redoLogId: undefined,
+      redoMode: undefined,
+      redoNonce: undefined,
+    })
+    handleStartRedoProblem({
+      mistakeId: redoParamMistakeId,
+      reviewLogId: redoParamLogId,
+      scaffoldMode: redoParamMode,
+    })
+  }, [
+    isStudent,
+    redoParamMistakeId,
+    redoParamLogId,
+    redoParamMode,
+    redoParamNonce,
+    handleStartRedoProblem,
+  ])
+
+  const handleRedoFromReviewCard = useCallback(
+    (item: DeskYesterdayReviewItem, mode: 'fading_1' | 'solo_0') => {
+      void handleStartRedoProblem({
+        reviewLogId: item.id,
+        mistakeId: item.saved_mistake_id ?? undefined,
+        scaffoldMode: mode,
+      })
+    },
+    [handleStartRedoProblem]
+  )
+
   const handleRemoteCameraCapture = useCallback(
     async (action: 'capture_clean' | 'capture_draft' | 'capture_preview') => {
       const sid = sessionRef.current?.session_id
@@ -829,7 +964,9 @@ export default function DeskScreen({ navigation }: any) {
         setShowCleanOverlay(false)
         setShowCorrection(false)
         setClarifyReply('')
-        if (res.show_clean_diagram || res.region) {
+        if (res.draft_region) {
+          setRailTab('draft')
+        } else if (res.show_clean_diagram || res.region) {
           setRailTab('clean')
         }
       }
@@ -877,10 +1014,11 @@ export default function DeskScreen({ navigation }: any) {
       action: 'ask_question',
       question: last.question,
       region: last.region || null,
+      draft_region: last.draft_region || null,
       show_clean_diagram: Boolean(last.show_clean_diagram),
       hint_level: last.level,
       hints_used: list.length,
-      max_hints: session?.problem?.max_hints || 2,
+      max_hints: session?.problem?.max_hints ?? 2,
       source: last.source,
     })
     setShowCorrection(false)
@@ -966,7 +1104,7 @@ export default function DeskScreen({ navigation }: any) {
             .join('；')
         : ''
       try {
-        await api.finishDeskProblem(cur.session_id, {
+        const fin = await api.finishDeskProblem(cur.session_id, {
           parked,
           park_note: note,
           stuck_reason: parked ? parkPayload?.parkReason || '' : '',
@@ -982,7 +1120,16 @@ export default function DeskScreen({ navigation }: any) {
         setShowCorrection(false)
         setShowParkModal(false)
         setRailFocusBox(null)
-        showToastNotice(parked ? '已留好记号，先做下一题吧' : '这一题完成啦，收笔很利落', 3500)
+        const finishToast = parked
+          ? '已留好记号，先做下一题吧'
+          : fin.auto_mastered_mistake_id
+            ? '🎉 零提示独立重做成功！已自动打卡迁移通过并标为已掌握'
+            : fin.auto_transfer_status === 'full_ok'
+              ? '🎉 零提示独立重做通过！已自动完成复盘打卡'
+              : fin.auto_transfer_status === 'step1_ok'
+                ? '✓ 重做完成，已自动记录第一步独立突破'
+                : '这一题完成啦，收笔很利落'
+        showToastNotice(finishToast, 4000)
         await loadHistory()
       } catch (e: any) {
         setError(e?.message || '结束本题失败')
@@ -1002,8 +1149,14 @@ export default function DeskScreen({ navigation }: any) {
     [handleFinish]
   )
   const openLightboxSource = useCallback(
-    (source: ImageSourcePropType, title: string, subtitle?: string) => {
-      setLightbox({ source, title, subtitle })
+    (
+      source: ImageSourcePropType,
+      title: string,
+      subtitle?: string,
+      highlightRegion?: DeskRegion | null,
+      highlightTone?: 'clean' | 'draft'
+    ) => {
+      setLightbox({ source, title, subtitle, highlightRegion, highlightTone })
     },
     []
   )
@@ -1209,7 +1362,7 @@ export default function DeskScreen({ navigation }: any) {
   const problem = session?.problem || null
   const pendingInvite = problem?.pending_invite || null
   const hintsUsed = problem?.hints_used || 0
-  const maxHints = problem?.max_hints || 2
+  const maxHints = problem?.max_hints ?? 2
   const cameraStale = Boolean(
     session?.camera_connected && (session.camera_last_seen_age_sec ?? 0) > 45
   )
@@ -1308,6 +1461,7 @@ export default function DeskScreen({ navigation }: any) {
               busyId={reviewBusyId}
               authToken={authToken}
               onMarkTransfer={handleReviewCardMark}
+              onRedo={handleRedoFromReviewCard}
               onOpenImage={openLightboxUrl}
             />
             <View style={[styles.sceneGrid, isTablet && styles.sceneGridRow]}>
@@ -1540,6 +1694,7 @@ export default function DeskScreen({ navigation }: any) {
               draftAnalysisWarm={Boolean(problem.draft_analysis_warm)}
               hintsUsed={hintsUsed}
               maxHints={maxHints}
+              redoMode={problem.redo_mode}
               paused={Boolean(session?.paused)}
               occluded={Boolean(session?.occluded)}
               cameraConnected={Boolean(session?.camera_connected)}
@@ -1547,6 +1702,8 @@ export default function DeskScreen({ navigation }: any) {
               cleanImgSource={cleanImgSource}
               draftImgSource={draftImgSource}
               previewImgSource={previewImgSource}
+              cleanHighlightRegion={activeHint?.region ?? null}
+              draftHighlightRegion={activeHint?.draft_region ?? null}
               onOpenImage={openLightboxSource}
               onTriggerCaptureClean={triggerCaptureCleanFromStrip}
               onTriggerCaptureDraft={triggerCaptureDraftFromStrip}
@@ -1691,43 +1848,58 @@ export default function DeskScreen({ navigation }: any) {
                     </View>
                   )}
 
-                  {(activeHint.show_clean_diagram || activeHint.region) &&
+                  {((activeHint.show_clean_diagram || activeHint.region) &&
                     problem.has_clean_frame &&
-                    session?.session_id && (
-                      <View style={{ alignItems: 'center', gap: 10 }}>
+                    cleanImgSource) ||
+                  (activeHint.draft_region && draftImgSource) ? (
+                    <View style={styles.highlightActionsRow}>
+                      {(activeHint.show_clean_diagram || activeHint.region) &&
+                        problem.has_clean_frame &&
+                        cleanImgSource && (
+                          <Pressable
+                            onPress={() =>
+                              openLightboxSource(
+                                cleanImgSource,
+                                '干净原题 (T0) · 条件聚焦',
+                                activeHint.region?.label
+                                  ? `柔光框仅标出漏用已知条件：${activeHint.region.label}`
+                                  : '仅核对原题已知条件与图形，不含解答',
+                                activeHint.region ?? null,
+                                'clean'
+                              )
+                            }
+                            style={({ pressed }) => [styles.highlightBtn, pressed && styles.btnPressed]}
+                          >
+                            <Text style={styles.highlightBtnText}>
+                              🎯 对照原图标出条件
+                              {activeHint.region?.label ? `（${activeHint.region.label}）` : ''}
+                            </Text>
+                          </Pressable>
+                        )}
+                      {activeHint.draft_region && draftImgSource && (
                         <Pressable
-                          onPress={() => setShowCleanOverlay((v) => !v)}
-                          style={styles.outlineChip}
+                          onPress={() =>
+                            openLightboxSource(
+                              draftImgSource,
+                              '最新草稿 · 疑点行定位',
+                              `柔光框仅标出待核对行：${activeHint.draft_region?.label || '当前推演行'}`,
+                              activeHint.draft_region,
+                              'draft'
+                            )
+                          }
+                          style={({ pressed }) => [
+                            styles.highlightBtn,
+                            styles.highlightBtnDraft,
+                            pressed && styles.btnPressed,
+                          ]}
                         >
-                          <Text style={styles.outlineChipText}>
-                            {showCleanOverlay ? '收起干净原图' : '对照干净原图看条件'}
+                          <Text style={styles.highlightBtnText}>
+                            🎯 查看草稿疑点行（{activeHint.draft_region.label}）
                           </Text>
                         </Pressable>
-                        {showCleanOverlay && cleanImgSource && (
-                          <View style={styles.cleanOverlayBox}>
-                            <Image
-                              source={cleanImgSource}
-                              style={styles.cleanOverlayImg}
-                              resizeMode="contain"
-                            />
-                            {activeHint.region?.bbox && (
-                              <View
-                                pointerEvents="none"
-                                style={[
-                                  styles.amberHighlightBox,
-                                  {
-                                    left: `${activeHint.region.bbox[0] * 100}%`,
-                                    top: `${activeHint.region.bbox[1] * 100}%`,
-                                    width: `${(activeHint.region.bbox[2] - activeHint.region.bbox[0]) * 100}%`,
-                                    height: `${(activeHint.region.bbox[3] - activeHint.region.bbox[1]) * 100}%`,
-                                  },
-                                ]}
-                              />
-                            )}
-                          </View>
-                        )}
-                      </View>
-                    )}
+                      )}
+                    </View>
+                  ) : null}
                 </View>
               ) : pendingInvite ? (
                 <View style={styles.centerStack}>
@@ -1743,13 +1915,19 @@ export default function DeskScreen({ navigation }: any) {
                 </View>
               ) : (
                 <View style={styles.centerStack}>
-                  <Text style={{ fontSize: 36, opacity: 0.85 }}>🌿</Text>
+                  <Text style={{ fontSize: 36, opacity: 0.85 }}>
+                    {maxHints === 0 ? '🏆' : '🌿'}
+                  </Text>
                   <Text style={styles.quietText}>
-                    {hintsUsed >= maxHints
-                      ? '两条线索都给过啦，试着写下最想问老师的那一步。'
-                      : session?.occluded
-                        ? '手挡住了纸面，已暂停停滞判断，移开后自动恢复。'
-                        : '安静陪练中，放心在纸上推演。'}
+                    {maxHints === 0
+                      ? '零提示独立挑战中 · 盖住旧稿在纸上独立推演，写完直接点「写完了」。'
+                      : hintsUsed >= maxHints
+                        ? maxHints === 1
+                          ? '重做题的唯一线索已给过，试着把这一步写出来或留记号复盘。'
+                          : '两条线索都给过啦，试着写下最想问老师的那一步。'
+                        : session?.occluded
+                          ? '手挡住了纸面，已暂停停滞判断，移开后自动恢复。'
+                          : '安静陪练中，放心在纸上推演。'}
                   </Text>
                 </View>
               )}
@@ -2051,9 +2229,25 @@ export default function DeskScreen({ navigation }: any) {
                       <Pressable
                         onPress={() => {
                           if (railTab === 'clean' && cleanImgSource) {
-                            openLightboxSource(cleanImgSource, '干净原题 (T0)', '仅核对题干与几何配图')
+                            openLightboxSource(
+                              cleanImgSource,
+                              '干净原题 (T0)',
+                              activeHint?.region?.label
+                                ? `已标出待核对条件：${activeHint.region.label}`
+                                : '仅核对题干与几何配图',
+                              activeHint?.region ?? null,
+                              'clean'
+                            )
                           } else if (railTab === 'draft' && draftImgSource) {
-                            openLightboxSource(draftImgSource, '最新纸面草稿 (Tn)', '当前已同步的纸面推演')
+                            openLightboxSource(
+                              draftImgSource,
+                              '最新纸面草稿 (Tn)',
+                              activeHint?.draft_region?.label
+                                ? `已标出草稿疑点行：${activeHint.draft_region.label}`
+                                : '当前已同步的纸面推演',
+                              activeHint?.draft_region ?? null,
+                              'draft'
+                            )
                           } else if (railTab === 'preview' && previewImgSource) {
                             openLightboxSource(previewImgSource, '头顶 iPhone 实时取景', '远程机位构图校准图')
                           }
@@ -2085,7 +2279,9 @@ export default function DeskScreen({ navigation }: any) {
                           }
                         }}
                       />
-                      {activeHint?.region?.bbox && railRenderRect.renderW > 0 && (
+                      {activeHint?.region &&
+                        isValidBbox(activeHint.region.bbox) &&
+                        railRenderRect.renderW > 0 && (
                         <View
                           pointerEvents="none"
                           style={[
@@ -2093,15 +2289,33 @@ export default function DeskScreen({ navigation }: any) {
                             {
                               left: railRenderRect.offX + activeHint.region.bbox[0] * railRenderRect.renderW,
                               top: railRenderRect.offY + activeHint.region.bbox[1] * railRenderRect.renderH,
-                              width:
+                              width: Math.max(
+                                24,
                                 (activeHint.region.bbox[2] - activeHint.region.bbox[0]) *
-                                railRenderRect.renderW,
-                              height:
+                                  railRenderRect.renderW
+                              ),
+                              height: Math.max(
+                                18,
                                 (activeHint.region.bbox[3] - activeHint.region.bbox[1]) *
-                                railRenderRect.renderH,
+                                  railRenderRect.renderH
+                              ),
                             },
                           ]}
-                        />
+                        >
+                          {activeHint.region.label ? (
+                            <View
+                              style={[
+                                styles.railHighlightTag,
+                                railRenderRect.offY + activeHint.region.bbox[1] * railRenderRect.renderH <
+                                  24 && { top: 4 },
+                              ]}
+                            >
+                              <Text style={styles.railHighlightTagText} numberOfLines={1}>
+                                🎯 {activeHint.region.label}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
                       )}
                       {railFocusBox && railRenderRect.renderW > 0 && (
                         <View
@@ -2145,6 +2359,50 @@ export default function DeskScreen({ navigation }: any) {
                           }
                         }}
                       />
+                      {activeHint?.draft_region &&
+                        isValidBbox(activeHint.draft_region.bbox) &&
+                        railRenderRect.renderW > 0 && (
+                        <View
+                          pointerEvents="none"
+                          style={[
+                            styles.draftHighlightBox,
+                            {
+                              left:
+                                railRenderRect.offX +
+                                activeHint.draft_region.bbox[0] * railRenderRect.renderW,
+                              top:
+                                railRenderRect.offY +
+                                activeHint.draft_region.bbox[1] * railRenderRect.renderH,
+                              width: Math.max(
+                                24,
+                                (activeHint.draft_region.bbox[2] - activeHint.draft_region.bbox[0]) *
+                                  railRenderRect.renderW
+                              ),
+                              height: Math.max(
+                                18,
+                                (activeHint.draft_region.bbox[3] - activeHint.draft_region.bbox[1]) *
+                                  railRenderRect.renderH
+                              ),
+                            },
+                          ]}
+                        >
+                          {activeHint.draft_region.label ? (
+                            <View
+                              style={[
+                                styles.railHighlightTag,
+                                styles.railHighlightTagDraft,
+                                railRenderRect.offY +
+                                  activeHint.draft_region.bbox[1] * railRenderRect.renderH <
+                                  24 && { top: 4 },
+                              ]}
+                            >
+                              <Text style={styles.railHighlightTagText} numberOfLines={1}>
+                                🎯 {activeHint.draft_region.label}
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+                      )}
                       {railFocusBox && railRenderRect.renderW > 0 && (
                         <View
                           pointerEvents="none"
@@ -2500,12 +2758,14 @@ export default function DeskScreen({ navigation }: any) {
         onSubmit={handleSubmitParkModal}
       />
 
-      {/* 全屏暗色原图/草稿/错题放大查看器 */}
+      {/* 全屏暗色原图/草稿/错题放大查看器（支持无剧透柔光聚焦框） */}
       <ImageLightboxModal
         visible={Boolean(lightbox)}
         source={lightbox?.source}
         title={lightbox?.title}
         subtitle={lightbox?.subtitle}
+        highlightRegion={lightbox?.highlightRegion}
+        highlightTone={lightbox?.highlightTone}
         onClose={closeLightbox}
       />
     </SafeAreaView>
@@ -2861,6 +3121,47 @@ const styles = StyleSheet.create({
     borderColor: '#fcd34d',
     backgroundColor: 'rgba(252,211,77,0.18)',
   },
+  draftHighlightBox: {
+    position: 'absolute',
+    borderRadius: 10,
+    borderWidth: 2,
+    borderColor: '#fb923c',
+    backgroundColor: 'rgba(251,146,60,0.2)',
+  },
+  railHighlightTag: {
+    position: 'absolute',
+    top: -20,
+    left: 0,
+    backgroundColor: 'rgba(180,83,9,0.92)',
+    borderRadius: 5,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    maxWidth: 160,
+  },
+  railHighlightTagDraft: {
+    backgroundColor: 'rgba(194,65,12,0.92)',
+  },
+  railHighlightTagText: { color: '#fef3c7', fontSize: 10, fontWeight: '700' },
+  highlightActionsRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    gap: 8,
+    marginTop: 4,
+  },
+  highlightBtn: {
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(252,211,77,0.55)',
+    backgroundColor: 'rgba(120,53,15,0.42)',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  highlightBtnDraft: {
+    borderColor: 'rgba(251,146,60,0.6)',
+    backgroundColor: 'rgba(154,52,18,0.42)',
+  },
+  highlightBtnText: { color: '#fef3c7', fontSize: 12, fontWeight: '700' },
   correctionWrap: { width: '100%', maxWidth: 480, gap: 10 },
   draftTapBox: {
     width: '100%',

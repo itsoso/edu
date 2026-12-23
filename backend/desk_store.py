@@ -105,6 +105,10 @@ class ProblemState:
     preset: str = "standard"
     early_min: int = 4
     late_min: int = 10
+    max_hints: int = MAX_HINTS_PER_PROBLEM
+    source_mistake_id: int | None = None
+    source_log_id: int | None = None
+    redo_mode: str = ""
     started_at: float = field(default_factory=_now)
     active_elapsed_sec: float = 0.0
     last_tick_at: float = field(default_factory=_now)
@@ -140,6 +144,10 @@ class ProblemState:
             "preset": self.preset,
             "early_min": self.early_min,
             "late_min": self.late_min,
+            "max_hints": self.max_hints,
+            "source_mistake_id": self.source_mistake_id,
+            "source_log_id": self.source_log_id,
+            "redo_mode": self.redo_mode,
             "started_at": self.started_at,
             "active_elapsed_sec": self.active_elapsed_sec,
             "last_tick_at": self.last_tick_at,
@@ -305,7 +313,10 @@ class DeskSession:
             "problem_extract": extract_pub,
             "hints_given": list(p.hints_given),
             "hints_used": len(p.hints_given),
-            "max_hints": MAX_HINTS_PER_PROBLEM,
+            "max_hints": p.max_hints,
+            "source_mistake_id": p.source_mistake_id,
+            "source_log_id": p.source_log_id,
+            "redo_mode": p.redo_mode,
             "misread_count": p.misread_count,
             "pending_invite": p.pending_invite,
             "late_reminded": p.late_reminded,
@@ -933,6 +944,10 @@ class DeskSessionStore:
         preset: str = "standard",
         early_min: int | None = None,
         late_min: int | None = None,
+        max_hints: int | None = None,
+        source_mistake_id: int | None = None,
+        source_log_id: int | None = None,
+        redo_mode: str = "",
     ) -> DeskSession | None:
         now_ts = _now()
         with self._tx(write=True) as conn:
@@ -946,6 +961,12 @@ class DeskSessionStore:
             def_early, def_late = PRESET_MINUTES[chosen_preset]
             e_min = max(2, min(12, int(early_min))) if early_min is not None else def_early
             l_min = max(e_min + 2, min(25, int(late_min))) if late_min is not None else def_late
+            eff_max_hints = (
+                max(0, min(MAX_HINTS_PER_PROBLEM, int(max_hints)))
+                if max_hints is not None
+                else MAX_HINTS_PER_PROBLEM
+            )
+            eff_redo_mode = redo_mode if redo_mode in ("", "fading_1", "solo_0") else ""
             prob_label = (label or "").strip()[:24] or f"第 {s.problem_seq} 题"
             s.problem = ProblemState(
                 problem_id=f"p_{s.problem_seq}_{secrets.token_hex(4)}",
@@ -953,6 +974,10 @@ class DeskSessionStore:
                 preset=chosen_preset,
                 early_min=e_min,
                 late_min=l_min,
+                max_hints=eff_max_hints,
+                source_mistake_id=int(source_mistake_id) if source_mistake_id is not None else None,
+                source_log_id=int(source_log_id) if source_log_id is not None else None,
+                redo_mode=eff_redo_mode,
                 started_at=now_ts,
                 last_tick_at=now_ts,
                 last_progress_at=now_ts,
@@ -962,6 +987,19 @@ class DeskSessionStore:
             s.updated_at = now_ts
             self._save(conn, s, "problem_started")
             return s
+
+    def seed_problem_extract(
+        self, session_id: str, problem_id: str, extract: dict[str, Any]
+    ) -> bool:
+        """无原图旧错题重做时直接预填题干上下文（不覆盖已有原题识别）."""
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.ended or not s.problem or s.problem.problem_id != problem_id:
+                return False
+            s.problem.problem_extract = extract
+            s.updated_at = _now()
+            self._save(conn, s, "problem_seeded")
+            return True
 
     def set_paused(self, session_id: str, owner_user_id: int, paused: bool) -> DeskSession | None:
         now_ts = _now()
@@ -1215,7 +1253,7 @@ class DeskSessionStore:
                 and elapsed >= 120
                 and not p.early_slip_reminded
                 and not p.pending_invite
-                and len(p.hints_given) < MAX_HINTS_PER_PROBLEM
+                and len(p.hints_given) < p.max_hints
                 and now_ts >= p.cooldown_until
             ):
                 p.early_slip_reminded = True
@@ -1300,7 +1338,7 @@ class DeskSessionStore:
                 self._save(conn, s)
                 return {"action": "protect", "elapsed_sec": int(elapsed)}
 
-            if p.pending_invite or len(p.hints_given) >= MAX_HINTS_PER_PROBLEM or now_ts < p.cooldown_until:
+            if p.pending_invite or len(p.hints_given) >= p.max_hints or now_ts < p.cooldown_until:
                 self._save(conn, s)
                 return {"action": "quiet"}
 
@@ -1346,7 +1384,7 @@ class DeskSessionStore:
                 return None, "problem_mismatch"
             if request_seq and request_seq <= p.last_request_seq:
                 return None, "duplicate_request_seq"
-            if len(p.hints_given) >= MAX_HINTS_PER_PROBLEM:
+            if len(p.hints_given) >= p.max_hints:
                 return None, "hint_limit_reached"
 
             if request_seq:
@@ -1377,7 +1415,8 @@ class DeskSessionStore:
                     else None
                 ),
                 "previous_hints": [h["question"] for h in p.hints_given],
-                "next_level": min(MAX_HINTS_PER_PROBLEM, len(p.hints_given) + 1),
+                "next_level": min(max(1, p.max_hints), len(p.hints_given) + 1),
+                "max_hints": p.max_hints,
             }, None
 
     def get_problem_presolve_state(
@@ -1420,24 +1459,25 @@ class DeskSessionStore:
             action = result.get("action", "ask_question")
             p.pending_invite = None
             if action == "ask_question":
-                if len(p.hints_given) >= MAX_HINTS_PER_PROBLEM:
+                if len(p.hints_given) >= p.max_hints:
                     return False, {"action": "limit_reached", "revision": p.draft_revision}
                 entry = {
                     "level": result["hint_level"],
                     "question": result["question"],
                     "reason_tag": result.get("reason_tag", ""),
                     "region": result.get("region"),
+                    "draft_region": result.get("draft_region"),
                     "show_clean_diagram": bool(result.get("show_clean_diagram", False)),
                     "source": result.get("source", "qwen"),
                     "ts": int(_now() * 1000),
                 }
                 p.hints_given.append(entry)
                 result["hints_used"] = len(p.hints_given)
-                result["max_hints"] = MAX_HINTS_PER_PROBLEM
+                result["max_hints"] = p.max_hints
                 event_name = "hint_delivered"
             else:
                 result["hints_used"] = len(p.hints_given)
-                result["max_hints"] = MAX_HINTS_PER_PROBLEM
+                result["max_hints"] = p.max_hints
                 event_name = "hint_response"
 
             result["revision"] = p.draft_revision
@@ -1482,6 +1522,10 @@ class DeskSessionStore:
                 "misread_count": p.misread_count,
                 "transfer_prompt": blueprint.get("transfer_prompt", ""),
                 "clean_frame_bytes": clean_bytes,
+                "source_mistake_id": p.source_mistake_id,
+                "source_log_id": p.source_log_id,
+                "redo_mode": p.redo_mode,
+                "max_hints": p.max_hints,
             }
             conn.execute("DELETE FROM desk_frames WHERE session_id = ?", (session_id,))
             p.wipe_ephemeral()

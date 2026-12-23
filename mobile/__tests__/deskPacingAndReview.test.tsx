@@ -8,6 +8,7 @@ import {
   buildDeskStartProblemPayload,
   expandBoxToProblemCrop,
   isDeskSessionVisuallyEqual,
+  isValidBbox,
   loadDeskPacingPrefs,
   saveDeskPacingPrefs,
   getRhythmPreset,
@@ -15,6 +16,7 @@ import {
 } from '../src/lib/deskPacing'
 import DeskYesterdayReviewCard from '../src/components/DeskYesterdayReviewCard'
 import DeskLiveStatusStrip from '../src/components/DeskLiveStatusStrip'
+import ImageLightboxModal from '../src/components/ImageLightboxModal'
 import DeskStartCard from '../src/components/DeskStartCard'
 import DeskParkModal from '../src/components/DeskParkModal'
 import QrCodeSvg, { buildQrPathData } from '../src/components/QrCodeSvg'
@@ -458,7 +460,13 @@ describe('DeskStartCard 与 DeskParkModal 局部状态隔离', () => {
     act(() => {
       findPressableWithText(tree.root, '干净原题 (T0)').props.onPress()
     })
-    expect(onOpenImage).toHaveBeenCalledWith(cleanSrc, '干净原题 (T0)', expect.any(String))
+    expect(onOpenImage).toHaveBeenCalledWith(
+      cleanSrc,
+      '干净原题 (T0)',
+      expect.any(String),
+      null,
+      'clean'
+    )
     act(() => {
       tree.unmount()
     })
@@ -521,5 +529,119 @@ describe('DeskStartCard 与 DeskParkModal 局部状态隔离', () => {
     expect(sameOrigin.headers).toEqual({ Authorization: 'Bearer secret_tok' })
     const thirdParty = authedImageSource('https://evil.example/a.jpg', 'secret_tok')
     expect(thirdParty.headers).toBeUndefined()
+  })
+
+  it('DeskLiveStatusStrip 展示撤脚手架横幅、零提示挑战态与双图定位框回调', () => {
+    const onOpenImage = jest.fn()
+    const cleanSrc = { uri: 'https://edu.executor.life/api/desk/sessions/s1/clean-frame?rev=1' }
+    const draftSrc = { uri: 'https://edu.executor.life/api/desk/sessions/s1/draft-frame?rev=1' }
+    const cleanReg = { label: 'PA与圆O相切', bbox: [0.1, 0.1, 0.5, 0.25] as [number, number, number, number] }
+    const draftReg = { label: '核对：第 2 行', bbox: [0.2, 0.5, 0.7, 0.65] as [number, number, number, number] }
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskLiveStatusStrip
+          hasCleanFrame
+          blueprintStatus="ready"
+          legible
+          draftFrameCount={1}
+          draftAnalysisWarm
+          hintsUsed={0}
+          maxHints={0}
+          redoMode="solo_0"
+          paused={false}
+          occluded={false}
+          cameraConnected
+          showThumbnails
+          cleanImgSource={cleanSrc}
+          draftImgSource={draftSrc}
+          cleanHighlightRegion={cleanReg}
+          draftHighlightRegion={draftReg}
+          onOpenImage={onOpenImage}
+        />
+      )
+    })
+    expect(findByText(tree.root, '零提示独立挑战').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '🏆 零提示挑战').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '🎯 已标条件·放大').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '🎯 已标疑点·放大').length).toBeGreaterThan(0)
+    act(() => {
+      findPressableWithText(tree.root, '最新草稿').props.onPress()
+    })
+    expect(onOpenImage).toHaveBeenCalledWith(
+      draftSrc,
+      '最新纸面草稿 (Tn)',
+      expect.stringContaining('核对：第 2 行'),
+      draftReg,
+      'draft'
+    )
+    act(() => {
+      tree.unmount()
+    })
+  })
+
+  it('DeskYesterdayReviewCard 支持一键上灯杆重做与零提示挑战回调', () => {
+    const onRedo = jest.fn()
+    const item = makeItem({ saved_mistake_id: 77, clean_image_url: '/api/mistakes/77/image' })
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskYesterdayReviewCard
+          items={[item]}
+          totalPending={1}
+          authToken="tok_test"
+          onMarkTransfer={jest.fn()}
+          onRedo={onRedo}
+        />
+      )
+    })
+    act(() => {
+      findPressableWithText(tree.root, '上灯杆重做').props.onPress()
+    })
+    expect(onRedo).toHaveBeenLastCalledWith(item, 'fading_1')
+    act(() => {
+      findPressableWithText(tree.root, '零提示挑战').props.onPress()
+    })
+    expect(onRedo).toHaveBeenLastCalledWith(item, 'solo_0')
+    act(() => {
+      tree.unmount()
+    })
+  })
+
+  it('ImageLightboxModal 关闭时不渲染，打开时支持 highlightRegion 展示', () => {
+    let hiddenTree!: renderer.ReactTestRenderer
+    act(() => {
+      hiddenTree = renderer.create(
+        <ImageLightboxModal visible={false} onClose={jest.fn()} />
+      )
+    })
+    expect(hiddenTree.toJSON()).toBeNull()
+    act(() => {
+      hiddenTree.unmount()
+    })
+
+    let openTree!: renderer.ReactTestRenderer
+    act(() => {
+      openTree = renderer.create(
+        <ImageLightboxModal
+          visible
+          source={{ uri: 'https://edu.executor.life/api/mistakes/1/image' }}
+          title="原题图"
+          highlightRegion={{ label: 'AB=AC', bbox: [0.1, 0.2, 0.5, 0.4] }}
+          highlightTone="clean"
+          onClose={jest.fn()}
+        />
+      )
+    })
+    expect(findByText(openTree.root, '原题图').length).toBeGreaterThan(0)
+    act(() => {
+      openTree.unmount()
+    })
+
+    expect(isValidBbox([0.1, 0.2, 0.5, 0.8])).toBe(true)
+    expect(isValidBbox([0.1, 0.2, 0.5])).toBe(false)
+    expect(isValidBbox([0.5, 0.2, 0.1, 0.8])).toBe(false)
+    expect(isValidBbox([0.1, NaN, 0.5, 0.8])).toBe(false)
+    expect(isValidBbox([-0.1, 0.2, 0.5, 0.8])).toBe(false)
   })
 })

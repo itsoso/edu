@@ -60,6 +60,23 @@ export function buildDeskStartProblemPayload(
 
 export type NormalizedBox = { x1: number; y1: number; x2: number; y2: number }
 
+export function isValidBbox(b: unknown): b is [number, number, number, number] {
+  if (!Array.isArray(b) || b.length !== 4) return false
+  const [x1, y1, x2, y2] = b
+  if (
+    typeof x1 !== 'number' ||
+    typeof y1 !== 'number' ||
+    typeof x2 !== 'number' ||
+    typeof y2 !== 'number'
+  ) {
+    return false
+  }
+  if (![x1, y1, x2, y2].every((v) => Number.isFinite(v) && v >= 0 && v <= 1)) {
+    return false
+  }
+  return x2 > x1 && y2 > y1
+}
+
 /**
  * 将「点选单题」或窄标点框扩展成适合整道初三数学题 (含题干+配图) 的安全裁剪区.
  * 若传入框本身宽和高已 >= minSpan，则保留并做 [0, 1] 边界钳制。
@@ -200,6 +217,8 @@ export function isDeskSessionVisuallyEqual(
     pp.blueprint_status !== np.blueprint_status ||
     pp.hints_used !== np.hints_used ||
     pp.max_hints !== np.max_hints ||
+    (pp.redo_mode ?? '') !== (np.redo_mode ?? '') ||
+    (pp.source_mistake_id ?? null) !== (np.source_mistake_id ?? null) ||
     pp.misread_count !== np.misread_count ||
     pp.late_reminded !== np.late_reminded ||
     (pp.pending_invite?.kind ?? null) !== (np.pending_invite?.kind ?? null) ||

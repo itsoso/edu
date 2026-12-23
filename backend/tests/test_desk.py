@@ -1591,6 +1591,195 @@ def test_mistake_clean_problem_image_persistence_auth_etag_and_cleanup(client, h
     assert list((tmp_path / "mistakes").glob("desk_*.jpg")) == []
 
 
+def test_start_from_mistake_fading_scaffold_and_auto_mastery(client, helpers, monkeypatch, tmp_path):
+    """错题原图一键上灯杆重做：跨账号鉴权隔离、撤脚手架限 1 线索/0 提示挑战、独立完成自动回写迁移与掌握."""
+    import constants as const_mod
+    import routes.desk as desk_routes
+    import routes.mistakes as mistakes_routes
+    from PIL import Image
+
+    monkeypatch.setattr(const_mod, "UPLOAD_DIR", tmp_path)
+    monkeypatch.setattr(mistakes_routes, "UPLOAD_DIR", tmp_path)
+    t0_calls = []
+    monkeypatch.setattr(desk_routes, "bg_submit", lambda fn, *a, **k: t0_calls.append(fn.__name__))
+
+    helpers.register_student(client, username="redo_kid")
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 23 题 相似"})
+
+    buf = BytesIO()
+    Image.new("RGB", (320, 240), color=(250, 245, 235)).save(buf, format="JPEG")
+    clean_jpg = buf.getvalue()
+    assert (
+        client.post(
+            f"/api/desk/sessions/{sid}/clean-frame",
+            data={"file": (BytesIO(clean_jpg), "clean.jpg")},
+            content_type="multipart/form-data",
+        ).status_code
+        == 202
+    )
+    fin = client.post(
+        f"/api/desk/sessions/{sid}/finish-problem",
+        json={"parked": True, "park_note": "辅助线没想到", "stuck_reason": "aux_line", "save_to_mistakes": True},
+    ).get_json()
+    mid = fin["saved_mistake_id"]
+    orig_log_id = fin["log_id"]
+    assert mid and orig_log_id
+
+    # 跨账号禁止借用他人错题原图重做
+    helpers.logout(client)
+    helpers.register_student(client, username="redo_intruder")
+    s2 = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()["session_id"]
+    assert (
+        client.post(
+            f"/api/desk/sessions/{s2}/start-from-mistake",
+            json={"mistake_id": mid, "scaffold_mode": "fading_1"},
+        ).status_code
+        == 404
+    )
+
+    # 原学生开启 fading_1 重做：自动加载已存原题图，max_hints 收紧为 1，第 2 次求助被拦截
+    helpers.logout(client)
+    helpers.login(client, "redo_kid", "alice1234")
+    monkeypatch.setattr(desk_routes.get_desk_solver(), "api_key", None)
+    monkeypatch.setattr(desk_routes.get_desk_solver(), "fallback_api_key", "")
+    r_fading = client.post(
+        f"/api/desk/sessions/{sid}/start-from-mistake",
+        json={"mistake_id": mid, "review_log_id": orig_log_id, "scaffold_mode": "fading_1"},
+    )
+    assert r_fading.status_code == 200, r_fading.get_json()
+    st_f = r_fading.get_json()
+    assert st_f["problem"]["max_hints"] == 1
+    assert st_f["problem"]["redo_mode"] == "fading_1"
+    assert st_f["problem"]["has_clean_frame"] is True
+    assert st_f["problem"]["source_mistake_id"] == mid
+    assert st_f["problem"]["source_log_id"] == orig_log_id
+    assert client.get(f"/api/desk/sessions/{sid}/clean-frame").status_code == 200
+
+    h1 = client.post("/api/desk/hint", json={"session_id": sid, "request_seq": 1})
+    assert h1.status_code == 200
+    assert h1.get_json()["max_hints"] == 1
+    h2 = client.post("/api/desk/hint", json={"session_id": sid, "request_seq": 2})
+    assert h2.status_code == 409
+    assert h2.get_json()["error"] == "hint_limit_reached"
+
+    # 切到 solo_0 零提示挑战：0 条可用提示，直接「写完了」自动打卡 full_ok 并标记错题已掌握
+    r_solo = client.post(
+        f"/api/desk/sessions/{sid}/start-from-mistake",
+        json={"mistake_id": mid, "review_log_id": orig_log_id, "scaffold_mode": "solo_0"},
+    )
+    assert r_solo.status_code == 200
+    assert r_solo.get_json()["problem"]["max_hints"] == 0
+    assert r_solo.get_json()["problem"]["redo_mode"] == "solo_0"
+    assert (
+        client.post("/api/desk/hint", json={"session_id": sid, "request_seq": 1}).status_code == 409
+    )
+
+    fin_solo = client.post(
+        f"/api/desk/sessions/{sid}/finish-problem",
+        json={"parked": False, "save_to_mistakes": False},
+    )
+    assert fin_solo.status_code == 200
+    fs_body = fin_solo.get_json()
+    assert fs_body["auto_transfer_status"] == "full_ok"
+    assert fs_body["auto_mastered_mistake_id"] == mid
+
+    mistakes_after = client.get("/api/mistakes").get_json()
+    assert len(mistakes_after) == 1  # 未重复创建第二条错题
+    assert mistakes_after[0]["mastered"] == 1
+    logs_after = client.get("/api/desk/logs?days=14").get_json()
+    orig_log = [l for l in logs_after if l["id"] == orig_log_id][0]
+    assert orig_log["transfer_status"] == "full_ok"
+
+
+def test_hint_l1_clean_region_and_draft_suspect_region(client, helpers, monkeypatch):
+    """L1 提示即可返回原图条件柔光框，且草稿抄错/符号疑点同步返回非剧透 draft_region 定位框."""
+    from desk_store import desk_store
+    import routes.desk as desk_routes
+
+    helpers.register_student(client, username="focus_kid")
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    p_st = client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "第 19 题"}).get_json()
+    pid = p_st["problem"]["problem_id"]
+
+    # 预填原题图、草稿图与 condition_regions
+    desk_store.set_clean_frame(sid, b"\xff\xd8\xff\xe0clean_jpg_stub", expected_problem_id=pid)
+    desk_store.update_problem_extract(
+        sid,
+        pid,
+        {
+            "legible": True,
+            "topic_tag": "圆的切线",
+            "problem_text": "已知 PA 与圆 O 相切于点 A",
+            "given_conditions": ["PA 与圆 O 相切于 A"],
+            "condition_regions": [{"label": "PA与圆O相切", "bbox": [0.1, 0.12, 0.55, 0.28]}],
+        },
+    )
+    desk_store.update_blueprint(
+        sid,
+        pid,
+        {"final_answer_tokens": ["30度"], "forbidden_constructions": ["连接OA"]},
+        ok=True,
+    )
+    desk_store.push_draft_frame(sid, b"\xff\xd8\xff\xe0draft_jpg_stub", has_new_stroke=True)
+
+    class StubVision:
+        def configured(self):
+            return True
+
+        def analyze_draft(self, **kwargs):
+            return {
+                "legible": True,
+                "occluded": False,
+                "confidence": 0.94,
+                "written_steps": ["∠P + ∠A = 180°"],
+                "latest_step": "∠P + ∠A = 180°",
+                "suspected_copy_or_sign_error": {
+                    "found": True,
+                    "line_ref": "第 2 行",
+                    "detail": "符号方向疑似写反",
+                    "focus_bbox": [0.15, 0.52, 0.72, 0.64],
+                },
+                "latest_step_bbox": [0.15, 0.52, 0.72, 0.64],
+                "progress_state": "stalled",
+            }
+
+    class StubSolver:
+        last_call_used_fallback = False
+
+        def configured(self):
+            return True
+
+        def generate_hint(self, **kwargs):
+            return {
+                "action": "ask_question",
+                "question": "第 2 行的角关系和切线条件核对过了吗？",
+                "reason_tag": "check_sign",
+                "highlight_label": "PA与圆O相切",
+                "highlight_draft": True,
+                "show_clean_diagram": True,
+            }
+
+        def check_spoiler_llm(self, *a, **k):
+            return True, "safe"
+
+    monkeypatch.setattr(desk_routes, "get_desk_vision", lambda: StubVision())
+    monkeypatch.setattr(desk_routes, "get_desk_solver", lambda: StubSolver())
+
+    res = client.post(
+        "/api/desk/hint",
+        json={"session_id": sid, "problem_id": pid, "hint_level": 1, "request_seq": 1},
+    )
+    assert res.status_code == 200, res.get_json()
+    body = res.get_json()
+    assert body["region"] == {"label": "PA与圆O相切", "bbox": [0.1, 0.12, 0.55, 0.28]}
+    assert body["draft_region"] == {"label": "核对：第 2 行", "bbox": [0.15, 0.52, 0.72, 0.64]}
+    assert body["show_clean_diagram"] is True
+
+
+
 
 
 

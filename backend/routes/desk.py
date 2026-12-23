@@ -387,10 +387,129 @@ def start_desk_problem(session_id: str):
         preset=payload.get("preset", "standard"),
         early_min=payload.get("early_min"),
         late_min=payload.get("late_min"),
+        max_hints=payload.get("max_hints"),
     )
     if not s:
         return jsonify({"error": "session_not_found"}), 404
     return jsonify(s.public_state())
+
+
+@bp.post("/api/desk/sessions/<session_id>/start-from-mistake")
+@student_only
+def start_desk_problem_from_mistake(session_id: str):
+    """从已沉淀的错题或微复盘日志一键上灯杆重做（渐进撤脚手架：限 1 条线索或 0 提示独立挑战）."""
+    from constants import UPLOAD_DIR
+
+    payload = request.get_json(silent=True) or {}
+    explicit_mistake_id = _safe_int(payload.get("mistake_id"), 0) or None
+    mistake_id = explicit_mistake_id
+    review_log_id = _safe_int(payload.get("review_log_id"), 0) or None
+    if not mistake_id and not review_log_id:
+        return jsonify({"error": "mistake_or_log_required"}), 400
+
+    scaffold_raw = str(payload.get("scaffold_mode") or "fading_1").strip()
+    scaffold_mode = "solo_0" if scaffold_raw == "solo_0" else "fading_1"
+    max_hints = 0 if scaffold_mode == "solo_0" else 1
+    early_min = 3 if scaffold_mode == "solo_0" else 2
+    late_min = 6
+
+    existing_session = desk_store.get_session_for_student(session_id, g.owner_id)
+    if not existing_session or existing_session.ended:
+        return jsonify({"error": "session_not_found"}), 404
+
+    log_row = None
+    mistake_row = None
+    with db() as conn:
+        if review_log_id:
+            log_row = conn.execute(
+                """SELECT id, problem_label, topic_tag, saved_mistake_id
+                   FROM desk_problem_logs
+                   WHERE id = ? AND owner_user_id = ?""",
+                (review_log_id, g.owner_id),
+            ).fetchone()
+            if not log_row:
+                return jsonify({"error": "review_log_not_found"}), 404
+            if not mistake_id and log_row["saved_mistake_id"]:
+                mistake_id = int(log_row["saved_mistake_id"])
+        if mistake_id:
+            mistake_row = conn.execute(
+                """SELECT id, subject, question_text, knowledge_point, image_path
+                   FROM mistakes
+                   WHERE id = ? AND owner_user_id = ?""",
+                (mistake_id, g.owner_id),
+            ).fetchone()
+            if not mistake_row and (explicit_mistake_id or not log_row):
+                return jsonify({"error": "mistake_not_found"}), 404
+
+    base_label = ""
+    if log_row and (log_row["problem_label"] or "").strip():
+        base_label = str(log_row["problem_label"]).strip()
+    elif mistake_row and (mistake_row["knowledge_point"] or "").strip():
+        base_label = str(mistake_row["knowledge_point"]).strip()
+    elif mistake_row:
+        base_label = f"错题 #{mistake_row['id']}"
+    else:
+        base_label = "错题重做"
+
+    prob_label = base_label if base_label.startswith("重做") else f"重做 · {base_label}"
+    prob_label = prob_label[:24]
+
+    s = desk_store.start_problem(
+        session_id=session_id,
+        owner_user_id=g.owner_id,
+        label=prob_label,
+        preset="standard",
+        early_min=early_min,
+        late_min=late_min,
+        max_hints=max_hints,
+        source_mistake_id=int(mistake_row["id"]) if mistake_row else None,
+        source_log_id=int(log_row["id"]) if log_row else None,
+        redo_mode=scaffold_mode,
+    )
+    if not s or not s.problem:
+        return jsonify({"error": "session_not_found"}), 404
+    pid = s.problem.problem_id
+
+    clean_loaded = False
+    if mistake_row and (mistake_row["image_path"] or "").strip():
+        rel_path = str(mistake_row["image_path"]).strip()
+        try:
+            base_dir = (UPLOAD_DIR / "mistakes").resolve()
+            full_path = (UPLOAD_DIR / rel_path).resolve()
+            if base_dir in full_path.parents and full_path.is_file():
+                raw = full_path.read_bytes()
+                if 0 < len(raw) <= MAX_FRAME_BYTES:
+                    locked = desk_store.set_clean_frame(s, raw, expected_problem_id=pid)
+                    if locked:
+                        clean_loaded = True
+                        bg_submit(_run_t0_presolve_bg, s.session_id, pid, raw, prob_label)
+        except OSError as e:
+            logger.warning("start_from_mistake image load skipped: %s", e)
+
+    if not clean_loaded:
+        topic_tag = (
+            str(log_row["topic_tag"] or "").strip()
+            if log_row and log_row["topic_tag"]
+            else (str(mistake_row["knowledge_point"] or "").strip() if mistake_row else "")
+        )
+        q_text = str(mistake_row["question_text"] or "").strip() if mistake_row else ""
+        if q_text or topic_tag:
+            desk_store.seed_problem_extract(
+                s.session_id,
+                pid,
+                {
+                    "legible": True,
+                    "topic_tag": topic_tag or "初三数学",
+                    "difficulty_tier": "standard",
+                    "problem_text": q_text[:2000],
+                    "given_conditions": [],
+                    "target_question": "",
+                    "condition_regions": [],
+                },
+            )
+
+    fresh = desk_store.get_session_for_student(s.session_id, g.owner_id) or s
+    return jsonify(fresh.public_state())
 
 
 @bp.post("/api/desk/sessions/<session_id>/pause")
@@ -774,18 +893,57 @@ def post_observation(session_id: str):
 # 核心启发接口: POST /api/desk/hint (Qwen 读草稿 + Gemini 启发 + 独立防泄题审查)
 # ---------------------------------------------------------------------------
 
+def _sanitize_bbox(bbox: Any) -> list[float] | None:
+    if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+        return None
+    try:
+        x1, y1, x2, y2 = [float(c) for c in bbox]
+    except (TypeError, ValueError):
+        return None
+    if any(c != c for c in (x1, y1, x2, y2)):  # NaN guard
+        return None
+    lx1, lx2 = max(0.0, min(x1, x2)), min(1.0, max(x1, x2))
+    ly1, ly2 = max(0.0, min(y1, y2)), min(1.0, max(y1, y2))
+    if (lx2 - lx1) < 0.03 or (ly2 - ly1) < 0.02:
+        return None
+    return [round(lx1, 4), round(ly1, 4), round(lx2, 4), round(ly2, 4)]
+
+
 def _resolve_region_bbox(problem_extract: dict[str, Any], highlight_label: str | None) -> dict[str, Any] | None:
     if not highlight_label:
+        return None
+    needle = str(highlight_label).strip()
+    if not needle:
         return None
     for reg in problem_extract.get("condition_regions") or []:
         if not isinstance(reg, dict):
             continue
-        label = str(reg.get("label", ""))
-        bbox = reg.get("bbox")
-        if label and isinstance(bbox, list) and len(bbox) == 4 and (
-            highlight_label in label or label in highlight_label
-        ):
-            return {"label": label, "bbox": bbox}
+        label = str(reg.get("label", "")).strip()
+        bbox = _sanitize_bbox(reg.get("bbox"))
+        if label and bbox and (needle in label or label in needle):
+            return {"label": label[:32], "bbox": bbox}
+    return None
+
+
+def _resolve_draft_region(
+    draft_analysis: dict[str, Any],
+    hint_raw: dict[str, Any],
+    reason_tag: str,
+    has_draft_image: bool,
+) -> dict[str, Any] | None:
+    """从草稿视觉分析中解析非剧透的疑点/当前行柔光框（仅框住学生自己写出的行）."""
+    if not has_draft_image or not isinstance(draft_analysis, dict):
+        return None
+    slip = draft_analysis.get("suspected_copy_or_sign_error") or {}
+    if isinstance(slip, dict) and slip.get("found") is True:
+        bbox = _sanitize_bbox(slip.get("focus_bbox"))
+        if bbox:
+            ref = str(slip.get("line_ref") or "").strip()[:16]
+            return {"label": f"核对：{ref}" if ref else "核对这一行", "bbox": bbox}
+    if bool(hint_raw.get("highlight_draft")) or reason_tag == "check_sign":
+        bbox = _sanitize_bbox(draft_analysis.get("latest_step_bbox"))
+        if bbox:
+            return {"label": "当前推演行", "bbox": bbox}
     return None
 
 
@@ -993,8 +1151,22 @@ def request_desk_hint():
         action = "ask_question"
     question = str(hint_raw.get("question") or "").strip()
     reason_tag = str(hint_raw.get("reason_tag") or "")[:32]
-    region = _resolve_region_bbox(snap["problem_extract"], hint_raw.get("highlight_label")) if hint_level == 2 else None
-    show_clean = bool(hint_raw.get("show_clean_diagram", False)) and hint_level == 2 and snap["clean_frame_bytes"] is not None
+    has_draft_img = bool(draft_frames)
+    region = (
+        _resolve_region_bbox(snap["problem_extract"], hint_raw.get("highlight_label"))
+        if action == "ask_question"
+        else None
+    )
+    draft_region = (
+        _resolve_draft_region(draft_analysis, hint_raw, reason_tag, has_draft_img)
+        if action == "ask_question"
+        else None
+    )
+    show_clean = (
+        (bool(hint_raw.get("show_clean_diagram", False)) or region is not None)
+        and action == "ask_question"
+        and snap["clean_frame_bytes"] is not None
+    )
     source = "fallback_llm_solver" if getattr(solver, "last_call_used_fallback", False) else "gemini_solver"
 
     # Step 4: 双层防泄题审查 (Layer A 规则 + Layer B 独立模型审查); 未通过时先做 1 次定向纠偏重写
@@ -1033,12 +1205,17 @@ def request_desk_hint():
                     reason_tag = str(retry_raw.get("reason_tag") or reason_tag)[:32]
                     region = (
                         _resolve_region_bbox(snap["problem_extract"], retry_raw.get("highlight_label"))
-                        if hint_level == 2
+                        if r_action == "ask_question"
+                        else None
+                    )
+                    draft_region = (
+                        _resolve_draft_region(draft_analysis, retry_raw, reason_tag, has_draft_img)
+                        if r_action == "ask_question"
                         else None
                     )
                     show_clean = (
-                        bool(retry_raw.get("show_clean_diagram", False))
-                        and hint_level == 2
+                        (bool(retry_raw.get("show_clean_diagram", False)) or region is not None)
+                        and r_action == "ask_question"
                         and snap["clean_frame_bytes"] is not None
                     )
                     source = (
@@ -1055,6 +1232,7 @@ def request_desk_hint():
             fb_q, used_cp = pick_best_fallback_hint(hint_level, previous_hints, snap["blueprint"])
             question = fb_q
             region = None
+            draft_region = None
             show_clean = False
             reason_tag = "spoiler_guard_fallback"
             source = "fallback_guard_checkpoint" if used_cp else "fallback_guard"
@@ -1063,6 +1241,7 @@ def request_desk_hint():
         "action": action,
         "question": question if action != "hold" else "",
         "region": region,
+        "draft_region": draft_region,
         "show_clean_diagram": show_clean,
         "hint_level": hint_level,
         "reason_tag": reason_tag,
@@ -1142,18 +1321,31 @@ def finish_desk_problem(session_id: str):
     stuck_label = STUCK_REASON_LABELS.get(stuck_reason, "")
 
     today_str = dt.date.today().isoformat()
+    source_mistake_id = snap.get("source_mistake_id")
+    source_log_id = snap.get("source_log_id")
+    mark_mastered_if_solo = bool(payload.get("mark_mastered_if_solo", True))
     saved_mistake_id: int | None = None
+    auto_transfer_status: str | None = None
+    auto_mastered_mistake_id: int | None = None
     raw_clean_bytes = snap.pop("clean_frame_bytes", None)
-    saved_image_path: str | None = (
-        _save_mistake_clean_image(raw_clean_bytes)
-        if save_to_mistakes
-        else None
-    )
-    del raw_clean_bytes
+    saved_image_path: str | None = None
+    reused_existing_mistake = False
 
     try:
         with db() as conn:
-            if save_to_mistakes:
+            # 重做题若原本已有关联错题，避免重复插入第二条同题错题
+            if source_mistake_id:
+                existing_m = conn.execute(
+                    "SELECT id, image_path FROM mistakes WHERE id = ? AND owner_user_id = ?",
+                    (source_mistake_id, g.owner_id),
+                ).fetchone()
+                if existing_m:
+                    saved_mistake_id = int(existing_m["id"])
+                    saved_image_path = existing_m["image_path"]
+                    reused_existing_mistake = True
+
+            if save_to_mistakes and not reused_existing_mistake:
+                saved_image_path = _save_mistake_clean_image(raw_clean_bytes)
                 q_text = (snap["problem_text"] or snap["problem_label"] or "")[:4000]
                 clue_line = ""
                 hints_list = snap.get("hints_given") or []
@@ -1181,12 +1373,44 @@ def finish_desk_problem(session_id: str):
                 )
                 saved_mistake_id = cur_m.lastrowid
 
+            # 撤脚手架重做独立/少提示完成时，自动回写原日志迁移打卡，无提示独立完成则同步标记原错题已掌握
+            if not parked and (source_log_id or source_mistake_id):
+                auto_transfer_status = "full_ok" if snap["hints_count"] == 0 else "step1_ok"
+                if source_log_id:
+                    conn.execute(
+                        """UPDATE desk_problem_logs
+                           SET transfer_status = ?
+                           WHERE id = ? AND owner_user_id = ?""",
+                        (auto_transfer_status, source_log_id, g.owner_id),
+                    )
+                elif source_mistake_id:
+                    conn.execute(
+                        """UPDATE desk_problem_logs
+                           SET transfer_status = ?
+                           WHERE saved_mistake_id = ? AND owner_user_id = ? AND transfer_status = 'pending'""",
+                        (auto_transfer_status, source_mistake_id, g.owner_id),
+                    )
+                if snap["hints_count"] == 0 and source_mistake_id and mark_mastered_if_solo:
+                    cur_u = conn.execute(
+                        """UPDATE mistakes
+                           SET mastered = 1, mastered_at = CURRENT_TIMESTAMP
+                           WHERE id = ? AND owner_user_id = ?""",
+                        (source_mistake_id, g.owner_id),
+                    )
+                    if cur_u.rowcount > 0:
+                        auto_mastered_mistake_id = int(source_mistake_id)
+
+            new_log_transfer = (
+                "full_ok"
+                if (not parked and snap.get("redo_mode") and snap["hints_count"] == 0)
+                else "pending"
+            )
             cur_l = conn.execute(
                 """INSERT INTO desk_problem_logs
                    (owner_user_id, study_date, experiment_mode, problem_label, topic_tag,
                     duration_sec, hints_count, misread_count, parked, park_note,
-                    stuck_reason, transfer_prompt, saved_mistake_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    stuck_reason, transfer_prompt, transfer_status, saved_mistake_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     g.owner_id,
                     today_str,
@@ -1200,24 +1424,29 @@ def finish_desk_problem(session_id: str):
                     park_note,
                     stuck_reason,
                     snap["transfer_prompt"],
+                    new_log_transfer,
                     saved_mistake_id,
                 ),
             )
             log_id = cur_l.lastrowid
     except Exception:
-        if saved_image_path:
+        if saved_image_path and not reused_existing_mistake:
             try:
                 from constants import UPLOAD_DIR
                 (UPLOAD_DIR / saved_image_path).unlink(missing_ok=True)
             except OSError:
                 pass
         raise
+    finally:
+        del raw_clean_bytes
 
     return jsonify(
         {
             "ok": True,
             "log_id": log_id,
             "saved_mistake_id": saved_mistake_id,
+            "auto_transfer_status": auto_transfer_status,
+            "auto_mastered_mistake_id": auto_mastered_mistake_id,
             "clean_image_url": (
                 f"/api/mistakes/{saved_mistake_id}/image"
                 if (saved_mistake_id and saved_image_path)
