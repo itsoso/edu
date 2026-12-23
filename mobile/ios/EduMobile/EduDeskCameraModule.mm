@@ -73,6 +73,11 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
   [self updatePreviewLayerLayout];
 }
 
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+  [super traitCollectionDidChange:previousTraitCollection];
+  [self updatePreviewLayerLayout];
+}
+
 - (void)setRotationDeg:(NSInteger)rotationDeg {
   NSInteger norm = ((rotationDeg % 360) + 360) % 360;
   _rotationDeg = norm;

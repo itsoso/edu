@@ -32,14 +32,15 @@ export default function SplitView({
   emptyHint = '从左侧选一项',
   listFraction = 0.4,
 }: Props) {
-  const { isTablet, width } = useResponsive()
+  const { isTablet, usableWidth } = useResponsive()
 
   if (!isTablet) {
-    // iPhone fallback: 调用方应该自己处理路由, 这里直接返回 list
+    // 紧凑屏（常规 iPhone / iPhone Duo 外屏折起态）fallback: 单栏展示
     return <>{detail ?? list}</>
   }
 
-  const listWidth = Math.max(280, Math.min(420, width * listFraction))
+  // 按扣除不对称安全区后的 usableWidth 分配左栏，防止 Duo 669pt 展开态挤压右侧详情栏
+  const listWidth = Math.max(240, Math.min(400, Math.round(usableWidth * listFraction)))
 
   return (
     <View style={styles.row}>

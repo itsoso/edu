@@ -22,7 +22,7 @@ import { api, Essay } from '../lib/api'
 import { API_BASE_URL } from '../lib/config'
 import { signals } from '../lib/signals'
 import { colors } from '../lib/theme'
-import { useResponsive } from '../lib/responsive'
+import { MODAL_SUPPORTED_ORIENTATIONS, useResponsive } from '../lib/responsive'
 import { pickImage, pickImagesMulti } from '../lib/imageCompress'
 import { cachedFetch } from '../lib/offlineCache'
 import EssayAnalysisView from '../components/EssayAnalysisView'
@@ -840,10 +840,11 @@ export default function EssaysScreen() {
       <Modal
         visible={!!active}
         animationType="slide"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={() => setActive(null)}
         presentationStyle="pageSheet"
       >
-        <SafeAreaView style={styles.container} edges={['top']}>
+        <SafeAreaView style={styles.container} edges={['top', 'left', 'right', 'bottom']}>
           {active && (
             <EssayDetail
               essay={active}

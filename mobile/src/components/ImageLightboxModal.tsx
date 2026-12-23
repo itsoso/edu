@@ -5,13 +5,13 @@ import {
   LayoutChangeEvent,
   Modal,
   Pressable,
-  SafeAreaView,
   StyleSheet,
   Text,
   View,
 } from 'react-native'
 import type { DeskRegion } from '../lib/api'
 import { isValidBbox } from '../lib/deskPacing'
+import { MODAL_SUPPORTED_ORIENTATIONS, useSafeInsetsSafe } from '../lib/responsive'
 
 type Props = {
   visible: boolean
@@ -35,6 +35,7 @@ const ImageLightboxModal = React.memo(function ImageLightboxModal({
   highlightTone = 'clean',
   onClose,
 }: Props) {
+  const insets = useSafeInsetsSafe()
   const [boxSize, setBoxSize] = useState({ width: 0, height: 0 })
   const sourceKey =
     typeof source === 'object' && source !== null && 'uri' in source
@@ -75,8 +76,24 @@ const ImageLightboxModal = React.memo(function ImageLightboxModal({
   )
 
   return (
-    <Modal visible transparent animationType="fade" onRequestClose={onClose}>
-      <SafeAreaView style={styles.backdrop}>
+    <Modal
+      visible
+      transparent
+      animationType="fade"
+      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
+      onRequestClose={onClose}
+    >
+      <View
+        style={[
+          styles.backdrop,
+          {
+            paddingTop: Math.max(insets.top, 8),
+            paddingBottom: Math.max(insets.bottom, 8),
+            paddingLeft: insets.left,
+            paddingRight: insets.right,
+          },
+        ]}
+      >
         <View style={styles.topBar}>
           <View style={{ flex: 1, gap: 2 }}>
             {title ? <Text style={styles.title}>{title}</Text> : null}
@@ -141,7 +158,7 @@ const ImageLightboxModal = React.memo(function ImageLightboxModal({
             ? '柔光框仅标出待核对的条件或草稿行，绝不剧透答案 · 轻点返回'
             : '轻点任意空白处返回'}
         </Text>
-      </SafeAreaView>
+      </View>
     </Modal>
   )
 })

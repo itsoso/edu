@@ -1,6 +1,18 @@
 import React, { useEffect, useState } from 'react'
-import { Modal, Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
+import {
+  KeyboardAvoidingView,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Switch,
+  Text,
+  TextInput,
+  View,
+} from 'react-native'
 import type { DeskStuckReason } from '../lib/api'
+import { MODAL_SUPPORTED_ORIENTATIONS, useSafeInsetsSafe } from '../lib/responsive'
 
 const STUCK_REASON_CHOICES: Array<{ key: DeskStuckReason; label: string }> = [
   { key: 'read_miss', label: '读题漏条件' },
@@ -33,6 +45,7 @@ const DeskParkModal = React.memo(function DeskParkModal({
   onClose,
   onSubmit,
 }: Props) {
+  const insets = useSafeInsetsSafe()
   const [parkKnown, setParkKnown] = useState('')
   const [parkStuck, setParkStuck] = useState('')
   const [parkReason, setParkReason] = useState<DeskStuckReason | ''>('')
@@ -52,10 +65,28 @@ const DeskParkModal = React.memo(function DeskParkModal({
       visible={visible}
       transparent
       animationType="fade"
+      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
       onRequestClose={onClose}
     >
-      <View style={styles.modalBackdrop}>
-        <View style={styles.modalCard}>
+      <KeyboardAvoidingView
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        style={[
+          styles.modalBackdrop,
+          {
+            paddingTop: Math.max(20, insets.top + 12),
+            paddingBottom: Math.max(20, insets.bottom + 12),
+            paddingLeft: Math.max(16, insets.left + 12),
+            paddingRight: Math.max(16, insets.right + 12),
+          },
+        ]}
+      >
+        <ScrollView
+          contentContainerStyle={styles.modalScroll}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+        >
+          <View style={styles.modalSpacer} />
+          <View style={styles.modalCard}>
           <Text style={styles.eyebrow}>体面收笔 · 留到回看</Text>
           <Text style={styles.modalTitle}>在纸上或这里留一句</Text>
           <Text style={styles.mutedSmall}>
@@ -133,8 +164,10 @@ const DeskParkModal = React.memo(function DeskParkModal({
               </Text>
             </Pressable>
           </View>
-        </View>
-      </View>
+          </View>
+          <View style={styles.modalSpacer} />
+        </ScrollView>
+      </KeyboardAvoidingView>
     </Modal>
   )
 })
@@ -145,9 +178,15 @@ const styles = StyleSheet.create({
   modalBackdrop: {
     flex: 1,
     backgroundColor: 'rgba(4,12,10,0.78)',
+  },
+  modalScroll: {
+    flexGrow: 1,
     alignItems: 'center',
-    justifyContent: 'center',
-    padding: 20,
+    justifyContent: 'flex-start',
+  },
+  modalSpacer: {
+    flexGrow: 1,
+    minHeight: 8,
   },
   modalCard: {
     width: '100%',

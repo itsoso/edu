@@ -83,6 +83,15 @@
         interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
              traitCollection:(UITraitCollection *)previousTraitCollection
 {
+  [self.window.rootViewController.view setNeedsLayout];
+  [[NSNotificationCenter defaultCenter]
+      postNotificationName:RCTWindowFrameDidChangeNotification
+                    object:UIApplication.sharedApplication.delegate];
+}
+
+- (void)sceneWillEnterForeground:(UIScene *)scene
+{
+  [self.window.rootViewController.view setNeedsLayout];
   [[NSNotificationCenter defaultCenter]
       postNotificationName:RCTWindowFrameDidChangeNotification
                     object:UIApplication.sharedApplication.delegate];

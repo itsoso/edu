@@ -9,7 +9,6 @@ import {
   StyleSheet,
   ScrollView,
   ActivityIndicator,
-  Dimensions,
 } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { BarChart } from 'react-native-gifted-charts'
@@ -48,7 +47,7 @@ function shortDate(s: string): string {
 }
 
 export default function AnalysisScreen() {
-  const { hPadding } = useResponsive()
+  const { hPadding, usableWidth } = useResponsive()
   const [usage, setUsage] = useState<LlmUsage | null>(null)
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
@@ -71,7 +70,7 @@ export default function AnalysisScreen() {
     }
   }, [])
 
-  const screenWidth = Dimensions.get('window').width
+  const chartWidth = Math.max(220, Math.round(usableWidth - hPadding * 2 - 48))
   const chartData =
     usage?.recent_7d.map((d) => ({
       value: d.calls,
@@ -114,7 +113,7 @@ export default function AnalysisScreen() {
                   }}
                   noOfSections={4}
                   maxValue={Math.ceil(maxValue * 1.2)}
-                  width={Math.max(240, screenWidth - 80)}
+                  width={chartWidth}
                 />
               </View>
 

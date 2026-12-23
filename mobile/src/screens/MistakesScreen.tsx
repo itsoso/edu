@@ -18,7 +18,7 @@ import { api, authedImageSource, getCachedToken, loadToken, Mistake } from '../l
 import { useAuth } from '../lib/auth'
 import { signals } from '../lib/signals'
 import { colors } from '../lib/theme'
-import { useResponsive } from '../lib/responsive'
+import { MODAL_SUPPORTED_ORIENTATIONS, useResponsive } from '../lib/responsive'
 import { cachedFetch } from '../lib/offlineCache'
 import ImageLightboxModal from '../components/ImageLightboxModal'
 import MathText from '../components/MathText'
@@ -577,10 +577,11 @@ export default function MistakesScreen() {
       <Modal
         visible={showAdd}
         animationType="slide"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={() => setShowAdd(false)}
         transparent={false}
       >
-        <SafeAreaView style={styles.modalContainer} edges={['top', 'left', 'right']}>
+        <SafeAreaView style={styles.modalContainer} edges={['top', 'left', 'right', 'bottom']}>
           <View style={styles.modalHeader}>
             <Pressable onPress={() => setShowAdd(false)} hitSlop={8}>
               <Text style={styles.modalCancel}>取消</Text>

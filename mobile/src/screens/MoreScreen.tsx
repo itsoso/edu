@@ -37,7 +37,7 @@ export default function MoreScreen() {
   const { hPadding, isTablet, gridCols } = useResponsive()
   const cardWidth = isTablet ? (gridCols === 4 ? '23%' : gridCols === 3 ? '31%' : '48%') : '48%'
   return (
-    <SafeAreaView style={styles.container} edges={['top']}>
+    <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
       <ScrollView contentContainerStyle={[styles.scroll, { paddingHorizontal: hPadding }]}>
         <Text style={styles.title}>更多</Text>
         {user && (

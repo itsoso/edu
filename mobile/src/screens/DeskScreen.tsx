@@ -85,12 +85,12 @@ function formatDuration(sec: number): string {
 
 export default function DeskScreen({ navigation, route }: any) {
   const { user } = useAuth()
-  const { width, isTablet, isLandscape } = useResponsive()
+  const { usableWidth, isTablet, isLandscape } = useResponsive()
   const isStudent = user?.role === 'student'
-  // 动态按当前窗口空间决定是否启用横屏双栏（自动兼容 iPad Pro 横屏与 iPhone Duo 展开态）
-  const isWideSplit = width >= 880 && isLandscape
+  // 动态按扣除不对称安全区后的实际可用宽度决定是否启用横屏双栏（自动兼容 iPhone Duo 951×669 展开态与 iPad Pro）
+  const isWideSplit = usableWidth >= 820 && isLandscape
   const deskMaxWidth = isWideSplit ? 1160 : isTablet ? 780 : undefined
-  const deskHPadding = deskMaxWidth ? Math.max(20, (width - deskMaxWidth) / 2) : 16
+  const deskHPadding = deskMaxWidth ? Math.max(16, Math.round((usableWidth - deskMaxWidth) / 2)) : 16
 
   const [authToken, setAuthToken] = useState<string | null>(() => getCachedToken())
   const [config, setConfig] = useState<DeskConfig | null>(null)
@@ -1857,7 +1857,7 @@ export default function DeskScreen({ navigation, route }: any) {
   // 家长视角拦截（隐私契约）：不展示实时画面与逐分钟记录，仅呈现零监控 3 句话温和周报
   if (!isStudent) {
     return (
-      <SafeAreaView style={styles.root}>
+      <SafeAreaView style={styles.root} edges={['top', 'bottom', 'left', 'right']}>
         <StatusBar barStyle="light-content" backgroundColor="#0c1f1b" />
         <ScrollView contentContainerStyle={styles.guardBox}>
           <Text style={{ fontSize: 38 }}>🖋️</Text>

@@ -28,7 +28,7 @@ import { api, Reflection, JournalMedia, loadToken } from '../lib/api'
 import { signals } from '../lib/signals'
 import { API_BASE_URL } from '../lib/config'
 import { colors } from '../lib/theme'
-import { useResponsive } from '../lib/responsive'
+import { MODAL_SUPPORTED_ORIENTATIONS, useResponsive } from '../lib/responsive'
 
 // v3.x: 需要实例化. 模块级单例足够 (整个 app 只会有一个录音/播放在进行).
 const arp: any = new (AudioRecorderPlayer as any)()
@@ -874,6 +874,7 @@ export default function JournalScreen() {
         visible={!!aiTarget}
         transparent
         animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={() => setAiTarget(null)}
       >
         <View style={styles.modalBackdrop}>

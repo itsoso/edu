@@ -21,7 +21,7 @@ import { api, BoundStudent, ProfileSettings, AgentAction } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { signals } from '../lib/signals'
 import { colors } from '../lib/theme'
-import { useResponsive } from '../lib/responsive'
+import { MODAL_SUPPORTED_ORIENTATIONS, useResponsive } from '../lib/responsive'
 
 const SIGNAL_TYPES_ZH: { type: string; label: string }[] = [
   { type: 'session.start', label: '会话开始 (打开 app)' },
@@ -602,6 +602,7 @@ export default function SettingsScreen() {
         visible={confirming}
         transparent
         animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={cancelDelete}
       >
         <View style={styles.modalBackdrop}>

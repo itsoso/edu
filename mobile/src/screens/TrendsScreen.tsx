@@ -9,14 +9,13 @@ import {
   Alert,
   Modal,
   TextInput,
-  useWindowDimensions,
 } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { LineChart } from 'react-native-gifted-charts'
 import { api, Exam } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { colors } from '../lib/theme'
-import { useResponsive } from '../lib/responsive'
+import { MODAL_SUPPORTED_ORIENTATIONS, useResponsive } from '../lib/responsive'
 
 const SUBJECTS = [
   { key: '科学', color: '#10b981', full: 150 },
@@ -62,8 +61,7 @@ function shortDate(iso: string | null, fallback: string): string {
 export default function TrendsScreen() {
   const { user } = useAuth()
   const isParent = user?.role === 'parent'
-  const { width } = useWindowDimensions()
-  const { hPadding } = useResponsive()
+  const { usableWidth, hPadding } = useResponsive()
 
   const [exams, setExams] = useState<Exam[]>([])
   const [loading, setLoading] = useState(false)
@@ -195,7 +193,7 @@ export default function TrendsScreen() {
     ])
   }
 
-  const chartWidth = Math.max(width - 80, chartPoints.length * 56)
+  const chartWidth = Math.max(220, usableWidth - hPadding * 2 - 48, chartPoints.length * 56)
 
   return (
     <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
@@ -375,9 +373,10 @@ export default function TrendsScreen() {
           visible={showAdd}
           animationType="slide"
           transparent={false}
+          supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
           onRequestClose={() => setShowAdd(false)}
         >
-          <SafeAreaView style={styles.modalContainer} edges={['top']}>
+          <SafeAreaView style={styles.modalContainer} edges={['top', 'left', 'right', 'bottom']}>
             <View style={styles.modalHeader}>
               <Pressable onPress={() => setShowAdd(false)} hitSlop={8}>
                 <Text style={styles.modalCancel}>取消</Text>

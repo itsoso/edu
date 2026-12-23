@@ -17,6 +17,7 @@ import {
 import { useNavigation } from '@react-navigation/native'
 import { api, AgentSuggestion } from '../lib/api'
 import { colors } from '../lib/theme'
+import { MODAL_SUPPORTED_ORIENTATIONS } from '../lib/responsive'
 import { useToast } from './Toast'
 
 const HIT = { top: 8, bottom: 8, left: 8, right: 8 }
@@ -214,6 +215,7 @@ export default function TutorCard({ suggestion, onResolved, onSnoozed }: Props) 
         visible={menuOpen}
         transparent
         animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={() => setMenuOpen(false)}
       >
         <Pressable
@@ -284,6 +286,7 @@ export default function TutorCard({ suggestion, onResolved, onSnoozed }: Props) 
         visible={skipPrompt}
         transparent
         animationType="fade"
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={() => setSkipPrompt(false)}
       >
         <View style={styles.modalBackdrop}>

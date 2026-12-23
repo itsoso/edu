@@ -26,7 +26,7 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 import { api, Task, Checkin } from '../lib/api'
 import { signals } from '../lib/signals'
 import { colors } from '../lib/theme'
-import { useResponsive } from '../lib/responsive'
+import { MODAL_SUPPORTED_ORIENTATIONS, useResponsive } from '../lib/responsive'
 import { useToast } from '../components/Toast'
 
 const WEEK_THEMES: Record<number, { title: string; goal: string }> = {
@@ -316,6 +316,7 @@ export default function PlanScreen() {
         visible={editingTask !== null}
         animationType="slide"
         transparent
+        supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
         onRequestClose={cancelEdit}
       >
         <KeyboardAvoidingView

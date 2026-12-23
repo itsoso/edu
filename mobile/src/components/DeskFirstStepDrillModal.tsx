@@ -4,7 +4,6 @@ import {
   Modal,
   PanResponder,
   Pressable,
-  SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
@@ -17,7 +16,7 @@ import {
   DeskWeekendDrillItem,
   DeskWeekendDrillResponse,
 } from '../lib/api'
-import { useResponsive } from '../lib/responsive'
+import { MODAL_SUPPORTED_ORIENTATIONS, useResponsive } from '../lib/responsive'
 import MathText from './MathText'
 
 type PenKind = 'condition' | 'aux'
@@ -74,7 +73,8 @@ const DeskFirstStepDrillModal = React.memo(function DeskFirstStepDrillModal({
   onClose,
   onRedoMistake,
 }: Props) {
-  const { isTablet } = useResponsive()
+  const { insets, usableHeight } = useResponsive()
+  const canvasHeight = Math.max(220, Math.min(380, Math.round(usableHeight * 0.42)))
   const cards = useMemo<UnifiedCard[]>(() => {
     if (!drill) return []
     const out: UnifiedCard[] = []
@@ -213,8 +213,23 @@ const DeskFirstStepDrillModal = React.memo(function DeskFirstStepDrillModal({
   }
 
   return (
-    <Modal visible animationType="slide" onRequestClose={onClose}>
-      <SafeAreaView style={styles.root}>
+    <Modal
+      visible
+      animationType="slide"
+      supportedOrientations={MODAL_SUPPORTED_ORIENTATIONS}
+      onRequestClose={onClose}
+    >
+      <View
+        style={[
+          styles.root,
+          {
+            paddingTop: Math.max(insets.top, 8),
+            paddingBottom: insets.bottom,
+            paddingLeft: insets.left,
+            paddingRight: insets.right,
+          },
+        ]}
+      >
         <View style={styles.topBar}>
           <View style={{ flex: 1, gap: 2 }}>
             <Text style={styles.topTitle}>
@@ -322,7 +337,7 @@ const DeskFirstStepDrillModal = React.memo(function DeskFirstStepDrillModal({
                 </View>
 
                 <View
-                  style={[styles.canvasStage, { height: isTablet ? 380 : 260 }]}
+                  style={[styles.canvasStage, { height: canvasHeight }]}
                   {...panResponder.panHandlers}
                 >
                   {authToken ? (
@@ -409,7 +424,7 @@ const DeskFirstStepDrillModal = React.memo(function DeskFirstStepDrillModal({
             </View>
           </ScrollView>
         )}
-      </SafeAreaView>
+      </View>
     </Modal>
   )
 })

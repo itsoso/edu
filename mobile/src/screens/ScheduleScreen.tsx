@@ -117,7 +117,7 @@ export default function ScheduleScreen() {
 
   if (loading) {
     return (
-      <SafeAreaView style={styles.root} edges={['top']}>
+      <SafeAreaView style={styles.root} edges={['top', 'left', 'right']}>
         <View style={styles.center}>
           <ActivityIndicator color={colors.brand} />
         </View>
@@ -126,7 +126,7 @@ export default function ScheduleScreen() {
   }
 
   return (
-    <SafeAreaView style={styles.root} edges={['top']}>
+    <SafeAreaView style={styles.root} edges={['top', 'left', 'right']}>
       <ScrollView
         contentContainerStyle={[
           styles.scroll,

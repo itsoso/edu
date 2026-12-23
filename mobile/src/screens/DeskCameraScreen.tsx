@@ -3,7 +3,10 @@ import {
   ActivityIndicator,
   AppState,
   AppStateStatus,
+  KeyboardAvoidingView,
+  Platform,
   Pressable,
+  ScrollView,
   StatusBar,
   StyleSheet,
   Switch,
@@ -14,6 +17,7 @@ import {
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { api } from '../lib/api'
+import { useResponsive } from '../lib/responsive'
 import {
   deskCameraNative,
   DeskNativeCameraEvent,
@@ -40,6 +44,15 @@ const CAM_PREFS_KEY = 'edu.desk.nativeCamPrefs.v1'
 const TRUSTED_CAM_KEY = 'edu.desk.trustedCamera.v1'
 
 export default function DeskCameraScreen({ navigation }: any) {
+  const { usableWidth, usableHeight, isLandscape } = useResponsive()
+  // iPhone Duo 展开横屏（951×669）及 iPad 横屏切左右分栏，折叠外屏/竖屏保持上下布局
+  const isWideCam = usableWidth >= 640 && isLandscape
+  const sidePanelWidth = Math.max(280, Math.min(360, Math.round(usableWidth * 0.36)))
+  const scanFrameSize = Math.min(
+    220,
+    Math.max(140, Math.round(Math.min(usableWidth, usableHeight) * 0.4)),
+  )
+
   const [paired, setPaired] = useState<PairedInfo | null>(null)
   const [trustedCamera, setTrustedCamera] = useState<TrustedCameraInfo | null>(null)
   const [rememberDevice, setRememberDevice] = useState(true)
@@ -790,7 +803,10 @@ export default function DeskCameraScreen({ navigation }: any) {
           </View>
         </View>
       ) : !paired ? (
-        <View style={styles.pairWrap}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={styles.pairWrap}
+        >
           <View style={styles.topBar}>
             <Pressable onPress={() => navigation.goBack()} style={styles.backBtn}>
               <Text style={styles.backText}>← 返回</Text>
@@ -799,65 +815,75 @@ export default function DeskCameraScreen({ navigation }: any) {
             <View style={{ width: 56 }} />
           </View>
 
-          {NativeDeskCameraView && scanMode ? (
-            <View style={styles.scannerBox}>
-              <NativeDeskCameraView style={StyleSheet.absoluteFill} />
-              <View pointerEvents="none" style={styles.scanFrame}>
-                <Text style={styles.scanHint}>对准 iPad 上的配对二维码</Text>
+          <View style={[styles.pairBody, isWideCam && styles.pairBodyWide]}>
+            {NativeDeskCameraView && scanMode ? (
+              <View style={[styles.scannerBox, isWideCam && styles.scannerBoxWide]}>
+                <NativeDeskCameraView style={StyleSheet.absoluteFill} />
+                <View
+                  pointerEvents="none"
+                  style={[styles.scanFrame, { width: scanFrameSize, height: scanFrameSize }]}
+                >
+                  <Text style={styles.scanHint}>对准 iPad 上的配对二维码</Text>
+                </View>
               </View>
-            </View>
-          ) : (
-            <View style={styles.noCamBanner}>
-              <Text style={styles.noCamText}>
-                {deskCameraNative.isSupported
-                  ? '输入 iPad 上的 6 位配对码即可连接'
-                  : '当前环境无原生相机预览，支持手动输入配对码'}
-              </Text>
-            </View>
-          )}
+            ) : (
+              <View style={styles.noCamBanner}>
+                <Text style={styles.noCamText}>
+                  {deskCameraNative.isSupported
+                    ? '输入 iPad 上的 6 位配对码即可连接'
+                    : '当前环境无原生相机预览，支持手动输入配对码'}
+                </Text>
+              </View>
+            )}
 
-          <View style={styles.pairForm}>
-            <Text style={styles.privacyNote}>
-              仅开后置主摄拍纸面，不请求麦克风，不录视频文件，免登录接入。
-            </Text>
-            <View style={styles.rememberRow}>
-              <Text style={styles.rememberText}>📌 记住为固定灯杆机位（以后每晚免扫码自动连）</Text>
-              <Switch
-                value={rememberDevice}
-                onValueChange={setRememberDevice}
-                trackColor={{ false: '#23453d', true: '#3f8c73' }}
-                thumbColor="#daf1ce"
-              />
-            </View>
-            {error && <Text style={styles.errText}>{error}</Text>}
-            <View style={styles.codeRow}>
-              <TextInput
-                value={codeInput}
-                onChangeText={(t) => setCodeInput(t.toUpperCase())}
-                placeholder="输入 6 位配对码"
-                placeholderTextColor="#5c8274"
-                autoCapitalize="characters"
-                autoCorrect={false}
-                maxLength={8}
-                style={styles.codeInput}
-              />
-              <Pressable
-                disabled={busy || codeInput.trim().length < 4}
-                onPress={() => void doPair(codeInput)}
-                style={[
-                  styles.pairBtn,
-                  (busy || codeInput.trim().length < 4) && { opacity: 0.45 },
-                ]}
-              >
-                {busy ? (
-                  <ActivityIndicator color="#11392e" />
-                ) : (
-                  <Text style={styles.pairBtnText}>配对</Text>
-                )}
-              </Pressable>
-            </View>
+            <ScrollView
+              style={isWideCam ? [styles.pairFormScrollWide, { width: sidePanelWidth }] : styles.pairFormScroll}
+              contentContainerStyle={styles.pairForm}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+            >
+              <Text style={styles.privacyNote}>
+                仅开后置主摄拍纸面，不请求麦克风，不录视频文件，免登录接入。
+              </Text>
+              <View style={styles.rememberRow}>
+                <Text style={styles.rememberText}>📌 记住为固定灯杆机位（以后每晚免扫码自动连）</Text>
+                <Switch
+                  value={rememberDevice}
+                  onValueChange={setRememberDevice}
+                  trackColor={{ false: '#23453d', true: '#3f8c73' }}
+                  thumbColor="#daf1ce"
+                />
+              </View>
+              {error && <Text style={styles.errText}>{error}</Text>}
+              <View style={styles.codeRow}>
+                <TextInput
+                  value={codeInput}
+                  onChangeText={(t) => setCodeInput(t.toUpperCase())}
+                  placeholder="输入 6 位配对码"
+                  placeholderTextColor="#5c8274"
+                  autoCapitalize="characters"
+                  autoCorrect={false}
+                  maxLength={8}
+                  style={styles.codeInput}
+                />
+                <Pressable
+                  disabled={busy || codeInput.trim().length < 4}
+                  onPress={() => void doPair(codeInput)}
+                  style={[
+                    styles.pairBtn,
+                    (busy || codeInput.trim().length < 4) && { opacity: 0.45 },
+                  ]}
+                >
+                  {busy ? (
+                    <ActivityIndicator color="#11392e" />
+                  ) : (
+                    <Text style={styles.pairBtnText}>配对</Text>
+                  )}
+                </Pressable>
+              </View>
+            </ScrollView>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       ) : remoteEnded ? (
         <View style={styles.endedWrap}>
           <Text style={{ fontSize: 44 }}>🌙</Text>
@@ -885,7 +911,7 @@ export default function DeskCameraScreen({ navigation }: any) {
           </View>
         </View>
       ) : (
-        <View style={styles.liveWrap}>
+        <View style={[styles.liveWrap, isWideCam && styles.liveWrapWide]}>
           <View style={styles.previewArea}>
             {NativeDeskCameraView ? (
               <NativeDeskCameraView style={StyleSheet.absoluteFill} />
@@ -909,9 +935,16 @@ export default function DeskCameraScreen({ navigation }: any) {
             </View>
           </View>
 
-          <View style={styles.controls}>
+          <ScrollView
+            style={[
+              styles.controls,
+              isWideCam && [styles.controlsWide, { width: sidePanelWidth }],
+            ]}
+            contentContainerStyle={styles.controlsInner}
+            showsVerticalScrollIndicator={false}
+          >
             <View style={styles.statusRow}>
-              <Text style={styles.statusText} numberOfLines={1}>
+              <Text style={styles.statusText} numberOfLines={2}>
                 {remotePaused
                   ? '⏸ iPad 已暂停，停止采集'
                   : netDegraded
@@ -962,12 +995,13 @@ export default function DeskCameraScreen({ navigation }: any) {
               </Pressable>
             )}
 
-            <View style={styles.actionRow}>
+            <View style={[styles.actionRow, isWideCam && styles.actionRowWide]}>
               <Pressable
                 disabled={busy || !cameraReady || remotePaused}
                 onPress={() => void handleCaptureClean()}
                 style={({ pressed }) => [
                   styles.primaryAction,
+                  isWideCam && styles.actionWide,
                   (busy || !cameraReady || remotePaused) && { opacity: 0.45 },
                   pressed && { opacity: 0.78, transform: [{ scale: 0.985 }] },
                 ]}
@@ -981,6 +1015,7 @@ export default function DeskCameraScreen({ navigation }: any) {
                 onPress={() => void handleCaptureDraft(true)}
                 style={({ pressed }) => [
                   styles.secondaryAction,
+                  isWideCam && styles.actionWide,
                   (!cameraReady || remotePaused) && { opacity: 0.45 },
                   pressed && { opacity: 0.78, transform: [{ scale: 0.985 }] },
                 ]}
@@ -988,7 +1023,7 @@ export default function DeskCameraScreen({ navigation }: any) {
                 <Text style={styles.secondaryActionText}>📝 同步草稿</Text>
               </Pressable>
             </View>
-          </View>
+          </ScrollView>
         </View>
       )}
     </SafeAreaView>
@@ -1009,6 +1044,8 @@ const styles = StyleSheet.create({
   dimTitle: { color: '#7fa897', fontSize: 15, fontWeight: '600' },
   dimSub: { color: '#56786b', fontSize: 12, textAlign: 'center' },
   pairWrap: { flex: 1, backgroundColor: '#0c1f1b' },
+  pairBody: { flex: 1 },
+  pairBodyWide: { flexDirection: 'row', gap: 12, paddingRight: 12, paddingBottom: 12 },
   topBar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1027,12 +1064,16 @@ const styles = StyleSheet.create({
   topTitle: { color: '#eef4ec', fontSize: 16, fontWeight: '700' },
   scannerBox: {
     flex: 1,
+    minHeight: 120,
     marginHorizontal: 16,
     borderRadius: 24,
     overflow: 'hidden',
     backgroundColor: '#000',
     justifyContent: 'center',
     alignItems: 'center',
+  },
+  scannerBoxWide: {
+    marginRight: 0,
   },
   scanFrame: {
     width: 220,
@@ -1059,6 +1100,8 @@ const styles = StyleSheet.create({
     padding: 24,
   },
   noCamText: { color: '#9ab9ac', fontSize: 14, textAlign: 'center' },
+  pairFormScroll: { flexGrow: 0 },
+  pairFormScrollWide: { flexGrow: 0, flexShrink: 0 },
   pairForm: { padding: 18, gap: 12 },
   privacyNote: { color: '#92b4a6', fontSize: 12, textAlign: 'center', lineHeight: 18 },
   errText: { color: '#fda4af', fontSize: 12, textAlign: 'center' },
@@ -1095,7 +1138,7 @@ const styles = StyleSheet.create({
   },
   endedTitle: { color: '#eef4ec', fontSize: 20, fontWeight: '700' },
   endedSub: { color: '#95b5a7', fontSize: 13, textAlign: 'center', lineHeight: 20 },
-  endedBtns: { flexDirection: 'row', gap: 12, marginTop: 8 },
+  endedBtns: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 12, marginTop: 8 },
   secondaryBtn: {
     paddingHorizontal: 18,
     paddingVertical: 11,
@@ -1106,7 +1149,8 @@ const styles = StyleSheet.create({
   },
   secondaryBtnText: { color: '#d8eee3', fontSize: 13, fontWeight: '600' },
   liveWrap: { flex: 1 },
-  previewArea: { flex: 1, backgroundColor: '#000', overflow: 'hidden' },
+  liveWrapWide: { flexDirection: 'row' },
+  previewArea: { flex: 1, minHeight: 160, backgroundColor: '#000', overflow: 'hidden' },
   previewFallback: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   guideFrame: {
     ...StyleSheet.absoluteFillObject,
@@ -1117,7 +1161,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     padding: 10,
   },
-  guideTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  guideTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 },
   guideBottom: { flexDirection: 'row', justifyContent: 'flex-start' },
   guideBadge: {
     color: '#e6f9ec',
@@ -1129,15 +1173,25 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   controls: {
+    flexGrow: 0,
     backgroundColor: '#0e201c',
     borderTopWidth: 1,
     borderTopColor: '#1f423a',
+  },
+  controlsWide: {
+    flexGrow: 0,
+    flexShrink: 0,
+    borderTopWidth: 0,
+    borderLeftWidth: 1,
+    borderLeftColor: '#1f423a',
+  },
+  controlsInner: {
     padding: 14,
     gap: 10,
   },
   statusRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   statusText: { flex: 1, color: '#a8c5b8', fontSize: 12 },
-  tuneRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  tuneRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   zoomGroup: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   tuneLabel: { color: '#88ab9c', fontSize: 12 },
   zoomBtn: {
@@ -1161,6 +1215,8 @@ const styles = StyleSheet.create({
   },
   smallChipText: { color: '#cfe7da', fontSize: 12 },
   actionRow: { flexDirection: 'row', gap: 10 },
+  actionRowWide: { flexDirection: 'column' },
+  actionWide: { flex: 0, width: '100%' },
   primaryAction: {
     flex: 1,
     height: 48,
