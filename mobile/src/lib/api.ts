@@ -1303,6 +1303,7 @@ export const api = {
       early_min?: number
       late_min?: number
       max_hints?: number
+      plan_item_id?: string
     }
   ) =>
     request<DeskSessionState>(`/api/desk/sessions/${sessionId}/problem`, {
@@ -1393,6 +1394,23 @@ export const api = {
   listDeskLogs: (days = 14) => request<DeskLogItem[]>(`/api/desk/logs?days=${days}`),
   getDeskYesterdayReview: (limit = 2, days = 3) =>
     request<DeskYesterdayReviewResponse>(`/api/desk/yesterday-review?limit=${limit}&days=${days}`),
+  getDeskEveningPlan: () => request<DeskEveningPlanResponse>('/api/desk/evening-plan'),
+  saveDeskEveningPlan: (payload: {
+    target_finish_time: string
+    items: DeskEveningPlanItem[]
+    sort_easy_first?: boolean
+  }) =>
+    request<DeskEveningPlanResponse>('/api/desk/evening-plan', {
+      method: 'PUT',
+      timeoutMs: 10000,
+      body: JSON.stringify(payload),
+    }),
+  parseDeskEveningPlanPhoto: (imageB64: string) =>
+    request<{ items: DeskEveningPlanItem[] }>('/api/desk/evening-plan/parse-photo', {
+      method: 'POST',
+      timeoutMs: 28000,
+      body: JSON.stringify({ image_b64: imageB64 }),
+    }),
   cropDeskCleanFrame: (
     sessionId: string,
     cropRegion: { x1: number; y1: number; x2: number; y2: number }
@@ -1948,6 +1966,7 @@ export type DeskProblemState = {
   max_hints: number
   source_mistake_id?: number | null
   source_log_id?: number | null
+  plan_item_id?: string | null
   redo_mode?: '' | 'fading_1' | 'solo_0'
   misread_count: number
   pending_invite: DeskPendingInvite | null
@@ -2086,12 +2105,53 @@ export type DeskWeekendDrillResponse = {
   drills: DeskWeekendDrillItem[]
 }
 
+export type DeskEveningPlanItem = {
+  id: string
+  title: string
+  kind: 'base' | 'hard' | 'redo'
+  est_min: number
+  status: 'pending' | 'done' | 'parked'
+  actual_sec?: number | null
+  source_mistake_id?: number | null
+}
+
+export type DeskEveningPlan = {
+  study_date: string
+  target_finish_time: string
+  items: DeskEveningPlanItem[]
+}
+
+export type DeskEveningPacing = {
+  total_count: number
+  done_count: number
+  parked_count: number
+  remaining_count: number
+  remaining_est_min: number
+  remaining_hard_count: number
+  remaining_base_count: number
+  target_finish_time: string
+  projected_finish_time: string
+  buffer_min: number
+  recommended_hard_budget_min: number
+  needs_easy_first_sort: boolean
+  tone: 'empty' | 'done' | 'ahead' | 'on_track' | 'tight'
+  message: string
+}
+
+export type DeskEveningPlanResponse = {
+  study_date: string
+  plan: DeskEveningPlan | null
+  pacing: DeskEveningPacing
+}
+
 export type DeskFinishResponse = {
   ok: boolean
   log_id: number
   saved_mistake_id: number | null
   auto_transfer_status?: string | null
   auto_mastered_mistake_id?: number | null
+  evening_plan?: DeskEveningPlan | null
+  evening_pacing?: DeskEveningPacing | null
   clean_image_url?: string | null
   summary: {
     problem_label: string

@@ -21,6 +21,9 @@ import {
   api,
   authedImageSource,
   DeskConfig,
+  DeskEveningPacing,
+  DeskEveningPlan,
+  DeskEveningPlanItem,
   DeskExperimentStats,
   DeskHintResponse,
   deskImageSource,
@@ -49,6 +52,7 @@ import { API_BASE_URL } from '../lib/config'
 import { useAuth } from '../lib/auth'
 import { useResponsive } from '../lib/responsive'
 import { deskCameraNative } from '../lib/deskCameraNative'
+import DeskEveningPlanCard from '../components/DeskEveningPlanCard'
 import DeskLiveStatusStrip from '../components/DeskLiveStatusStrip'
 import DeskParkModal, { DeskParkSubmitPayload } from '../components/DeskParkModal'
 import DeskStartCard from '../components/DeskStartCard'
@@ -85,6 +89,11 @@ export default function DeskScreen({ navigation, route }: any) {
   const [yesterdayReview, setYesterdayReview] = useState<DeskYesterdayReviewItem[]>([])
   const [yesterdayPendingTotal, setYesterdayPendingTotal] = useState(0)
   const [reviewBusyId, setReviewBusyId] = useState<number | null>(null)
+  const [eveningPlan, setEveningPlan] = useState<DeskEveningPlan | null>(null)
+  const [eveningPacing, setEveningPacing] = useState<DeskEveningPacing | null>(null)
+  const [eveningPlanBusy, setEveningPlanBusy] = useState(false)
+  const [eveningPhotoBusy, setEveningPhotoBusy] = useState(false)
+  const [eveningPlanLoadError, setEveningPlanLoadError] = useState<string | null>(null)
   const [weekendDrill, setWeekendDrill] = useState<DeskWeekendDrillResponse | null>(null)
   const [drillLoading, setDrillLoading] = useState(false)
   const [revealedDrillIdx, setRevealedDrillIdx] = useState<Record<number, boolean>>({})
@@ -164,6 +173,13 @@ export default function DeskScreen({ navigation, route }: any) {
   yesterdayReviewRef.current = yesterdayReview
   const logsRef = useRef<DeskLogItem[]>([])
   logsRef.current = logs
+  const eveningPlanRef = useRef<DeskEveningPlan | null>(null)
+  eveningPlanRef.current = eveningPlan
+  const eveningPacingRef = useRef<DeskEveningPacing | null>(null)
+  eveningPacingRef.current = eveningPacing
+  const eveningPlanBusyRef = useRef(false)
+  const eveningPhotoBusyRef = useRef(false)
+  const eveningPlanSeqRef = useRef(0)
   const confirmedSettingsRef = useRef<{
     zoom: 1 | 1.5 | 2
     rotation: 0 | 90 | 180 | 270
@@ -263,6 +279,21 @@ export default function DeskScreen({ navigation, route }: any) {
         setYesterdayPendingTotal(rev?.total_pending || 0)
       })
       .catch(() => {})
+    if (typeof api.getDeskEveningPlan === 'function') {
+      void api
+        .getDeskEveningPlan()
+        .then((res) => {
+          if (!active || !res) return
+          setEveningPlanLoadError(null)
+          setEveningPlan(res.plan ?? null)
+          setEveningPacing(res.pacing ?? null)
+        })
+        .catch((e: any) => {
+          if (!active) return
+          console.warn('[DeskScreen] getDeskEveningPlan failed:', e)
+          setEveningPlanLoadError('今晚作业编排暂时未能加载，点重试防覆盖原清单')
+        })
+    }
     return () => {
       active = false
       if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current)
@@ -599,6 +630,166 @@ export default function DeskScreen({ navigation, route }: any) {
       setError(e?.message || '结束会话失败')
     }
   }
+
+  const reloadEveningPlan = useCallback(async () => {
+    if (typeof api.getDeskEveningPlan !== 'function') return
+    try {
+      const res = await api.getDeskEveningPlan()
+      setEveningPlanLoadError(null)
+      setEveningPlan(res?.plan ?? null)
+      setEveningPacing(res?.pacing ?? null)
+    } catch (e: any) {
+      console.warn('[DeskScreen] reloadEveningPlan failed:', e)
+      setEveningPlanLoadError(e?.message || '加载今晚作业编排失败，请重试')
+    }
+  }, [])
+
+  const handleSaveEveningPlan = useCallback(
+    async (payload: {
+      target_finish_time: string
+      items: DeskEveningPlanItem[]
+      sort_easy_first?: boolean
+    }): Promise<boolean> => {
+      if (eveningPlanBusyRef.current) return false
+      eveningPlanBusyRef.current = true
+      const prevPlan = eveningPlanRef.current
+      const prevPacing = eveningPacingRef.current
+      const seq = ++eveningPlanSeqRef.current
+      setError(null)
+      setEveningPlanLoadError(null)
+      setEveningPlanBusy(true)
+      // 0ms 乐观更新，点击勾选/添题立刻响应不卡顿
+      setEveningPlan({
+        study_date: prevPlan?.study_date || new Date().toISOString().slice(0, 10),
+        target_finish_time: payload.target_finish_time,
+        items: payload.items,
+      })
+      try {
+        const res = await api.saveDeskEveningPlan(payload)
+        if (seq === eveningPlanSeqRef.current) {
+          setEveningPlan(res.plan)
+          setEveningPacing(res.pacing)
+          if (payload.sort_easy_first) {
+            showToastNotice('✨ 已按「基础优先 → 难题止损」排好今晚顺序', 2600)
+          }
+        }
+        return true
+      } catch (e: any) {
+        if (seq === eveningPlanSeqRef.current) {
+          setEveningPlan(prevPlan)
+          setEveningPacing(prevPacing)
+          setError(e?.message || '保存今晚作业编排失败，请重试')
+        }
+        return false
+      } finally {
+        eveningPlanBusyRef.current = false
+        setEveningPlanBusy(false)
+      }
+    },
+    [showToastNotice]
+  )
+
+  const handleParseEveningPhoto = useCallback(async () => {
+    if (eveningPhotoBusyRef.current) return
+    eveningPhotoBusyRef.current = true
+    setEveningPhotoBusy(true)
+    setError(null)
+    try {
+      const res = await launchCamera({
+        mediaType: 'photo',
+        cameraType: 'back',
+        includeBase64: true,
+        maxWidth: 1600,
+        maxHeight: 1600,
+        quality: 0.8,
+      })
+      if (res.didCancel) return
+      const b64 = res.assets?.[0]?.base64
+      if (!b64) return
+      const parsed = await api.parseDeskEveningPlanPhoto(`data:image/jpeg;base64,${b64}`)
+      const extracted = parsed?.items || []
+      if (extracted.length === 0) {
+        showToastNotice('照片里暂未识别到明确的作业条目，可手动添一项', 3200)
+        return
+      }
+      const curPlan = eveningPlanRef.current
+      const merged = [...(curPlan?.items || []), ...extracted].slice(0, 15)
+      const ok = await handleSaveEveningPlan({
+        target_finish_time: curPlan?.target_finish_time || '22:30',
+        items: merged,
+        sort_easy_first: true,
+      })
+      if (ok) {
+        showToastNotice(`📷 已自动拆出 ${extracted.length} 项作业并按先易后难排好`, 3500)
+      }
+    } catch (e: any) {
+      setError(e?.message || '识别作业清单照片失败，请重试或手动添加')
+    } finally {
+      eveningPhotoBusyRef.current = false
+      setEveningPhotoBusy(false)
+    }
+  }, [handleSaveEveningPlan, showToastNotice])
+
+  const handleStartFromEveningPlan = useCallback(
+    async (item: DeskEveningPlanItem) => {
+      if (item.status !== 'pending' || startingProblemRef.current) return
+      startingProblemRef.current = true
+      setStartingProblem(true)
+      setError(null)
+      try {
+        let current = sessionRef.current
+        if (!current || current.ended) {
+          current = await api.createDeskSession({
+            experiment_mode: experimentModeRef.current,
+            sleep_guard_enabled: pacingPrefsRef.current.sleepGuardEnabled,
+            sleep_guard_hour: pacingPrefsRef.current.sleepGuardHour,
+          })
+        }
+        const base = buildDeskStartProblemPayload(pacingPrefsRef.current.rhythmKey, item.title)
+        const pacingNow = eveningPacingRef.current
+        const rawLate =
+          pacingNow?.tone === 'tight'
+            ? Math.min(base.late_min, pacingNow.recommended_hard_budget_min)
+            : base.late_min
+        const lateMin = Math.max(4, rawLate)
+        const earlyMin = Math.max(2, Math.min(base.early_min, lateMin - 2))
+        const st = await api.startDeskProblem(current.session_id, {
+          ...base,
+          early_min: earlyMin,
+          late_min: lateMin,
+          plan_item_id: item.id,
+        })
+        reqSeqRef.current += 1
+        lastDraftRevRef.current = st.problem?.draft_revision || 0
+        lastDraftSyncedAtRef.current = 0
+        latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
+        latestCameraAgeRef.current = st.camera_last_seen_age_sec ?? 0
+        setSession(st)
+        setActiveHint(null)
+        setShowCleanOverlay(false)
+        setShowExtractPreview(false)
+        setShowCorrection(false)
+        setFocusBox(null)
+        setRailFocusBox(null)
+        setCorrectionNote('')
+        setClarifyReply('')
+        setSubQuestionFocus('')
+        setShowParkModal(false)
+        showToastNotice(
+          pacingNow?.tone === 'tight'
+            ? `已开启「${item.title}」（已温柔收紧止损为 ${lateMin} 分钟，守住今晚收笔时间）`
+            : `已开启「${item.title}」，写完后会自动帮你勾选进度`,
+          3500
+        )
+      } catch (e: any) {
+        setError(e?.message || '开题失败')
+      } finally {
+        startingProblemRef.current = false
+        setStartingProblem(false)
+      }
+    },
+    [showToastNotice]
+  )
 
   const handleStartProblem = useCallback(async (label: string) => {
     if (startingProblemRef.current) return
@@ -1112,6 +1303,8 @@ export default function DeskScreen({ navigation, route }: any) {
         })
         const st = await api.getDeskSession(cur.session_id)
         setSession(st)
+        if (fin.evening_plan) setEveningPlan(fin.evening_plan)
+        if (fin.evening_pacing) setEveningPacing(fin.evening_pacing)
         latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
         latestCameraAgeRef.current = st.camera_last_seen_age_sec ?? 0
         setActiveHint(null)
@@ -1120,16 +1313,22 @@ export default function DeskScreen({ navigation, route }: any) {
         setShowCorrection(false)
         setShowParkModal(false)
         setRailFocusBox(null)
+        const pacingTail =
+          fin.evening_pacing && fin.evening_pacing.total_count > 0
+            ? fin.evening_pacing.remaining_count === 0
+              ? ' · 今晚清单全部收笔啦 🌙'
+              : ` · 预计 ${fin.evening_pacing.projected_finish_time} 收笔`
+            : ''
         const finishToast = parked
-          ? '已留好记号，先做下一题吧'
+          ? `已留好记号，先做下一题吧${pacingTail}`
           : fin.auto_mastered_mistake_id
-            ? '🎉 零提示独立重做成功！已自动打卡迁移通过并标为已掌握'
+            ? `🎉 零提示独立重做成功！已自动标为已掌握${pacingTail}`
             : fin.auto_transfer_status === 'full_ok'
-              ? '🎉 零提示独立重做通过！已自动完成复盘打卡'
+              ? `🎉 零提示独立重做通过！已自动完成复盘打卡${pacingTail}`
               : fin.auto_transfer_status === 'step1_ok'
-                ? '✓ 重做完成，已自动记录第一步独立突破'
-                : '这一题完成啦，收笔很利落'
-        showToastNotice(finishToast, 4000)
+                ? `✓ 重做完成，已自动记录第一步独立突破${pacingTail}`
+                : `这一题完成啦，收笔很利落${pacingTail}`
+        showToastNotice(finishToast, 4200)
         await loadHistory()
       } catch (e: any) {
         setError(e?.message || '结束本题失败')
@@ -1429,6 +1628,20 @@ export default function DeskScreen({ navigation, route }: any) {
               </Text>
             </View>
           )}
+          {problem && eveningPacing && eveningPacing.total_count > 0 && (
+            <View
+              style={[
+                styles.statusPill,
+                eveningPacing.tone === 'tight' ? styles.statusPillWarn : styles.statusPillOk,
+              ]}
+            >
+              <Text style={styles.statusPillText}>
+                {eveningPacing.remaining_count === 0
+                  ? '🌙 今晚清单已收笔'
+                  : `🌙 预计 ${eveningPacing.projected_finish_time} 收笔 · 剩 ${eveningPacing.remaining_count} 项`}
+              </Text>
+            </View>
+          )}
         </View>
       </View>
 
@@ -1463,6 +1676,17 @@ export default function DeskScreen({ navigation, route }: any) {
               onMarkTransfer={handleReviewCardMark}
               onRedo={handleRedoFromReviewCard}
               onOpenImage={openLightboxUrl}
+            />
+            <DeskEveningPlanCard
+              plan={eveningPlan}
+              pacing={eveningPacing}
+              busy={eveningPlanBusy}
+              photoBusy={eveningPhotoBusy}
+              loadError={eveningPlanLoadError}
+              onRetryLoad={reloadEveningPlan}
+              onSavePlan={handleSaveEveningPlan}
+              onParsePhoto={handleParseEveningPhoto}
+              onStartItemInDesk={handleStartFromEveningPlan}
             />
             <View style={[styles.sceneGrid, isTablet && styles.sceneGridRow]}>
               <DeskStartCard

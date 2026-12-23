@@ -15,6 +15,7 @@ import {
   type DeskRhythmKey,
 } from '../src/lib/deskPacing'
 import DeskYesterdayReviewCard from '../src/components/DeskYesterdayReviewCard'
+import DeskEveningPlanCard from '../src/components/DeskEveningPlanCard'
 import DeskLiveStatusStrip from '../src/components/DeskLiveStatusStrip'
 import ImageLightboxModal from '../src/components/ImageLightboxModal'
 import DeskStartCard from '../src/components/DeskStartCard'
@@ -643,5 +644,119 @@ describe('DeskStartCard 与 DeskParkModal 局部状态隔离', () => {
     expect(isValidBbox([0.5, 0.2, 0.1, 0.8])).toBe(false)
     expect(isValidBbox([0.1, NaN, 0.5, 0.8])).toBe(false)
     expect(isValidBbox([-0.1, 0.2, 0.5, 0.8])).toBe(false)
+  })
+
+  it('DeskEveningPlanCard 支持快捷模板、先易后难排序、勾选完成、开灯杆陪练与手动添题', () => {
+    const onSavePlan = jest.fn()
+    const onParsePhoto = jest.fn()
+    const onStartItem = jest.fn()
+
+    // 空态：一键模板 + 拍清单
+    let emptyTree!: renderer.ReactTestRenderer
+    act(() => {
+      emptyTree = renderer.create(
+        <DeskEveningPlanCard
+          plan={null}
+          pacing={{
+            total_count: 0,
+            done_count: 0,
+            parked_count: 0,
+            remaining_count: 0,
+            remaining_est_min: 0,
+            remaining_hard_count: 0,
+            remaining_base_count: 0,
+            target_finish_time: '22:30',
+            projected_finish_time: '21:00',
+            buffer_min: 90,
+            recommended_hard_budget_min: 12,
+            needs_easy_first_sort: false,
+            tone: 'empty',
+            message: '15 秒列好今晚题单',
+          }}
+          onSavePlan={onSavePlan}
+          onParsePhoto={onParsePhoto}
+          onStartItemInDesk={onStartItem}
+        />
+      )
+    })
+    act(() => {
+      findPressableWithText(emptyTree.root, '常规晚自习模板').props.onPress()
+    })
+    expect(onSavePlan).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target_finish_time: '22:30',
+        items: expect.arrayContaining([expect.objectContaining({ kind: 'base' })]),
+      })
+    )
+    act(() => {
+      emptyTree.unmount()
+    })
+
+    // 活跃态：先易后难排序 + 开陪练 + 添加新题
+    const planItems = [
+      { id: 'h1', title: '压轴第 24 题', kind: 'hard' as const, est_min: 12, status: 'pending' as const },
+      { id: 'b1', title: '基础卷 1-15', kind: 'base' as const, est_min: 20, status: 'pending' as const },
+    ]
+    let activeTree!: renderer.ReactTestRenderer
+    act(() => {
+      activeTree = renderer.create(
+        <DeskEveningPlanCard
+          plan={{ study_date: '2026-12-23', target_finish_time: '22:30', items: planItems }}
+          pacing={{
+            total_count: 2,
+            done_count: 0,
+            parked_count: 0,
+            remaining_count: 2,
+            remaining_est_min: 32,
+            remaining_hard_count: 1,
+            remaining_base_count: 1,
+            target_finish_time: '22:30',
+            projected_finish_time: '22:18',
+            buffer_min: 12,
+            recommended_hard_budget_min: 10,
+            needs_easy_first_sort: true,
+            tone: 'ahead',
+            message: '按当前节奏，今晚大概 22:18 就能收笔 🌙',
+          }}
+          onSavePlan={onSavePlan}
+          onParsePhoto={onParsePhoto}
+          onStartItemInDesk={onStartItem}
+        />
+      )
+    })
+    expect(findByText(activeTree.root, '预计收笔 22:18').length).toBeGreaterThan(0)
+    act(() => {
+      findPressableWithText(activeTree.root, '先易后难排好').props.onPress()
+    })
+    expect(onSavePlan).toHaveBeenLastCalledWith(
+      expect.objectContaining({ sort_easy_first: true })
+    )
+    act(() => {
+      const startBtns = activeTree.root.findAll(
+        (node) => typeof node.props?.onPress === 'function' && findByText(node, '开陪练').length > 0
+      )
+      startBtns[0].props.onPress()
+    })
+    expect(onStartItem).toHaveBeenCalledWith(planItems[0])
+
+    const input = activeTree.root.findByProps({
+      placeholder: '添一项，如：压轴第 24 题 / 基础卷 1-15',
+    })
+    act(() => {
+      input.props.onChangeText('二次函数综合题')
+    })
+    act(() => {
+      findPressableWithText(activeTree.root, '+ 添加').props.onPress()
+    })
+    expect(onSavePlan).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        items: expect.arrayContaining([
+          expect.objectContaining({ title: '二次函数综合题', kind: 'hard' }),
+        ]),
+      })
+    )
+    act(() => {
+      activeTree.unmount()
+    })
   })
 })

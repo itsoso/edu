@@ -1779,6 +1779,108 @@ def test_hint_l1_clean_region_and_draft_suspect_region(client, helpers, monkeypa
     assert body["show_clean_diagram"] is True
 
 
+def test_evening_plan_bedtime_pacing_sort_and_finish_auto_sync(client, helpers, monkeypatch):
+    """晚间作业防熬夜编排：确定性收笔预估、先易后难排序、纯内存拍清单拆解、做完题自动勾选与隐私隔离."""
+    import datetime as dt
+    import routes.desk as desk_routes
+
+    # 1. 确定性时间算法覆盖：充裕 / 略紧 / 过午夜边界 / 先易后难检测
+    sample_items = [
+        {"id": "h1", "title": "压轴第 24 题", "kind": "hard", "est_min": 15, "status": "pending"},
+        {"id": "b1", "title": "基础卷 1-15", "kind": "base", "est_min": 25, "status": "pending"},
+    ]
+    p_ahead = desk_routes._compute_evening_pacing(
+        "22:30", sample_items, now_dt=dt.datetime(2026, 12, 23, 21, 0)
+    )
+    assert p_ahead["tone"] == "ahead"
+    assert p_ahead["projected_finish_time"] == "21:40"
+    assert p_ahead["buffer_min"] == 50
+    assert p_ahead["recommended_hard_budget_min"] == 12
+    assert p_ahead["needs_easy_first_sort"] is True
+
+    p_tight = desk_routes._compute_evening_pacing(
+        "22:30",
+        sample_items + [{"id": "h2", "title": "压轴第 25 题", "kind": "hard", "est_min": 15, "status": "pending"}],
+        now_dt=dt.datetime(2026, 12, 23, 22, 0),
+    )
+    assert p_tight["tone"] == "tight"
+    assert p_tight["projected_finish_time"] == "22:55"
+    assert p_tight["buffer_min"] == -25
+    assert p_tight["recommended_hard_budget_min"] == 8
+
+    p_midnight = desk_routes._compute_evening_pacing(
+        "22:30", sample_items[:1], now_dt=dt.datetime(2026, 12, 24, 0, 10)
+    )
+    assert p_midnight["tone"] == "tight"
+    assert p_midnight["buffer_min"] < 0
+
+    # 2. 完整 API 读写 + 先易后难排序 + 关联开题与收笔自动同步勾选
+    stu = helpers.register_student(client, username="plan_kid")
+    g0 = client.get("/api/desk/evening-plan")
+    assert g0.status_code == 200
+    assert g0.get_json()["plan"] is None
+    assert g0.get_json()["pacing"]["tone"] == "empty"
+
+    put_res = client.put(
+        "/api/desk/evening-plan",
+        json={
+            "target_finish_time": "22:30",
+            "items": sample_items,
+            "sort_easy_first": True,
+        },
+    )
+    assert put_res.status_code == 200
+    pbody = put_res.get_json()
+    assert [it["id"] for it in pbody["plan"]["items"]] == ["b1", "h1"]
+    assert pbody["pacing"]["needs_easy_first_sort"] is False
+
+    # 拍清单接口（纯内存，不落盘）
+    class StubListVision:
+        def configured(self):
+            return True
+
+        def parse_homework_list(self, raw):
+            assert raw.startswith(b"\xff\xd8")
+            return [
+                {"title": "科学大本第 5 页", "kind": "base", "est_min": 20},
+                {"title": "数学第 26 题动点", "kind": "hard", "est_min": 12},
+            ]
+
+    monkeypatch.setattr(desk_routes, "get_desk_vision", lambda: StubListVision())
+    photo_res = client.post(
+        "/api/desk/evening-plan/parse-photo",
+        json={"image_b64": "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+    )
+    assert photo_res.status_code == 200
+    assert len(photo_res.get_json()["items"]) == 2
+
+    # 从编排项 h1 开启伴学并在「写完了」时自动同步标记 h1=done
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    st = client.post(
+        f"/api/desk/sessions/{sid}/problem",
+        json={"label": "压轴第 24 题", "plan_item_id": "h1"},
+    )
+    assert st.status_code == 200
+    assert st.get_json()["problem"]["plan_item_id"] == "h1"
+
+    fin = client.post(
+        f"/api/desk/sessions/{sid}/finish-problem",
+        json={"parked": False, "save_to_mistakes": False},
+    )
+    assert fin.status_code == 200
+    fbody = fin.get_json()
+    assert fbody["evening_pacing"]["done_count"] == 1
+    h1_after = [it for it in fbody["evening_plan"]["items"] if it["id"] == "h1"][0]
+    assert h1_after["status"] == "done"
+
+    # 3. 家长端禁止读取学生今晚作业编排
+    helpers.logout(client)
+    helpers.register_parent(client, stu["join_code"], username="plan_mom")
+    assert client.get("/api/desk/evening-plan").status_code == 403
+
+
+
 
 
 

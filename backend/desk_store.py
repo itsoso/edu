@@ -108,6 +108,7 @@ class ProblemState:
     max_hints: int = MAX_HINTS_PER_PROBLEM
     source_mistake_id: int | None = None
     source_log_id: int | None = None
+    plan_item_id: str | None = None
     redo_mode: str = ""
     started_at: float = field(default_factory=_now)
     active_elapsed_sec: float = 0.0
@@ -147,6 +148,7 @@ class ProblemState:
             "max_hints": self.max_hints,
             "source_mistake_id": self.source_mistake_id,
             "source_log_id": self.source_log_id,
+            "plan_item_id": self.plan_item_id,
             "redo_mode": self.redo_mode,
             "started_at": self.started_at,
             "active_elapsed_sec": self.active_elapsed_sec,
@@ -316,6 +318,7 @@ class DeskSession:
             "max_hints": p.max_hints,
             "source_mistake_id": p.source_mistake_id,
             "source_log_id": p.source_log_id,
+            "plan_item_id": p.plan_item_id,
             "redo_mode": p.redo_mode,
             "misread_count": p.misread_count,
             "pending_invite": p.pending_invite,
@@ -947,6 +950,7 @@ class DeskSessionStore:
         max_hints: int | None = None,
         source_mistake_id: int | None = None,
         source_log_id: int | None = None,
+        plan_item_id: str | None = None,
         redo_mode: str = "",
     ) -> DeskSession | None:
         now_ts = _now()
@@ -977,6 +981,7 @@ class DeskSessionStore:
                 max_hints=eff_max_hints,
                 source_mistake_id=int(source_mistake_id) if source_mistake_id is not None else None,
                 source_log_id=int(source_log_id) if source_log_id is not None else None,
+                plan_item_id=(str(plan_item_id).strip()[:32] or None) if plan_item_id else None,
                 redo_mode=eff_redo_mode,
                 started_at=now_ts,
                 last_tick_at=now_ts,
@@ -1524,6 +1529,7 @@ class DeskSessionStore:
                 "clean_frame_bytes": clean_bytes,
                 "source_mistake_id": p.source_mistake_id,
                 "source_log_id": p.source_log_id,
+                "plan_item_id": p.plan_item_id,
                 "redo_mode": p.redo_mode,
                 "max_hints": p.max_hints,
             }

@@ -388,6 +388,7 @@ def start_desk_problem(session_id: str):
         early_min=payload.get("early_min"),
         late_min=payload.get("late_min"),
         max_hints=payload.get("max_hints"),
+        plan_item_id=payload.get("plan_item_id"),
     )
     if not s:
         return jsonify({"error": "session_not_found"}), 404
@@ -1323,10 +1324,13 @@ def finish_desk_problem(session_id: str):
     today_str = dt.date.today().isoformat()
     source_mistake_id = snap.get("source_mistake_id")
     source_log_id = snap.get("source_log_id")
+    plan_item_id = snap.get("plan_item_id")
     mark_mastered_if_solo = bool(payload.get("mark_mastered_if_solo", True))
     saved_mistake_id: int | None = None
     auto_transfer_status: str | None = None
     auto_mastered_mistake_id: int | None = None
+    evening_plan_out: dict[str, Any] | None = None
+    evening_pacing_out: dict[str, Any] | None = None
     raw_clean_bytes = snap.pop("clean_frame_bytes", None)
     saved_image_path: str | None = None
     reused_existing_mistake = False
@@ -1429,6 +1433,41 @@ def finish_desk_problem(session_id: str):
                 ),
             )
             log_id = cur_l.lastrowid
+
+            # 同步更新今晚作业编排中对应条目状态，并实时返回最新收笔时间预估
+            plan_row = conn.execute(
+                """SELECT target_finish_time, items_json
+                   FROM desk_evening_plans
+                   WHERE owner_user_id = ? AND study_date = ?""",
+                (g.owner_id, today_str),
+            ).fetchone()
+            if plan_row:
+                t_time = _sanitize_target_time(plan_row["target_finish_time"])
+                try:
+                    cur_items = _sanitize_evening_items(json.loads(plan_row["items_json"] or "[]"))
+                except Exception:
+                    cur_items = []
+                updated_item = False
+                if plan_item_id:
+                    for it in cur_items:
+                        if it["id"] == plan_item_id:
+                            it["status"] = "parked" if parked else "done"
+                            it["actual_sec"] = int(snap["duration_sec"] or 0)
+                            updated_item = True
+                            break
+                if updated_item:
+                    conn.execute(
+                        """UPDATE desk_evening_plans
+                           SET items_json = ?, updated_at = CURRENT_TIMESTAMP
+                           WHERE owner_user_id = ? AND study_date = ?""",
+                        (json.dumps(cur_items, ensure_ascii=False), g.owner_id, today_str),
+                    )
+                evening_plan_out = {
+                    "study_date": today_str,
+                    "target_finish_time": t_time,
+                    "items": cur_items,
+                }
+                evening_pacing_out = _compute_evening_pacing(t_time, cur_items)
     except Exception:
         if saved_image_path and not reused_existing_mistake:
             try:
@@ -1447,6 +1486,8 @@ def finish_desk_problem(session_id: str):
             "saved_mistake_id": saved_mistake_id,
             "auto_transfer_status": auto_transfer_status,
             "auto_mastered_mistake_id": auto_mastered_mistake_id,
+            "evening_plan": evening_plan_out,
+            "evening_pacing": evening_pacing_out,
             "clean_image_url": (
                 f"/api/mistakes/{saved_mistake_id}/image"
                 if (saved_mistake_id and saved_image_path)
@@ -1697,3 +1738,248 @@ def update_transfer_check(log_id: int):
             (status, log_id),
         )
     return jsonify({"ok": True, "id": log_id, "transfer_status": status})
+
+
+# ---------------------------------------------------------------------------
+# 晚间作业防熬夜编排 (Evening Homework Pacing & Bedtime Gatekeeper)
+# ---------------------------------------------------------------------------
+
+def _sanitize_target_time(raw: Any) -> str:
+    s = str(raw or "22:30").strip()
+    parts = s.split(":")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        hh, mm = int(parts[0]), int(parts[1])
+        if 19 <= hh <= 23 and 0 <= mm <= 59:
+            return f"{hh:02d}:{mm:02d}"
+    return "22:30"
+
+
+def _sanitize_evening_items(raw_items: Any) -> list[dict[str, Any]]:
+    import uuid as _uuid
+
+    if not isinstance(raw_items, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for raw in raw_items[:15]:
+        if not isinstance(raw, dict):
+            continue
+        title = str(raw.get("title") or "").strip()[:48]
+        if not title:
+            continue
+        kind = str(raw.get("kind") or "base").strip()
+        if kind not in ("base", "hard", "redo"):
+            kind = "base"
+        default_est = 12 if kind == "hard" else (8 if kind == "redo" else 20)
+        est_min = max(3, min(90, _safe_int(raw.get("est_min"), default_est)))
+        status = str(raw.get("status") or "pending").strip()
+        if status not in ("pending", "done", "parked"):
+            status = "pending"
+        raw_id = str(raw.get("id") or "").strip()[:32]
+        item_id = raw_id if (raw_id and raw_id not in seen_ids) else f"it_{_uuid.uuid4().hex[:8]}"
+        seen_ids.add(item_id)
+        actual_sec = raw.get("actual_sec")
+        actual_val = max(0, int(actual_sec)) if isinstance(actual_sec, (int, float)) else None
+        src_mid = _safe_int(raw.get("source_mistake_id"), 0) or None
+        out.append(
+            {
+                "id": item_id,
+                "title": title,
+                "kind": kind,
+                "est_min": est_min,
+                "status": status,
+                "actual_sec": actual_val,
+                "source_mistake_id": src_mid,
+            }
+        )
+    return out
+
+
+def _sort_evening_items_easy_first(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """先易后难温柔排序：待做项按 基础 → 微复盘 → 难题 排布，已完成/已留记号项靠后."""
+    kind_rank = {"base": 0, "redo": 1, "hard": 2}
+    pending = [it for it in items if it.get("status") == "pending"]
+    finished = [it for it in items if it.get("status") != "pending"]
+    pending.sort(key=lambda it: kind_rank.get(str(it.get("kind") or "base"), 0))
+    return pending + finished
+
+
+def _compute_evening_pacing(
+    target_finish_time: str,
+    items: list[dict[str, Any]],
+    now_dt: dt.datetime | None = None,
+) -> dict[str, Any]:
+    now = now_dt or dt.datetime.now()
+    safe_target = _sanitize_target_time(target_finish_time)
+    hh, mm = [int(x) for x in safe_target.split(":")]
+    target_dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    # 凌晨 00:00~04:59 视为已过前一晚的目标睡觉时间
+    if now.hour < 5:
+        target_dt = target_dt - dt.timedelta(days=1)
+
+    total_count = len(items)
+    done_count = sum(1 for it in items if it.get("status") == "done")
+    parked_count = sum(1 for it in items if it.get("status") == "parked")
+    pending = [it for it in items if it.get("status") == "pending"]
+    remaining_count = len(pending)
+    remaining_est_min = sum(int(it.get("est_min") or 0) for it in pending)
+    remaining_hard_count = sum(1 for it in pending if it.get("kind") == "hard")
+    remaining_base_count = sum(1 for it in pending if it.get("kind") == "base")
+
+    # 检查是否存在待做难题排在待做基础题之前
+    seen_pending_hard = False
+    needs_easy_first_sort = False
+    for it in pending:
+        if it.get("kind") == "hard":
+            seen_pending_hard = True
+        elif it.get("kind") == "base" and seen_pending_hard:
+            needs_easy_first_sort = True
+            break
+
+    projected_dt = now + dt.timedelta(minutes=remaining_est_min)
+    proj_str = projected_dt.strftime("%H:%M")
+    buffer_min = int(round((target_dt - projected_dt).total_seconds() / 60.0))
+
+    if buffer_min >= 15:
+        rec_hard_budget = 12
+    elif buffer_min >= 0:
+        rec_hard_budget = 10
+    elif buffer_min >= -20:
+        rec_hard_budget = 9
+    else:
+        rec_hard_budget = 8
+
+    if total_count == 0:
+        tone = "empty"
+        message = f"15 秒列好今晚题单，帮你稳稳守住 {safe_target} 收笔。"
+    elif remaining_count == 0:
+        tone = "done"
+        message = "今晚作业清单全部收笔啦，早点洗漱休息 🌙"
+    elif buffer_min >= 10:
+        tone = "ahead"
+        message = f"按当前节奏，今晚大概 {proj_str} 就能收笔，比目标早 {buffer_min} 分钟 🌙"
+    elif buffer_min >= 0:
+        tone = "on_track"
+        message = f"节奏刚刚好！按当前进度，今晚预计 {proj_str} 稳稳收笔 🌙"
+    else:
+        tone = "tight"
+        if remaining_base_count > 0:
+            message = (
+                f"时间略紧（预计 {proj_str}）：建议先扫完 {remaining_base_count} 项基础，"
+                f"难题每道给 {rec_hard_budget} 分钟止损，卡壳留记号明晚 2 分钟复盘。"
+            )
+        else:
+            message = (
+                f"时间略紧（预计 {proj_str}）：难题每道给 {rec_hard_budget} 分钟止损，"
+                f"卡壳就留记号，优先守住 {safe_target} 睡觉。"
+            )
+
+    return {
+        "total_count": total_count,
+        "done_count": done_count,
+        "parked_count": parked_count,
+        "remaining_count": remaining_count,
+        "remaining_est_min": remaining_est_min,
+        "remaining_hard_count": remaining_hard_count,
+        "remaining_base_count": remaining_base_count,
+        "target_finish_time": safe_target,
+        "projected_finish_time": proj_str,
+        "buffer_min": buffer_min,
+        "recommended_hard_budget_min": rec_hard_budget,
+        "needs_easy_first_sort": needs_easy_first_sort,
+        "tone": tone,
+        "message": message,
+    }
+
+
+@bp.get("/api/desk/evening-plan")
+@student_only
+def get_desk_evening_plan():
+    """读取今晚作业防熬夜编排与实时温柔收笔预估."""
+    today_str = dt.date.today().isoformat()
+    with db() as conn:
+        row = conn.execute(
+            """SELECT target_finish_time, items_json
+               FROM desk_evening_plans
+               WHERE owner_user_id = ? AND study_date = ?""",
+            (g.owner_id, today_str),
+        ).fetchone()
+    if not row:
+        return jsonify(
+            {
+                "study_date": today_str,
+                "plan": None,
+                "pacing": _compute_evening_pacing("22:30", []),
+            }
+        )
+    target_time = _sanitize_target_time(row["target_finish_time"])
+    try:
+        items = _sanitize_evening_items(json.loads(row["items_json"] or "[]"))
+    except Exception:
+        items = []
+    return jsonify(
+        {
+            "study_date": today_str,
+            "plan": {
+                "study_date": today_str,
+                "target_finish_time": target_time,
+                "items": items,
+            },
+            "pacing": _compute_evening_pacing(target_time, items),
+        }
+    )
+
+
+@bp.put("/api/desk/evening-plan")
+@student_only
+def upsert_desk_evening_plan():
+    """创建或更新今晚作业防熬夜编排（支持一键按先易后难排好）."""
+    payload = request.get_json(silent=True) or {}
+    today_str = dt.date.today().isoformat()
+    target_time = _sanitize_target_time(payload.get("target_finish_time"))
+    items = _sanitize_evening_items(payload.get("items"))
+    if bool(payload.get("sort_easy_first", False)):
+        items = _sort_evening_items_easy_first(items)
+
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO desk_evening_plans
+               (owner_user_id, study_date, target_finish_time, items_json, updated_at)
+               VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+               ON CONFLICT(owner_user_id, study_date) DO UPDATE SET
+                   target_finish_time = excluded.target_finish_time,
+                   items_json = excluded.items_json,
+                   updated_at = CURRENT_TIMESTAMP""",
+            (g.owner_id, today_str, target_time, json.dumps(items, ensure_ascii=False)),
+        )
+
+    return jsonify(
+        {
+            "study_date": today_str,
+            "plan": {
+                "study_date": today_str,
+                "target_finish_time": target_time,
+                "items": items,
+            },
+            "pacing": _compute_evening_pacing(target_time, items),
+        }
+    )
+
+
+@bp.post("/api/desk/evening-plan/parse-photo")
+@student_only
+def parse_desk_evening_plan_photo():
+    """拍一眼作业清单/黑板照片，纯内存拆出今晚作业条目（绝不落盘、绝不解题）."""
+    vision = get_desk_vision()
+    if not vision.configured():
+        return jsonify({"error": "vision_not_configured"}), 503
+    raw = _read_uploaded_image_bytes()
+    if not raw:
+        return jsonify({"error": "invalid_image"}), 400
+    try:
+        parsed = vision.parse_homework_list(raw)
+    except LLMError as e:
+        logger.warning("parse_homework_list failed: %s", e)
+        return jsonify({"error": "parse_failed"}), 502
+    items = _sanitize_evening_items(parsed)
+    return jsonify({"items": items})

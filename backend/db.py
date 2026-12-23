@@ -645,6 +645,21 @@ CREATE TABLE IF NOT EXISTS desk_trusted_cameras (
 );
 CREATE INDEX IF NOT EXISTS idx_desk_trusted_cameras_owner
     ON desk_trusted_cameras(owner_user_id, revoked_at);
+
+-- 下一笔 · 晚间作业防熬夜编排 (仅学生本人可见，按天存纯文本题单与目标收笔时间，绝不存图片)
+CREATE TABLE IF NOT EXISTS desk_evening_plans (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_user_id      INTEGER NOT NULL,
+    study_date         TEXT    NOT NULL,
+    target_finish_time TEXT    NOT NULL DEFAULT '22:30',
+    items_json         TEXT    NOT NULL DEFAULT '[]',
+    created_at         TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at         TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(owner_user_id, study_date),
+    FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_desk_evening_plans_owner
+    ON desk_evening_plans(owner_user_id, study_date DESC);
 """
 
 
