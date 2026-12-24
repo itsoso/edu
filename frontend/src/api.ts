@@ -1156,6 +1156,37 @@ export const api = {
     const qs = q.toString()
     return `/api/desk/printable-worksheet.pdf${qs ? `?${qs}` : ''}`
   },
+  getDeskParentWeeklySummary: () =>
+    request<DeskParentWeeklySummary>('/desk/parent-weekly-summary'),
+  scanDeskSheet: (
+    sessionId: string,
+    payload?: { subject?: DeskSubject; image_b64?: string }
+  ) =>
+    request<DeskScanSheetResponse>(`/desk/sessions/${sessionId}/scan-sheet`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    }),
+  selectDeskSheetProblem: (
+    sessionId: string,
+    payload: {
+      item_id?: string
+      label?: string
+      subject?: DeskSubject
+      kind?: 'base' | 'hard' | 'redo'
+      bbox?: [number, number, number, number] | null
+      preset?: 'standard' | 'challenge'
+      plan_item_id?: string
+    }
+  ) =>
+    request<{
+      ok: boolean
+      problem_id: string
+      revision: number
+      state: DeskSessionState
+    }>(`/desk/sessions/${sessionId}/select-sheet-problem`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   getDeskStats: (days = 14) => request<DeskExperimentStats>(`/desk/stats?days=${days}`),
   updateDeskTransfer: (logId: number, transfer_status: 'pending' | 'step1_ok' | 'full_ok' | 'skipped') =>
     request<{ ok: boolean; id: number; transfer_status: string }>(`/desk/logs/${logId}/transfer`, {
@@ -1786,6 +1817,47 @@ export type DeskCameraSettings = {
   live_view?: boolean
 }
 
+export type DeskSheetItem = {
+  id: string
+  label: string
+  title: string
+  kind: 'base' | 'hard' | 'redo'
+  est_min: number
+  subject?: DeskSubject
+  topic_tag?: string
+  sheet_bbox?: [number, number, number, number] | null
+  status?: 'pending' | 'done' | 'parked'
+}
+
+export type DeskScanSheetResponse = {
+  ok: boolean
+  sheet_items: DeskSheetItem[]
+  state: DeskSessionState
+}
+
+export type DeskParentNightItem = {
+  study_date: string
+  problems_count: number
+  finish_time: string | null
+  longest_min: number
+  smart_stop_count: number
+  sleep_guard_hit: boolean
+}
+
+export type DeskParentWeeklySummary = {
+  period_days: number
+  active_days: number
+  total_problems: number
+  avg_finish_time: string | null
+  finish_delta_min: number | null
+  transfer_pass_rate: number | null
+  smart_stop_count: number
+  recent_nights?: DeskParentNightItem[]
+  top_prereq_gaps?: Array<Omit<DeskPrereqGap, 'impact_score'> & { impact_score?: number }>
+  sentences: string[]
+  privacy_note: string
+}
+
 export type DeskSessionState = {
   session_id: string
   experiment_mode: 'A_timer' | 'B_vision'
@@ -1804,6 +1876,9 @@ export type DeskSessionState = {
   preview_revision?: number
   has_live_frame?: boolean
   live_revision?: number
+  has_sheet_frame?: boolean
+  sheet_revision?: number
+  sheet_items?: DeskSheetItem[]
   pending_camera_cmd?: DeskCameraCommand | null
   paused: boolean
   occluded: boolean

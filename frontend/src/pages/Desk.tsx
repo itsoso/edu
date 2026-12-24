@@ -9,6 +9,7 @@ import {
   DeskHintResponse,
   DeskLogItem,
   DeskSessionState,
+  DeskSheetItem,
   DeskSubject,
   DeskVerificationResult,
   DeskWeekendDrillResponse,
@@ -16,8 +17,10 @@ import {
   DeskYesterdayReviewResponse,
 } from '../api'
 import { useAuth } from '../auth'
+import DeskParentWeeklyCard from '../components/DeskParentWeeklyCard'
 import DeskWebLiveView, { WebCropBox } from '../components/DeskWebLiveView'
 import DeskWebMicroBoard from '../components/DeskWebMicroBoard'
+import DeskWebSheetMapModal from '../components/DeskWebSheetMapModal'
 import MathText from '../components/MathText'
 import QrCodeSvg from '../components/QrCodeSvg'
 import { isWebSpeechSupported, speakDeskText, stopDeskSpeech } from '../lib/deskSpeech'
@@ -96,6 +99,8 @@ export default function Desk() {
   const [showExtractPreview, setShowExtractPreview] = useState(false)
   const [showHwGuide, setShowHwGuide] = useState(false)
   const [copiedHwCmd, setCopiedHwCmd] = useState(false)
+  const [sheetModalOpen, setSheetModalOpen] = useState(false)
+  const [sheetBusy, setSheetBusy] = useState(false)
 
   // “看错了”局部框选纠偏 & 笔迹澄清回复
   const [showCorrection, setShowCorrection] = useState(false)
@@ -116,11 +121,15 @@ export default function Desk() {
   const [remoteShutterBusy, setRemoteShutterBusy] = useState(false)
 
   const reqSeqRef = useRef(0)
+  const sheetScanSeqRef = useRef(0)
   const hintShownAtRef = useRef(0)
   const wakeLockRef = useRef<any>(null)
   const inviteAutoHideRef = useRef<number | null>(null)
   const draftFileInputRef = useRef<HTMLInputElement | null>(null)
   const cleanFileInputRef = useRef<HTMLInputElement | null>(null)
+  const sheetFileInputRef = useRef<HTMLInputElement | null>(null)
+  const subjectRef = useRef<DeskSubject>(subject)
+  subjectRef.current = subject
 
   const isStudent = user?.role === 'student'
 
@@ -250,6 +259,29 @@ export default function Desk() {
           if (payload.type === 'clean_frame_locked') {
             setStatusNotice('✓ 头顶 iPhone 已定格干净原题，正在后台识题预解')
             window.setTimeout(() => setStatusNotice(null), 3000)
+          }
+          if (payload.type === 'sheet_frame_locked') {
+            const seq = ++sheetScanSeqRef.current
+            setSheetBusy(true)
+            setStatusNotice('📑 已拍下整页作业，正在自动切分题号…')
+            void api
+              .scanDeskSheet(session.session_id, { subject: subjectRef.current })
+              .then((res) => {
+                if (seq !== sheetScanSeqRef.current) return
+                if (res?.state) setSession(res.state)
+                setSheetModalOpen(true)
+                setStatusNotice(`✓ 自动切出 ${res?.sheet_items?.length || 0} 道题，点一下即可开题`)
+                window.setTimeout(() => setStatusNotice(null), 3500)
+              })
+              .catch(() => {
+                if (seq !== sheetScanSeqRef.current) return
+                setSheetModalOpen(true)
+                setStatusNotice('整页图已就绪，可点开手动框选任意题目')
+                window.setTimeout(() => setStatusNotice(null), 3500)
+              })
+              .finally(() => {
+                if (seq === sheetScanSeqRef.current) setSheetBusy(false)
+              })
           }
         }
       } catch {
@@ -618,6 +650,154 @@ export default function Desk() {
     }
   }
 
+  const handleEnsureSessionForSheet = async (): Promise<DeskSessionState | null> => {
+    if (session && !session.ended) return session
+    try {
+      const created = await api.createDeskSession({
+        experiment_mode: experimentMode,
+        sleep_guard_enabled: sleepGuard,
+        sleep_guard_hour: 22,
+        default_subject: subject,
+      })
+      setSession(created)
+      return created
+    } catch (e: any) {
+      setError(e?.message || '无法开启伴学会话')
+      return null
+    }
+  }
+
+  const handleTriggerCaptureSheet = async () => {
+    setError(null)
+    const cur = await handleEnsureSessionForSheet()
+    if (!cur) return
+    if (cur.camera_connected && (cur.camera_last_seen_age_sec ?? 0) <= 45) {
+      setRemoteShutterBusy(true)
+      try {
+        await api.sendDeskCameraCommand(cur.session_id, 'capture_sheet')
+        setStatusNotice('📑 已通知摄像头拍摄整页作业，请移开手保持约 2 秒…')
+        window.setTimeout(() => setStatusNotice(null), 3500)
+      } catch (e: any) {
+        setError(e?.message || '发送整页拍摄指令失败')
+      } finally {
+        window.setTimeout(() => setRemoteShutterBusy(false), 2000)
+      }
+      return
+    }
+    sheetFileInputRef.current?.click()
+  }
+
+  const resetProblemScopedUi = () => {
+    setActiveHint(null)
+    setActiveVerification(null)
+    setDismissedVerifyTs(null)
+    setShowCleanOverlay(false)
+    setShowDraftHintOverlay(false)
+    setShowSlipDraftOverlay(false)
+    setShowExtractPreview(false)
+    setShowCorrection(false)
+    setFocusBox(null)
+    setCorrectionNote('')
+    setClarifyReply('')
+    setShowParkModal(false)
+  }
+
+  const handleSheetFileSelected = async (file?: File) => {
+    if (!file) return
+    if (file.size > 12 * 1024 * 1024) {
+      setError('整页图片超过 12MB，请压缩或重拍后再试')
+      return
+    }
+    setError(null)
+    const seq = ++sheetScanSeqRef.current
+    setSheetBusy(true)
+    try {
+      const cur = await handleEnsureSessionForSheet()
+      if (!cur) return
+      const b64 = await fileToBase64(file)
+      await api.uploadDeskSheetFrame(cur.session_id, b64)
+      const res = await api.scanDeskSheet(cur.session_id, { subject })
+      if (seq !== sheetScanSeqRef.current) return
+      if (res?.state) setSession(res.state)
+      setSheetModalOpen(true)
+      setStatusNotice(`✓ 自动切出 ${res?.sheet_items?.length || 0} 道题`)
+      window.setTimeout(() => setStatusNotice(null), 3200)
+    } catch (e: any) {
+      if (seq === sheetScanSeqRef.current) {
+        setError(e?.message || '整页识题失败，请重试或直接拍单题')
+      }
+    } finally {
+      if (seq === sheetScanSeqRef.current) setSheetBusy(false)
+    }
+  }
+
+  const handleRescanSheet = async () => {
+    if (!session?.session_id || sheetBusy) return
+    const seq = ++sheetScanSeqRef.current
+    setSheetBusy(true)
+    setError(null)
+    try {
+      const res = await api.scanDeskSheet(session.session_id, { subject })
+      if (seq !== sheetScanSeqRef.current) return
+      if (res?.state) setSession(res.state)
+      setStatusNotice(`✓ 重新切出 ${res?.sheet_items?.length || 0} 道题`)
+      window.setTimeout(() => setStatusNotice(null), 2800)
+    } catch (e: any) {
+      if (seq === sheetScanSeqRef.current) setError(e?.message || '重新切题失败')
+    } finally {
+      if (seq === sheetScanSeqRef.current) setSheetBusy(false)
+    }
+  }
+
+  const handleSelectSheetItem = async (item: DeskSheetItem) => {
+    if (!session?.session_id || sheetBusy) return
+    setSheetBusy(true)
+    setError(null)
+    try {
+      const res = await api.selectDeskSheetProblem(session.session_id, {
+        item_id: item.id,
+        label: item.label,
+        subject: item.subject || subject,
+        kind: item.kind,
+        bbox: item.sheet_bbox || null,
+        preset: item.kind === 'hard' ? 'challenge' : preset,
+        plan_item_id: item.id,
+      })
+      if (res?.state) setSession(res.state)
+      setSheetModalOpen(false)
+      resetProblemScopedUi()
+      setStatusNotice(`已切到 ${item.label}，正后台预解原题…`)
+      window.setTimeout(() => setStatusNotice(null), 3000)
+    } catch (e: any) {
+      setError(e?.message || '切换题目失败')
+    } finally {
+      setSheetBusy(false)
+    }
+  }
+
+  const handleSelectCustomSheetBox = async (bbox: [number, number, number, number]) => {
+    if (!session?.session_id || sheetBusy) return
+    setSheetBusy(true)
+    setError(null)
+    try {
+      const res = await api.selectDeskSheetProblem(session.session_id, {
+        label: problemLabel.trim() || '框选题目',
+        subject,
+        bbox,
+        preset,
+      })
+      if (res?.state) setSession(res.state)
+      setSheetModalOpen(false)
+      resetProblemScopedUi()
+      setStatusNotice('已裁出框选题目，正后台预解原题…')
+      window.setTimeout(() => setStatusNotice(null), 3000)
+    } catch (e: any) {
+      setError(e?.message || '框选开题失败')
+    } finally {
+      setSheetBusy(false)
+    }
+  }
+
   const handleReopenLastHint = () => {
     const list = session?.problem?.hints_given || []
     if (list.length === 0) return
@@ -835,11 +1015,11 @@ export default function Desk() {
     }
   }
 
-  // 家长视角拦截 (隐私契约: 家长不看实时伴学界面)
+  // 家长视角拦截 (隐私契约: 家长不看实时伴学界面，仅展示零监控周报与近晚轻复盘)
   if (!isStudent) {
     return (
-      <div className="min-h-screen bg-[#0f2420] text-[#eff4ec] flex items-center justify-center p-6">
-        <div className="max-w-md rounded-3xl border border-[#244a42] bg-[#14332d] p-8 text-center space-y-4">
+      <div className="min-h-screen bg-[#0f2420] text-[#eff4ec] flex flex-col items-center justify-center p-6 gap-5">
+        <div className="max-w-md w-full rounded-3xl border border-[#244a42] bg-[#14332d] p-8 text-center space-y-4">
           <div className="text-3xl">🖋️</div>
           <h1 className="text-xl font-semibold">「下一笔」仅限学生本人使用</h1>
           <p className="text-sm leading-relaxed text-[#a8c5b8]">
@@ -852,6 +1032,9 @@ export default function Desk() {
           >
             返回学习系统
           </Link>
+        </div>
+        <div className="max-w-md w-full">
+          <DeskParentWeeklyCard theme="dark" />
         </div>
       </div>
     )
@@ -1114,6 +1297,65 @@ export default function Desk() {
               >
                 开始这一题
               </button>
+
+              {/* 整页自动切题 & 本页题目快捷切换条 */}
+              <div className="space-y-2.5 border-t border-[#1e423a] pt-4">
+                <input
+                  ref={sheetFileInputRef}
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0]
+                    if (f) void handleSheetFileSelected(f)
+                    e.target.value = ''
+                  }}
+                />
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    disabled={sheetBusy || remoteShutterBusy}
+                    onClick={() => void handleTriggerCaptureSheet()}
+                    className="rounded-xl border border-[#34695c] bg-[#163930] px-3.5 py-2 font-medium text-[#d9f3e3] hover:bg-[#1e4c40] disabled:opacity-50"
+                  >
+                    {sheetBusy ? '识题切题中…' : '📑 拍整页自动切题'}
+                  </button>
+                  {session?.has_sheet_frame && (
+                    <button
+                      type="button"
+                      onClick={() => setSheetModalOpen(true)}
+                      className="rounded-xl border border-[#2d5b50] px-3 py-2 text-[#b8dbc9] hover:bg-[#173a32]"
+                    >
+                      打开整页题图（{session.sheet_items?.length || 0} 题）
+                    </button>
+                  )}
+                </div>
+
+                {session?.sheet_items && session.sheet_items.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="text-[#8cb5a4]">本页切题：</span>
+                    {session.sheet_items.map((it) => (
+                      <button
+                        key={it.id}
+                        type="button"
+                        disabled={sheetBusy}
+                        onClick={() => void handleSelectSheetItem(it)}
+                        className={`rounded-xl border px-2.5 py-1 transition disabled:opacity-50 ${
+                          it.status === 'done'
+                            ? 'border-[#2f4d46] bg-[#112621] text-[#7ea395]'
+                            : it.status === 'parked'
+                              ? 'border-amber-400/50 bg-amber-950/40 text-amber-200'
+                              : 'border-[#3d7c6b] bg-[#163f35] text-[#dcf7e7] hover:bg-[#20574a]'
+                        }`}
+                      >
+                        {it.status === 'done' ? '✓ ' : ''}
+                        {it.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
             </section>
 
             {/* 右侧: 观察眼配对卡（支持 Android / iPhone 双手机与 USB/RTSP 硬件摄像头） */}
@@ -1307,7 +1549,7 @@ export default function Desk() {
                           </button>
                         </div>
                         <p className="text-[11px] text-[#8db2a2] leading-relaxed">
-                          先用 <code className="text-[#c5e8d6]">--list-cameras</code> 查 USB 编号，在书房电脑或树莓派执行（支持 <code className="text-[#c5e8d6]">--source rtsp://...</code>）：
+                          先用 <code className="text-[#c5e8d6]">--list-cameras</code> 查 USB 编号，在书房电脑或树莓派执行（支持 <code className="text-[#c5e8d6]">--source rtsp://...</code>）；macOS 可附加 <code className="text-[#c5e8d6]">--install-launchd</code> 设为开机自启守护，并在浏览器打开日志中的本地 <code className="text-[#c5e8d6]">/setup</code> 配置台：
                         </p>
                         <pre className="overflow-x-auto rounded-xl bg-black/50 p-2 font-mono text-[11px] text-[#daf1ce] select-all">
                           {hwBridgeCmd}
@@ -2446,6 +2688,20 @@ export default function Desk() {
           </section>
         )}
       </main>
+
+      {session && (
+        <DeskWebSheetMapModal
+          visible={sheetModalOpen}
+          sessionId={session.session_id}
+          sheetRevision={session.sheet_revision || 0}
+          items={session.sheet_items || []}
+          busy={sheetBusy}
+          onClose={() => setSheetModalOpen(false)}
+          onRescan={() => void handleRescanSheet()}
+          onSelectItem={(it) => void handleSelectSheetItem(it)}
+          onSelectCustomBox={(box) => void handleSelectCustomSheetBox(box)}
+        />
+      )}
     </div>
   )
 }

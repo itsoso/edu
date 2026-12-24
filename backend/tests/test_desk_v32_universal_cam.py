@@ -585,3 +585,152 @@ def test_v38_printable_worksheet_latex_formatting_and_pdf():
         ]
     )
     assert pdf_bytes.startswith(b"%PDF-") and len(pdf_bytes) > 1000
+
+
+def test_parent_weekly_summary_includes_recent_nights_and_prereq_gaps_without_leaking_problems(client, helpers):
+    """Build 40: 家长零监控周报返回近晚轻复盘与前置根基缺口，但绝不泄露题号/原题/草稿."""
+    import datetime as dt
+    from db import db
+
+    student = helpers.register_student(client, username="recap_kid")
+    today_s = dt.date.today().isoformat()
+    yest_s = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO desk_problem_logs
+               (owner_user_id, study_date, subject, experiment_mode, problem_label, topic_tag,
+                duration_sec, hints_count, misread_count, parked, stuck_reason, transfer_status, created_at)
+               VALUES (?, ?, '数学', 'B_vision', '秘密第23题压轴', '二次函数', 720, 1, 0, 1, 'algebra_slip', 'pending', ?)""",
+            (student["id"], today_s, f"{today_s} 14:15:00"),
+        )
+        conn.execute(
+            """INSERT INTO desk_problem_logs
+               (owner_user_id, study_date, subject, experiment_mode, problem_label, topic_tag,
+                duration_sec, hints_count, misread_count, parked, stuck_reason, transfer_status, created_at)
+               VALUES (?, ?, '数学', 'B_vision', '秘密第19题', '二次函数', 480, 0, 0, 0, '', 'full_ok', ?)""",
+            (student["id"], yest_s, f"{yest_s} 13:30:00"),
+        )
+        conn.commit()
+
+    r = client.get("/api/desk/parent-weekly-summary")
+    assert r.status_code == 200
+    data = r.get_json()
+    raw_dump = json.dumps(data, ensure_ascii=False)
+    assert "秘密第23题压轴" not in raw_dump
+    assert "秘密第19题" not in raw_dump
+
+    nights = data.get("recent_nights")
+    assert isinstance(nights, list) and len(nights) == 2
+    assert nights[0]["study_date"] == today_s
+    assert nights[0]["finish_time"] == "22:15"
+    assert nights[0]["longest_min"] == 12
+    assert nights[0]["smart_stop_count"] == 1
+    assert nights[0]["sleep_guard_hit"] is True
+    assert nights[1]["study_date"] == yest_s
+    assert nights[1]["sleep_guard_hit"] is False
+
+    gaps = data.get("top_prereq_gaps")
+    assert isinstance(gaps, list)
+
+
+def test_launchd_plist_xml_valid_and_omits_pair_code():
+    """Build 40: macOS LaunchAgent plist XML 合法且绝不写入一次性配对码."""
+    import plistlib
+    from desk_cam_bridge import LAUNCHD_LABEL, build_arg_parser, build_launchd_plist_xml
+
+    args = build_arg_parser().parse_args(
+        [
+            "--server",
+            "https://edu.executor.life",
+            "--source",
+            "usb:0",
+            "--code",
+            "SECRET9",
+            "--device-name",
+            "立言书桌 & A4",
+            "--lan-host",
+            "0.0.0.0",
+            "--lan-port",
+            "0",
+            "--lan-only-live",
+        ]
+    )
+    xml_text = build_launchd_plist_xml("/usr/bin/python3", "/opt/edu/backend/desk_cam_bridge.py", args)
+    assert "SECRET9" not in xml_text
+    assert "--code" not in xml_text
+    parsed = plistlib.loads(xml_text.encode("utf-8"))
+    assert parsed["Label"] == LAUNCHD_LABEL
+    assert parsed["RunAtLoad"] is True
+    assert parsed["KeepAlive"] is True
+    prog = parsed["ProgramArguments"]
+    assert "8765" in prog
+    assert "--lan-only-live" in prog
+    assert "立言书桌 & A4" in prog
+
+
+def test_lan_server_setup_status_and_pair_routes():
+    """Build 40: 本地 /setup 配置台、/status.json 与 POST /setup/pair 需 token 校验且防 XSS."""
+    import urllib.error
+    import urllib.request
+    from desk_cam_bridge import _LanMjpegServer
+
+    paired_codes: list[str] = []
+
+    srv = _LanMjpegServer(
+        "127.0.0.1",
+        0,
+        "tok_setup_test",
+        status_provider=lambda: {
+            "connected": False,
+            "device_name": "<script>alert(1)</script>",
+            "source": "usb:0",
+            "server": "https://edu.executor.life",
+            "session_id": "",
+            "has_trusted_device": False,
+        },
+        pair_handler=lambda code: (paired_codes.append(code) or True, f"paired:{code}"),
+        cameras_provider=lambda: [{"source": "usb:0", "width": 1920, "height": 1080, "fps": 30}],
+    )
+    srv.start()
+    try:
+        port = srv._httpd.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+
+        # Unauthorized rejected
+        try:
+            urllib.request.urlopen(f"{base}/setup", timeout=3)
+            raise AssertionError("expected 401")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+
+        # /setup HTML escapes dynamic device name
+        with urllib.request.urlopen(f"{base}/setup?token=tok_setup_test", timeout=3) as resp:
+            assert resp.status == 200
+            html_body = resp.read().decode("utf-8")
+            assert "<script>alert(1)</script>" not in html_body
+            assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_body
+
+        # /status.json returns live status
+        with urllib.request.urlopen(f"{base}/status.json?token=tok_setup_test", timeout=3) as resp:
+            st = json.loads(resp.read().decode("utf-8"))
+            assert st["connected"] is False
+            assert st["live_active"] is False
+
+        # /cameras.json returns camera probe list
+        with urllib.request.urlopen(f"{base}/cameras.json?token=tok_setup_test", timeout=3) as resp:
+            cams = json.loads(resp.read().decode("utf-8"))
+            assert len(cams) == 1 and cams[0]["source"] == "usb:0"
+
+        # POST /setup/pair invokes pair_handler
+        req = urllib.request.Request(
+            f"{base}/setup/pair?token=tok_setup_test",
+            data=json.dumps({"code": "ab12cd"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+            assert res["ok"] is True
+            assert paired_codes == ["AB12CD"]
+    finally:
+        srv.stop()

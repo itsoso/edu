@@ -9,6 +9,7 @@ import DeskHistorySection from '../src/components/DeskHistorySection'
 import DeskFinishSummaryCard from '../src/components/DeskFinishSummaryCard'
 import DeskLiveStatusStrip from '../src/components/DeskLiveStatusStrip'
 import DeskSheetMapModal from '../src/components/DeskSheetMapModal'
+import DeskParentWeeklyCard from '../src/components/DeskParentWeeklyCard'
 import { parseVoiceCommand } from '../src/lib/deskVoice'
 import {
   clearDeskDeviceRole,
@@ -652,6 +653,54 @@ describe('Build 32 双角色持久化、实时画面窗与硬件摄像头桥接�
     expect(x2 - x1).toBeGreaterThanOrEqual(0.8)
     expect(y2 - y1).toBeGreaterThanOrEqual(0.45)
 
+    act(() => tree.unmount())
+  })
+
+  it('Build 40: DeskParentWeeklyCard 展示近晚轻复盘节奏与跨年级前置根基缺口', () => {
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskParentWeeklyCard
+          theme="dark"
+          initialSummary={{
+            period_days: 7,
+            active_days: 3,
+            total_problems: 5,
+            avg_finish_time: '21:38',
+            finish_delta_min: 18,
+            transfer_pass_rate: 0.8,
+            smart_stop_count: 1,
+            recent_nights: [
+              {
+                study_date: '2026-12-23',
+                problems_count: 2,
+                finish_time: '22:08',
+                longest_min: 11,
+                smart_stop_count: 1,
+                sleep_guard_hit: true,
+              },
+            ],
+            top_prereq_gaps: [
+              {
+                node_id: 'm8_completing_square',
+                name: '配方法',
+                grade: '初二',
+                category: 'algebra',
+                affected_topics: ['二次函数'],
+                remediation_tip: '周末用 5 分钟巩固常数项补半平方。',
+              },
+            ],
+            sentences: ['平均收笔提前 18 分钟。', '有 1 次主动止损。', '继续保持节奏。'],
+            privacy_note: '不含草稿、原题内容与逐分钟轨迹。',
+          }}
+        />
+      )
+    })
+
+    expect(findByText(tree.root, '近晚轻复盘节奏').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '12-23').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '🌙 22:00 后').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '初二·配方法').length).toBeGreaterThan(0)
     act(() => tree.unmount())
   })
 })

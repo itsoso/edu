@@ -228,7 +228,7 @@ const DeskCameraPairingPanel = React.memo(function DeskCameraPairingPanel({
                 </Pressable>
               </View>
               <Text style={styles.hwDesc}>
-                先用 --list-cameras 查看 USB 编号，再在书房电脑 / 树莓派运行下方命令（支持 --source rtsp://...），首次配对后自动记住机位：
+                先用 --list-cameras 查看 USB 编号，再在书房电脑 / 树莓派运行下方命令（支持 --source rtsp://...）；macOS 可附加 --install-launchd 开机自启并在浏览器打开本地 /setup 配置台：
               </Text>
               <Text selectable style={styles.hwCode}>
                 {hwCmd}

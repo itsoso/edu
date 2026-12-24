@@ -2881,6 +2881,51 @@ def _build_parent_weekly_summary(
         else (next(iter(subjects_seen)) if subjects_seen else "数学/科学")
     )
 
+    # 按日期聚合最近 3 晚轻复盘节奏（严格零监控：不含题号/原题/草稿）
+    nights_map: dict[str, list[dict[str, Any]]] = {}
+    for r in this_week_rows:
+        d = str(r.get("study_date") or "").strip()
+        if d:
+            nights_map.setdefault(d, []).append(r)
+    recent_nights: list[dict[str, Any]] = []
+    for d in sorted(nights_map.keys(), reverse=True)[:3]:
+        day_rows = nights_map[d]
+        latest_min: int | None = None
+        for r in day_rows:
+            m = _parse_created_at_evening_minutes(r.get("created_at"))
+            if m is not None and m >= 17 * 60:
+                if latest_min is None or m > latest_min:
+                    latest_min = m
+        finish_time = _format_evening_minutes(latest_min) if latest_min is not None else None
+        max_dur_sec = max((int(r.get("duration_sec") or 0) for r in day_rows), default=0)
+        longest_min = max(1, round(max_dur_sec / 60)) if max_dur_sec > 0 else 0
+        night_stops = sum(1 for r in day_rows if int(r.get("parked") or 0) == 1)
+        sleep_guard_hit = bool(latest_min is not None and latest_min >= 22 * 60)
+        recent_nights.append(
+            {
+                "study_date": d,
+                "problems_count": len(day_rows),
+                "finish_time": finish_time,
+                "longest_min": longest_min,
+                "smart_stop_count": night_stops,
+                "sleep_guard_hit": sleep_guard_hit,
+            }
+        )
+
+    # 聚合跨年级前置根基漏洞（仅返回知识点与补强建议，不暴露具体题目内容）
+    raw_gaps = trace_prerequisite_gaps(this_week_rows, limit=2)
+    top_prereq_gaps = [
+        {
+            "node_id": g_item["node_id"],
+            "name": g_item["name"],
+            "grade": g_item["grade"],
+            "category": g_item["category"],
+            "affected_topics": list(g_item.get("affected_topics") or []),
+            "remediation_tip": g_item["remediation_tip"],
+        }
+        for g_item in raw_gaps
+    ]
+
     # 严格生成 3 句温和、具体、零监控感的周度总结
     if total_problems == 0:
         s1 = "这周还没有在「下一笔」开启晚间数理伴学，说明常规作业她自己就能顺畅搞定。"
@@ -2944,6 +2989,8 @@ def _build_parent_weekly_summary(
         "finish_delta_min": finish_delta_min,
         "transfer_pass_rate": transfer_pass_rate,
         "smart_stop_count": smart_stop_count,
+        "recent_nights": recent_nights,
+        "top_prereq_gaps": top_prereq_gaps,
         "sentences": [s1, s2, s3],
         "privacy_note": "不含草稿、原题内容与逐分钟轨迹，仅同步正向周度节奏变化（孩子与家长所见完全一致）。",
     }
@@ -2961,7 +3008,8 @@ def parent_weekly_summary():
     with db() as conn:
         rows = conn.execute(
             """SELECT study_date, subject, duration_sec, hints_count, parked,
-                      stuck_reason, transfer_status, created_at
+                      stuck_reason, transfer_status, created_at,
+                      problem_label, topic_tag, knowledge_node_id
                FROM desk_problem_logs
                WHERE owner_user_id = ? AND study_date >= ?
                ORDER BY id DESC LIMIT 200""",

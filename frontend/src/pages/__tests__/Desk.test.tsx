@@ -759,4 +759,169 @@ describe('Desk (下一笔 iPad 副屏)', () => {
     fireEvent.click(screen.getByText('下一步 →'))
     expect(screen.getByText('再标出对应边')).toBeInTheDocument()
   })
+
+  it('Build 40: Web 支持整页自动切题地图切换与家长零监控近晚轻复盘/前置根基周报', async () => {
+    vi.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen4-max',
+      solver_configured: true,
+      solver_model: 'qwen4-max',
+      hint_model: 'qwen4-max',
+      solver_protocol: 'openai',
+    })
+    vi.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    vi.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+    })
+    const sheetSession = {
+      session_id: 'desk_web_40',
+      experiment_mode: 'B_vision' as const,
+      default_subject: '数学' as const,
+      sleep_guard_enabled: true,
+      sleep_guard_hour: 22,
+      sleep_guard_active: false,
+      pair_code: 'ZX99CV',
+      pair_code_expires_in: 600,
+      camera_connected: true,
+      camera_client: 'usb-bridge',
+      camera_last_seen_age_sec: 1,
+      has_sheet_frame: true,
+      sheet_revision: 2,
+      sheet_items: [
+        {
+          id: 'sheet_18',
+          label: '第 18 题',
+          title: '二次函数顶点最值',
+          kind: 'hard' as const,
+          est_min: 10,
+          subject: '数学' as const,
+          topic_tag: '二次函数',
+          sheet_bbox: [0.05, 0.1, 0.9, 0.45] as [number, number, number, number],
+          status: 'pending' as const,
+        },
+        {
+          id: 'sheet_19',
+          label: '第 19 题',
+          title: '相似三角形比例',
+          kind: 'base' as const,
+          est_min: 5,
+          subject: '数学' as const,
+          topic_tag: '相似',
+          sheet_bbox: [0.05, 0.5, 0.9, 0.9] as [number, number, number, number],
+          status: 'done' as const,
+        },
+      ],
+      paused: false,
+      occluded: false,
+      ended: false,
+      problem: null,
+    }
+    vi.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: sheetSession })
+    const selectSpy = vi.spyOn(api, 'selectDeskSheetProblem').mockResolvedValue({
+      ok: true,
+      problem_id: 'p_18',
+      revision: 1,
+      state: {
+        ...sheetSession,
+        problem: {
+          problem_id: 'p_18',
+          label: '第 18 题',
+          subject: '数学' as const,
+          preset: 'challenge' as const,
+          early_min: 6,
+          late_min: 14,
+          effective_late_min: 14,
+          elapsed_sec: 0,
+          has_clean_frame: true,
+          draft_frame_count: 0,
+          draft_revision: 0,
+          blueprint_status: 'solving' as const,
+          problem_extract: null,
+          hints_given: [],
+          hints_used: 0,
+          max_hints: 2,
+          misread_count: 0,
+          pending_invite: null,
+          late_reminded: false,
+        },
+      },
+    })
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <Desk />
+      </MemoryRouter>
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('打开整页题图（2 题）')).toBeInTheDocument()
+      expect(screen.getByText('本页切题：')).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByText('打开整页题图（2 题）'))
+    await waitFor(() => {
+      expect(screen.getByRole('dialog', { name: '整页自动切题地图' })).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByText('二次函数顶点最值'))
+    await waitFor(() => {
+      expect(selectSpy).toHaveBeenCalledWith(
+        'desk_web_40',
+        expect.objectContaining({ item_id: 'sheet_18', label: '第 18 题' })
+      )
+    })
+    unmount()
+
+    // 家长视角：零监控周报 + 近晚轻复盘 + 跨年级前置根基
+    mockUseAuth.mockReturnValue({
+      user: { id: 2, username: 'dad', display_name: '爸爸', role: 'parent', student_id: 1 },
+    })
+    vi.spyOn(api, 'getDeskParentWeeklySummary').mockResolvedValue({
+      period_days: 7,
+      active_days: 3,
+      total_problems: 6,
+      avg_finish_time: '21:40',
+      finish_delta_min: 15,
+      transfer_pass_rate: 0.75,
+      smart_stop_count: 2,
+      recent_nights: [
+        {
+          study_date: '2026-12-23',
+          problems_count: 2,
+          finish_time: '22:12',
+          longest_min: 11,
+          smart_stop_count: 1,
+          sleep_guard_hit: true,
+        },
+      ],
+      top_prereq_gaps: [
+        {
+          node_id: 'm8_completing_square',
+          name: '配方法',
+          grade: '初二',
+          category: 'algebra',
+          affected_topics: ['二次函数'],
+          remediation_tip: '周末花 5 分钟复习完全平方常数项补半平方。',
+        },
+      ],
+      sentences: ['本周收笔提前了 15 分钟。', '有 2 次主动止损。', '继续保持节奏。'],
+      privacy_note: '不含草稿、原题内容与逐分钟轨迹。',
+    })
+
+    render(
+      <MemoryRouter>
+        <Desk />
+      </MemoryRouter>
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('近晚轻复盘节奏')).toBeInTheDocument()
+      expect(screen.getByText(/12-23/)).toBeInTheDocument()
+      expect(screen.getByText('🌙 22:00 后')).toBeInTheDocument()
+      expect(screen.getByText(/初二·配方法/)).toBeInTheDocument()
+    })
+  })
 })

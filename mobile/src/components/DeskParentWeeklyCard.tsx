@@ -23,6 +23,7 @@ const DeskParentWeeklyCard = React.memo(function DeskParentWeeklyCard({
 
   useEffect(() => {
     if (initialSummary && refreshKey === 0) {
+      setLoadFailed(false)
       setData(initialSummary)
       return
     }
@@ -99,6 +100,56 @@ const DeskParentWeeklyCard = React.memo(function DeskParentWeeklyCard({
           </View>
         ))}
       </View>
+
+      {Array.isArray(data.recent_nights) && data.recent_nights.length > 0 && (
+        <View style={[styles.sectionBlock, isDark && styles.sectionBlockDark]}>
+          <Text style={[styles.sectionTitle, isDark && styles.sectionTitleDark]}>
+            近晚轻复盘节奏
+          </Text>
+          {data.recent_nights.slice(0, 3).map((n) => (
+            <View key={n.study_date} style={[styles.nightRow, isDark && styles.nightRowDark]}>
+              <Text style={[styles.nightDate, isDark && styles.nightDateDark]}>
+                {n.study_date.slice(5)}
+              </Text>
+              <Text style={[styles.nightMeta, isDark && styles.nightMetaDark]}>
+                {n.problems_count} 题
+                {n.finish_time ? ` · 收笔 ${n.finish_time}` : ''}
+                {n.longest_min > 0 ? ` · 最长 ${n.longest_min} 分` : ''}
+              </Text>
+              <View style={styles.nightTags}>
+                {n.smart_stop_count > 0 && (
+                  <Text style={[styles.nightTagOk, isDark && styles.nightTagOkDark]}>
+                    止损 {n.smart_stop_count}
+                  </Text>
+                )}
+                {n.sleep_guard_hit && (
+                  <Text style={[styles.nightTagWarn, isDark && styles.nightTagWarnDark]}>
+                    🌙 22:00 后
+                  </Text>
+                )}
+              </View>
+            </View>
+          ))}
+        </View>
+      )}
+
+      {Array.isArray(data.top_prereq_gaps) && data.top_prereq_gaps.length > 0 && (
+        <View style={[styles.sectionBlock, isDark && styles.sectionBlockDark]}>
+          <Text style={[styles.gapSectionTitle, isDark && styles.gapSectionTitleDark]}>
+            周末可优先补强的前置根基
+          </Text>
+          {data.top_prereq_gaps.slice(0, 2).map((g) => (
+            <View key={g.node_id} style={[styles.gapCard, isDark && styles.gapCardDark]}>
+              <Text style={[styles.gapTitle, isDark && styles.gapTitleDark]}>
+                🧩 {g.grade}·{g.name}
+              </Text>
+              <Text style={[styles.gapTip, isDark && styles.gapTipDark]}>
+                {g.remediation_tip}
+              </Text>
+            </View>
+          ))}
+        </View>
+      )}
 
       <Text style={[styles.privacyFoot, isDark && styles.privacyFootDark]}>
         🔒 {data.privacy_note}
@@ -227,4 +278,81 @@ const styles = StyleSheet.create({
   privacyFootDark: {
     color: '#7fa496',
   },
+  sectionBlock: {
+    borderTopWidth: 1,
+    borderTopColor: '#d3ebdf',
+    paddingTop: 8,
+    gap: 6,
+  },
+  sectionBlockDark: {
+    borderTopColor: '#20493e',
+  },
+  sectionTitle: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#1c5947',
+  },
+  sectionTitleDark: {
+    color: '#b7e4d1',
+  },
+  nightRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
+    backgroundColor: '#ffffff',
+    borderWidth: 1,
+    borderColor: '#dcefe5',
+    borderRadius: 8,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+  },
+  nightRowDark: {
+    backgroundColor: '#0d211d',
+    borderColor: '#1f453c',
+  },
+  nightDate: { fontSize: 11, fontWeight: '700', color: '#1c5947' },
+  nightDateDark: { color: '#9ed7be' },
+  nightMeta: { fontSize: 11, color: colors.slate700, flex: 1 },
+  nightMetaDark: { color: '#d7ece1' },
+  nightTags: { flexDirection: 'row', gap: 4 },
+  nightTagOk: {
+    fontSize: 10,
+    fontWeight: '600',
+    color: '#17664f',
+    backgroundColor: '#e3f5ec',
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  nightTagOkDark: { color: '#a7f3d0', backgroundColor: '#194238' },
+  nightTagWarn: {
+    fontSize: 10,
+    fontWeight: '600',
+    color: '#92400e',
+    backgroundColor: '#fef3c7',
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  nightTagWarnDark: { color: '#fde68a', backgroundColor: '#452c0c' },
+  gapSectionTitle: { fontSize: 12, fontWeight: '700', color: '#92400e' },
+  gapSectionTitleDark: { color: '#fde68a' },
+  gapCard: {
+    backgroundColor: '#fffbeb',
+    borderWidth: 1,
+    borderColor: '#fde68a',
+    borderRadius: 8,
+    padding: 8,
+    gap: 2,
+  },
+  gapCardDark: {
+    backgroundColor: 'rgba(120, 53, 15, 0.25)',
+    borderColor: 'rgba(245, 158, 11, 0.3)',
+  },
+  gapTitle: { fontSize: 12, fontWeight: '700', color: '#78350f' },
+  gapTitleDark: { color: '#fef3c7' },
+  gapTip: { fontSize: 11, lineHeight: 16, color: '#92400e' },
+  gapTipDark: { color: '#e5d8b2' },
 })

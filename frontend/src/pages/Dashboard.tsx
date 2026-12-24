@@ -9,6 +9,7 @@ import CuratorBlock from '../components/CuratorBlock'
 import GuardianAlerts from '../components/GuardianAlerts'
 import CoachWeekCard from '../components/CoachWeekCard'
 import WeekendCoursesCard from '../components/WeekendCoursesCard'
+import DeskParentWeeklyCard from '../components/DeskParentWeeklyCard'
 import signals from '../lib/signals'
 
 function todayStr() {
@@ -696,6 +697,9 @@ function ParentHome({ displayName, today }: { displayName: string; today: string
       <GuardianAlerts />
 
       <ParentFocusCard summary={summary} alertTitle={alertTitle} />
+
+      {/* 零监控 3 句话温和周报 + 近晚轻复盘 + 前置根基漏洞 */}
+      <DeskParentWeeklyCard theme="light" />
 
       {/* 周末课程接送安排 — 家长视角 */}
       <WeekendCoursesCard />

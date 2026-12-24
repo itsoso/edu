@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import html
 import http.client
 import json
 import logging
@@ -27,6 +28,7 @@ import os
 import secrets
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -38,6 +40,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
+from xml.sax.saxutils import escape as xml_escape
 
 from PIL import Image, ImageEnhance, ImageOps
 
@@ -298,12 +301,23 @@ class DeskFrameProcessor:
 
 
 class _LanMjpegServer:
-    """可选的局域网低延迟 MJPEG 预览服务（需携带启动时随机 token，会话暂停/结束时返回 503）."""
+    """可选的轻量局域网 MJPEG 预览与免命令行本地配置页 (/setup)."""
 
-    def __init__(self, host: str, port: int, token: str) -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        token: str,
+        status_provider: Callable[[], dict[str, Any]] | None = None,
+        pair_handler: Callable[[str], tuple[bool, str]] | None = None,
+        cameras_provider: Callable[[], list[dict[str, Any]]] | None = None,
+    ) -> None:
         self.host = host
         self.port = port
         self.token = token
+        self._status_provider = status_provider
+        self._pair_handler = pair_handler
+        self._cameras_provider = cameras_provider
         self._lock = threading.Lock()
         self._latest_jpeg: bytes | None = None
         self._revision = 0
@@ -318,6 +332,107 @@ class _LanMjpegServer:
             if active and jpeg_bytes:
                 self._revision += 1
 
+    def _render_setup_html(self) -> bytes:
+        st = self._status_provider() if self._status_provider else {}
+        tok_esc = html.escape(self.token, quote=True)
+        dev_name = html.escape(str(st.get("device_name") or "书桌俯拍摄像头"))
+        src = html.escape(str(st.get("source") or ""))
+        srv = html.escape(str(st.get("server") or ""))
+        sess = html.escape(str(st.get("session_id") or "待机（等待观测台开题）"))
+        connected_label = "已连接伴学会话" if st.get("connected") else "待机中"
+        trusted_label = "已绑定固定机位" if st.get("has_trusted_device") else "尚未绑定"
+        page = f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>下一笔 · 摄像头本地配置台</title>
+<style>
+body{{margin:0;padding:24px;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;background:#0c1f1b;color:#f3f5ec}}
+.card{{max-width:560px;margin:0 auto;background:#122d27;border:1px solid #265247;border-radius:20px;padding:22px}}
+h1{{margin:0 0 6px;font-size:20px}}
+.sub{{color:#8fb8a6;font-size:13px;margin:0 0 16px}}
+.meta{{display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:12px;margin-bottom:16px}}
+.pill{{background:#0d211d;border:1px solid #1f453c;border-radius:12px;padding:8px 10px}}
+.pill b{{display:block;color:#a8cab9;font-weight:600;margin-bottom:2px}}
+.row{{display:flex;gap:8px;margin-top:8px}}
+input{{flex:1;min-height:42px;border-radius:12px;border:1px solid #2d5d51;background:#0b1c18;color:#f3f5ec;padding:0 12px;font-size:16px;letter-spacing:3px;text-transform:uppercase}}
+button{{min-height:42px;border:0;border-radius:12px;background:#daf1ce;color:#11392e;font-weight:700;padding:0 16px;cursor:pointer}}
+button.sec{{background:#194238;color:#d6f0e1;border:1px solid #2d5d51}}
+.msg{{margin-top:10px;font-size:13px;color:#a7f3d0;min-height:20px}}
+pre{{background:#081613;border-radius:12px;padding:10px;font-size:12px;overflow:auto;color:#cde8da}}
+img{{width:100%;max-height:260px;object-fit:contain;border-radius:12px;background:#000;margin-top:12px}}
+</style></head><body><div class="card">
+<h1>📷 下一笔 · 摄像头本地配置台</h1>
+<p class="sub">免命令行输入 6 位配对码即可绑定书桌机位；绑定后每晚自动静默上线。</p>
+<div class="meta">
+  <div class="pill"><b>运行状态</b><span id="st-conn">{connected_label}</span></div>
+  <div class="pill"><b>机位绑定</b><span id="st-trust">{trusted_label}</span></div>
+  <div class="pill"><b>机位名称</b>{dev_name}</div>
+  <div class="pill"><b>当前会话</b><span id="st-sess">{sess}</span></div>
+  <div class="pill"><b>采集源</b>{src}</div>
+  <div class="pill"><b>后端地址</b>{srv}</div>
+</div>
+<form id="pair-form" class="row">
+  <input id="code" maxlength="10" placeholder="6位配对码" autocomplete="off" />
+  <button type="submit">立即绑定配对</button>
+</form>
+<div class="row">
+  <button type="button" class="sec" id="btn-cams">探测本机 USB 摄像头</button>
+  <button type="button" class="sec" id="btn-refresh">刷新状态</button>
+</div>
+<div class="msg" id="msg"></div>
+<pre id="cams" hidden></pre>
+<img id="preview" alt="实时画面预览" src="/frame.jpg?token={tok_esc}" onerror="this.hidden=true" />
+</div>
+<script>
+const tok = {json.dumps(self.token)};
+const msg = document.getElementById('msg');
+async function refresh() {{
+  try {{
+    const r = await fetch('/status.json?token=' + encodeURIComponent(tok));
+    if (!r.ok) return;
+    const d = await r.json();
+    document.getElementById('st-conn').textContent = d.connected ? '已连接伴学会话' : '待机中';
+    document.getElementById('st-trust').textContent = d.has_trusted_device ? '已绑定固定机位' : '尚未绑定';
+    document.getElementById('st-sess').textContent = d.session_id || '待机（等待观测台开题）';
+    const img = document.getElementById('preview');
+    if (d.live_active) {{ img.hidden = false; img.src = '/frame.jpg?token=' + encodeURIComponent(tok) + '&t=' + Date.now(); }}
+  }} catch (e) {{}}
+}}
+document.getElementById('pair-form').addEventListener('submit', async (e) => {{
+  e.preventDefault();
+  const code = document.getElementById('code').value.trim();
+  if (!code) {{ msg.textContent = '请输入 6 位配对码'; return; }}
+  msg.textContent = '正在配对…';
+  try {{
+    const r = await fetch('/setup/pair?token=' + encodeURIComponent(tok), {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ code }}),
+    }});
+    const d = await r.json();
+    msg.textContent = d.ok ? ('✓ ' + (d.message || '配对成功')) : ('✗ ' + (d.error || '配对失败'));
+    refresh();
+  }} catch (err) {{
+    msg.textContent = '请求失败，请确认桥接服务仍在运行';
+  }}
+}});
+document.getElementById('btn-cams').addEventListener('click', async () => {{
+  const pre = document.getElementById('cams');
+  pre.hidden = false;
+  pre.textContent = '探测中…';
+  try {{
+    const r = await fetch('/cameras.json?token=' + encodeURIComponent(tok));
+    const list = await r.json();
+    pre.textContent = list.length ? JSON.stringify(list, null, 2) : '未检测到 USB 摄像头';
+  }} catch (e) {{
+    pre.textContent = '探测失败';
+  }}
+}});
+document.getElementById('btn-refresh').addEventListener('click', refresh);
+setInterval(refresh, 4000);
+</script></body></html>"""
+        return page.encode("utf-8")
+
     def start(self) -> None:
         parent = self
 
@@ -325,13 +440,46 @@ class _LanMjpegServer:
             def log_message(self, fmt: str, *args: Any) -> None:
                 return
 
-            def do_GET(self) -> None:  # noqa: N802
-                parsed = urllib.parse.urlparse(self.path)
+            def _check_auth(self, parsed: urllib.parse.ParseResult) -> bool:
                 qs = urllib.parse.parse_qs(parsed.query)
                 got_tok = (qs.get("token") or [""])[0]
                 if not got_tok or not secrets.compare_digest(got_tok, parent.token):
                     self.send_response(401)
                     self.end_headers()
+                    return False
+                return True
+
+            def _send_json(self, code: int, obj: Any) -> None:
+                body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlparse(self.path)
+                if not self._check_auth(parsed):
+                    return
+                if parsed.path == "/setup":
+                    body = parent._render_setup_html()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if parsed.path == "/status.json":
+                    st = parent._status_provider() if parent._status_provider else {}
+                    with parent._lock:
+                        live_active = parent._active
+                    self._send_json(200, {**st, "live_active": live_active})
+                    return
+                if parsed.path == "/cameras.json":
+                    cams = parent._cameras_provider() if parent._cameras_provider else []
+                    self._send_json(200, cams)
                     return
                 if parsed.path == "/frame.jpg":
                     with parent._lock:
@@ -372,6 +520,36 @@ class _LanMjpegServer:
                             time.sleep(0.1)
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         pass
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlparse(self.path)
+                if not self._check_auth(parsed):
+                    return
+                if parsed.path == "/setup/pair":
+                    if not parent._pair_handler:
+                        self._send_json(400, {"ok": False, "error": "pair_handler_not_configured"})
+                        return
+                    length = int(self.headers.get("Content-Length") or "0")
+                    if length <= 0 or length > 4096:
+                        self._send_json(400, {"ok": False, "error": "invalid_payload_size"})
+                        return
+                    try:
+                        payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError):
+                        self._send_json(400, {"ok": False, "error": "invalid_json"})
+                        return
+                    code = str(payload.get("code") or "").strip().upper()
+                    if not code:
+                        self._send_json(400, {"ok": False, "error": "配对码不能为空"})
+                        return
+                    ok, msg = parent._pair_handler(code)
+                    if ok:
+                        self._send_json(200, {"ok": True, "message": msg})
+                    else:
+                        self._send_json(400, {"ok": False, "error": msg})
                     return
                 self.send_response(404)
                 self.end_headers()
@@ -871,6 +1049,114 @@ def _read_pil_frame(cap: Any) -> Image.Image | None:
     return Image.fromarray(rgb)
 
 
+LAUNCHD_LABEL = "life.executor.edu.desk-cam-bridge"
+
+
+def _launchd_plist_path() -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+
+
+def build_launchd_plist_xml(python_bin: str, script_path: str, args: argparse.Namespace) -> str:
+    """生成 macOS LaunchAgent plist XML（绝不写入一次性 --code）."""
+    lan_port = int(args.lan_port) if int(args.lan_port or 0) > 0 else 8765
+    prog_args = [
+        str(python_bin),
+        str(script_path),
+        "--server",
+        str(args.server),
+        "--source",
+        str(args.source),
+        "--device-name",
+        str(args.device_name),
+        "--state",
+        str(Path(args.state).expanduser()),
+        "--live-fps",
+        str(args.live_fps),
+        "--lan-host",
+        str(args.lan_host),
+        "--lan-port",
+        str(lan_port),
+    ]
+    if getattr(args, "lan_only_live", False):
+        prog_args.append("--lan-only-live")
+    args_xml = "\n".join(f"    <string>{xml_escape(a)}</string>" for a in prog_args)
+    log_path = str(Path.home() / "Library" / "Logs" / "edu-desk-cam-bridge.log")
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{xml_escape(LAUNCHD_LABEL)}</string>
+  <key>ProgramArguments</key>
+  <array>
+{args_xml}
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{xml_escape(log_path)}</string>
+  <key>StandardErrorPath</key>
+  <string>{xml_escape(log_path)}</string>
+</dict>
+</plist>
+"""
+
+
+def install_launchd_agent(args: argparse.Namespace) -> int:
+    if sys.platform != "darwin":
+        print("--install-launchd 仅支持 macOS。")
+        return 1
+    plist_path = _launchd_plist_path()
+    plist_path.parent.mkdir(parents=True, exist_ok=True)
+    log_dir = Path.home() / "Library" / "Logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    xml = build_launchd_plist_xml(sys.executable, str(Path(__file__).resolve()), args)
+    plist_path.write_text(xml, encoding="utf-8")
+    uid = os.getuid()
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(plist_path)], check=False, capture_output=True)
+    res = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], capture_output=True, text=True)
+    if res.returncode != 0:
+        print(f"LaunchAgent 注册失败: {res.stderr.strip() or res.stdout.strip()}", file=sys.stderr)
+        return 1
+    print(f"已安装并启动开机自启服务: {plist_path}")
+    print("日志查看: tail -f ~/Library/Logs/edu-desk-cam-bridge.log")
+    return 0
+
+
+def uninstall_launchd_agent() -> int:
+    if sys.platform != "darwin":
+        print("--uninstall-launchd 仅支持 macOS。")
+        return 1
+    plist_path = _launchd_plist_path()
+    uid = os.getuid()
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(plist_path)], check=False, capture_output=True)
+    if plist_path.exists():
+        plist_path.unlink()
+    print(f"已卸载服务: {LAUNCHD_LABEL}")
+    return 0
+
+
+def status_launchd_agent() -> int:
+    if sys.platform != "darwin":
+        print("--status-launchd 仅支持 macOS。")
+        return 1
+    plist_path = _launchd_plist_path()
+    uid = os.getuid()
+    res = subprocess.run(
+        ["launchctl", "print", f"gui/{uid}/{LAUNCHD_LABEL}"],
+        capture_output=True,
+        text=True,
+    )
+    print(f"plist: {plist_path} ({'存在' if plist_path.exists() else '不存在'})")
+    if res.returncode == 0:
+        print(f"服务状态: 运行中/已加载 ({LAUNCHD_LABEL})")
+        return 0
+    print(f"服务状态: 未加载 ({LAUNCHD_LABEL})")
+    return 1
+
+
 def run_bridge_loop(args: argparse.Namespace) -> int:
     stop_flag = False
 
@@ -881,6 +1167,7 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGTERM, _on_signal)
 
+    client_lock = threading.Lock()
     client = DeskCameraBridgeClient(
         server_url=args.server,
         device_name=args.device_name,
@@ -892,7 +1179,35 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
     lan_advertised_url: str | None = None
     if args.lan_port > 0:
         tok = secrets.token_urlsafe(12)
-        lan_srv = _LanMjpegServer(args.lan_host, args.lan_port, tok)
+
+        def _status_provider() -> dict[str, Any]:
+            with client_lock:
+                return {
+                    "connected": bool(client.session_id),
+                    "device_name": client.device_name,
+                    "source": str(args.source),
+                    "server": str(args.server),
+                    "session_id": client.session_id or "",
+                    "paused": bool(client.paused),
+                    "has_trusted_device": bool(client.device_token),
+                }
+
+        def _pair_handler(code: str) -> tuple[bool, str]:
+            with client_lock:
+                ok = client.pair_with_code(code, remember_device=True)
+                if ok:
+                    client.send_telemetry(lan_preview_url=lan_advertised_url)
+                    return True, f"已绑定并接入会话 {client.session_id}"
+                return False, "配对码无效或已过期，请在观测台重新查看 6 位配对码。"
+
+        lan_srv = _LanMjpegServer(
+            args.lan_host,
+            args.lan_port,
+            tok,
+            status_provider=_status_provider,
+            pair_handler=_pair_handler,
+            cameras_provider=list_usb_cameras,
+        )
         lan_srv.start()
         pub_ip = _detect_lan_ipv4() if args.lan_host == "0.0.0.0" else args.lan_host
         if pub_ip and not pub_ip.startswith("127."):
@@ -903,15 +1218,23 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
             args.lan_port,
             tok,
         )
+        logger.info(
+            "本地免命令行配置台已就绪: http://127.0.0.1:%d/setup?token=%s",
+            args.lan_port,
+            tok,
+        )
 
     if args.code:
-        if not client.pair_with_code(args.code, remember_device=True):
+        with client_lock:
+            paired_ok = client.pair_with_code(args.code, remember_device=True)
+        if not paired_ok:
             logger.error("配对码无效或已过期，请在手机观测台重新查看 6 位配对码。")
             if lan_srv:
                 lan_srv.stop()
             return 1
         logger.info("配对成功，已绑定固定书桌机位 (%s)", client.state_path)
-        client.send_telemetry(lan_preview_url=lan_advertised_url)
+        with client_lock:
+            client.send_telemetry(lan_preview_url=lan_advertised_url)
 
     grabber: LatestFrameGrabber | None = None
     live_interval = 1.0 / max(0.5, min(3.0, float(args.live_fps)))
@@ -925,18 +1248,29 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
 
     try:
         while not stop_flag:
-            if not client.session_id:
+            with client_lock:
+                has_sess = bool(client.session_id)
+                has_dev_tok = bool(client.device_token)
+            if not has_sess:
                 if lan_srv:
                     lan_srv.set_frame(None, active=False)
                 if grabber is not None:
                     grabber.stop()
                     grabber = None
-                if not client.device_token:
+                if not has_dev_tok:
+                    if lan_srv:
+                        logger.info("尚未绑定设备，可在本地配置台 /setup 输入 6 位配对码（按 Ctrl+C 退出）。")
+                        time.sleep(2.0)
+                        continue
                     logger.error("尚未绑定设备，请使用 --code <6位配对码> 完成首次配对。")
                     return 1
-                if client.auto_connect():
-                    logger.info("检测到观测台已开启伴学会话 %s，自动唤醒摄像头！", client.session_id)
-                    client.send_telemetry(lan_preview_url=lan_advertised_url)
+                with client_lock:
+                    connected = client.auto_connect()
+                    sid = client.session_id
+                    if connected:
+                        client.send_telemetry(lan_preview_url=lan_advertised_url)
+                if connected:
+                    logger.info("检测到观测台已开启伴学会话 %s，自动唤醒摄像头！", sid)
                     last_telemetry_ts = time.monotonic()
                 else:
                     time.sleep(3.0)
@@ -1082,12 +1416,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="探测本机可用 USB 摄像头索引与分辨率并退出",
     )
+    p.add_argument(
+        "--install-launchd",
+        action="store_true",
+        help="安装并启动 macOS LaunchAgent 开机自启守护服务（搭配本地 /setup 免命令行配置台）",
+    )
+    p.add_argument(
+        "--uninstall-launchd",
+        action="store_true",
+        help="停止并卸载 macOS LaunchAgent 守护服务",
+    )
+    p.add_argument(
+        "--status-launchd",
+        action="store_true",
+        help="查看 macOS LaunchAgent 守护服务状态",
+    )
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s %(message)s")
     args = build_arg_parser().parse_args(argv)
+    if args.install_launchd:
+        return install_launchd_agent(args)
+    if args.uninstall_launchd:
+        return uninstall_launchd_agent()
+    if args.status_launchd:
+        return status_launchd_agent()
     if args.list_cameras:
         cams = list_usb_cameras()
         if not cams:

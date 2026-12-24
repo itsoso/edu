@@ -2476,6 +2476,15 @@ export type DeskWeekendDrillResponse = {
   drills: DeskWeekendDrillItem[]
 }
 
+export type DeskParentNightItem = {
+  study_date: string
+  problems_count: number
+  finish_time: string | null
+  longest_min: number
+  smart_stop_count: number
+  sleep_guard_hit: boolean
+}
+
 export type DeskParentWeeklySummary = {
   period_days: number
   active_days: number
@@ -2484,6 +2493,8 @@ export type DeskParentWeeklySummary = {
   finish_delta_min: number | null
   transfer_pass_rate: number | null
   smart_stop_count: number
+  recent_nights?: DeskParentNightItem[]
+  top_prereq_gaps?: Array<Omit<DeskPrereqGap, 'impact_score'> & { impact_score?: number }>
   sentences: string[]
   privacy_note: string
 }
