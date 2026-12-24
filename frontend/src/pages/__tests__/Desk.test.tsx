@@ -382,7 +382,7 @@ describe('Desk (下一笔 iPad 副屏)', () => {
 
     await waitFor(() => {
       expect(screen.getByText('🔭 看一眼取景')).toBeInTheDocument()
-      expect(screen.getByAltText('头顶 iPhone 实时取景校准')).toBeInTheDocument()
+      expect(screen.getByAltText('摄像头实时取景校准')).toBeInTheDocument()
     })
 
     fireEvent.click(screen.getByText('🔭 看一眼取景'))
@@ -393,6 +393,118 @@ describe('Desk (下一笔 iPad 副屏)', () => {
     fireEvent.click(screen.getByText('1.5×'))
     await waitFor(() => {
       expect(settingsSpy).toHaveBeenCalledWith('desk_calib', { zoom: 1.5, trigger_preview: true })
+    })
+  })
+
+  it('Build 37: Web 观测台支持科学学科切换、USB/RTSP 接入指引、一键重试识题与不剧透核对解答', async () => {
+    vi.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen4-max',
+      solver_configured: true,
+      solver_model: 'qwen4-max',
+      hint_model: 'qwen4-max',
+      solver_protocol: 'openai',
+    })
+    vi.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    vi.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+    })
+
+    const waitingSess = {
+      session_id: 'desk_web_37',
+      experiment_mode: 'B_vision' as const,
+      default_subject: '科学' as const,
+      sleep_guard_enabled: true,
+      sleep_guard_hour: 22,
+      sleep_guard_active: false,
+      pair_code: 'HK89PQ',
+      pair_code_expires_in: 600,
+      camera_connected: false,
+      camera_client: '',
+      paused: false,
+      occluded: false,
+      ended: false,
+      problem: null,
+    }
+    const failedSciProb = {
+      problem_id: 'p_sci_37',
+      label: '科学第 28 题',
+      subject: '科学' as const,
+      preset: 'standard' as const,
+      early_min: 4,
+      late_min: 10,
+      effective_late_min: 10,
+      elapsed_sec: 45,
+      has_clean_frame: true,
+      draft_frame_count: 1,
+      draft_revision: 1,
+      blueprint_status: 'failed' as const,
+      problem_extract: null,
+      hints_given: [],
+      hints_used: 0,
+      max_hints: 2,
+      misread_count: 0,
+      pending_invite: null,
+      late_reminded: false,
+    }
+
+    vi.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: waitingSess })
+    const startSpy = vi.spyOn(api, 'startDeskProblem').mockResolvedValue({
+      ...waitingSess,
+      problem: failedSciProb,
+    })
+    const retrySpy = vi.spyOn(api, 'retryDeskPresolve').mockResolvedValue({
+      ok: true,
+      state: {
+        ...waitingSess,
+        problem: { ...failedSciProb, blueprint_status: 'extracting' },
+      },
+    })
+    const verifySpy = vi.spyOn(api, 'verifyDeskSolution').mockResolvedValue({
+      verdict: 'minor_slip',
+      feedback: '单位换算里 cm³ 到 m³ 少除了 10^6，复核一下第 2 行吧。',
+      first_issue_line: '第 2 行单位换算',
+      ts: 123456,
+    })
+    vi.spyOn(api, 'getDeskSession').mockResolvedValue({
+      ...waitingSess,
+      problem: { ...failedSciProb, blueprint_status: 'ready' },
+    })
+
+    render(
+      <MemoryRouter>
+        <Desk />
+      </MemoryRouter>
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('🔌 USB/RTSP 摄像头')).toBeInTheDocument()
+    })
+    fireEvent.click(screen.getByText('🔌 USB/RTSP 摄像头'))
+    expect(screen.getByText(/desk_cam_bridge\.py/)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByText('🔬 科学'))
+    fireEvent.click(screen.getByText('开始这一题'))
+    await waitFor(() => {
+      expect(startSpy).toHaveBeenCalledWith(
+        'desk_web_37',
+        expect.objectContaining({ subject: '科学' })
+      )
+      expect(screen.getByText('🔄 重试识题')).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByText('🔄 重试识题'))
+    await waitFor(() => {
+      expect(retrySpy).toHaveBeenCalledWith('desk_web_37')
+    })
+
+    fireEvent.click(screen.getByText('✓ 核对解答'))
+    await waitFor(() => {
+      expect(verifySpy).toHaveBeenCalledWith('desk_web_37')
+      expect(screen.getByText(/第 2 行单位换算/)).toBeInTheDocument()
     })
   })
 })

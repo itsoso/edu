@@ -8,6 +8,7 @@ import DeskPhoneThumbBar from '../src/components/DeskPhoneThumbBar'
 import DeskHistorySection from '../src/components/DeskHistorySection'
 import DeskFinishSummaryCard from '../src/components/DeskFinishSummaryCard'
 import DeskLiveStatusStrip from '../src/components/DeskLiveStatusStrip'
+import DeskSheetMapModal from '../src/components/DeskSheetMapModal'
 import { parseVoiceCommand } from '../src/lib/deskVoice'
 import {
   clearDeskDeviceRole,
@@ -601,6 +602,56 @@ describe('Build 32 双角色持久化、实时画面窗与硬件摄像头桥接�
       findPressableWithText(tree.root, '点此重试').props.onPress()
     })
     expect(onRetry).toHaveBeenCalledTimes(1)
+    act(() => tree.unmount())
+  })
+
+  it('Build 37: DeskSheetMapModal 手动点选支持实时预览框与三档尺寸速调后再裁剪', () => {
+    const onCustom = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskSheetMapModal
+          visible
+          imageSource={{ uri: 'https://edu.executor.life/sheet.jpg' }}
+          items={[]}
+          onClose={jest.fn()}
+          onSelectItem={jest.fn()}
+          onSelectCustomBox={onCustom}
+        />
+      )
+    })
+
+    const img = tree.root.findByType(require('react-native').Image)
+    const stage = tree.root.find(
+      (n) => typeof n.props?.onLayout === 'function' && typeof n.props?.onPress === 'function'
+    )
+    act(() => {
+      stage.props.onLayout({ nativeEvent: { layout: { width: 400, height: 600 } } })
+      img.props.onLoad({ nativeEvent: { source: { width: 1200, height: 1800 } } })
+    })
+
+    act(() => {
+      findPressableWithText(tree.root, '点选遗漏题').props.onPress()
+    })
+    act(() => {
+      stage.props.onPress({ nativeEvent: { locationX: 200, locationY: 300 } })
+    })
+
+    // 首次点击后不会盲目直接裁剪，而是先展示三档确认栏
+    expect(onCustom).not.toHaveBeenCalled()
+    expect(findByText(tree.root, '大题含图').length).toBeGreaterThan(0)
+
+    act(() => {
+      findPressableWithText(tree.root, '大题含图').props.onPress()
+    })
+    act(() => {
+      findPressableWithText(tree.root, '确认裁出这题').props.onPress()
+    })
+    expect(onCustom).toHaveBeenCalledTimes(1)
+    const [x1, y1, x2, y2] = onCustom.mock.calls[0][0] as [number, number, number, number]
+    expect(x2 - x1).toBeGreaterThanOrEqual(0.8)
+    expect(y2 - y1).toBeGreaterThanOrEqual(0.45)
+
     act(() => tree.unmount())
   })
 })

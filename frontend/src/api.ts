@@ -995,7 +995,7 @@ export const api = {
       method: 'POST',
     }),
 
-  // 下一笔 (Desk Copilot · 初三数学双屏陪练)
+  // 下一笔 (Desk Copilot · 初三数学与科学双屏陪练)
   getDeskConfig: () => request<DeskConfig>('/desk/config'),
   getActiveDeskSession: () =>
     request<{ session: DeskSessionState | null }>('/desk/sessions/active'),
@@ -1003,6 +1003,7 @@ export const api = {
     experiment_mode?: 'A_timer' | 'B_vision'
     sleep_guard_enabled?: boolean
     sleep_guard_hour?: number
+    default_subject?: DeskSubject
   }) =>
     request<DeskSessionState>('/desk/sessions', {
       method: 'POST',
@@ -1010,15 +1011,20 @@ export const api = {
     }),
   getDeskSession: (sessionId: string) =>
     request<DeskSessionState>(`/desk/sessions/${sessionId}`),
+  getDeskLiveFrameMeta: (sessionId: string) =>
+    request<DeskLiveFrameMeta>(`/desk/sessions/${sessionId}/live-frame?meta=1`),
   sendDeskCameraCommand: (
     sessionId: string,
-    action: 'capture_clean' | 'capture_draft' | 'capture_preview'
+    action: 'capture_clean' | 'capture_draft' | 'capture_preview' | 'capture_sheet',
+    opts?: { cropRegion?: { x1: number; y1: number; x2: number; y2: number } }
   ) =>
     request<{ ok: boolean; command: DeskCameraCommand }>(
       `/desk/sessions/${sessionId}/camera-command`,
       {
         method: 'POST',
-        body: JSON.stringify({ action }),
+        body: JSON.stringify(
+          opts?.cropRegion ? { action, crop_region: opts.cropRegion } : { action }
+        ),
       }
     ),
   updateDeskCameraSettings: (
@@ -1044,11 +1050,25 @@ export const api = {
       preset?: 'standard' | 'challenge'
       early_min?: number
       late_min?: number
+      subject?: DeskSubject
     }
   ) =>
     request<DeskSessionState>(`/desk/sessions/${sessionId}/problem`, {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  retryDeskPresolve: (sessionId: string) =>
+    request<{ ok: boolean; state: DeskSessionState }>(
+      `/desk/sessions/${sessionId}/retry-presolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    ),
+  verifyDeskSolution: (sessionId: string, payload?: { draft_image_b64?: string }) =>
+    request<DeskVerificationResult>(`/desk/sessions/${sessionId}/verify-solution`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
     }),
   pauseDeskSession: (sessionId: string, paused: boolean) =>
     request<DeskSessionState>(`/desk/sessions/${sessionId}/pause`, {
@@ -1460,6 +1480,34 @@ export type NextAction = {
 }
 
 // ---------- Desk Copilot (下一笔) types ----------
+export type DeskSubject = '数学' | '科学'
+export type DeskCameraExposure = 'anti_glare' | 'standard' | 'bright'
+
+export type DeskCameraTelemetry = {
+  battery_pct: number | null
+  charging: boolean
+  thermal: 'nominal' | 'fair' | 'serious' | 'critical' | string
+  lan_preview_url?: string | null
+  updated_at?: number
+}
+
+export type DeskLiveFrameMeta = {
+  has_live_frame: boolean
+  live_revision: number
+  live_view: boolean
+  camera_connected: boolean
+  paused: boolean
+  ended: boolean
+}
+
+export type DeskVerificationResult = {
+  verdict: 'correct' | 'minor_slip' | 'needs_rethink' | 'incomplete' | 'unclear'
+  feedback: string
+  first_issue_line?: string
+  draft_region?: DeskRegion | null
+  ts: number
+}
+
 export type DeskConfig = {
   vision_configured: boolean
   vision_model: string
@@ -1467,6 +1515,8 @@ export type DeskConfig = {
   solver_model: string
   hint_model: string
   solver_protocol: string
+  solver_fallback_configured?: boolean
+  solver_fallback_model?: string
 }
 
 export type DeskRegion = {
@@ -1503,6 +1553,7 @@ export type DeskProblemExtract = {
 export type DeskProblemState = {
   problem_id: string
   label: string
+  subject?: DeskSubject
   preset: 'standard' | 'challenge'
   early_min: number
   late_min: number
@@ -1520,12 +1571,13 @@ export type DeskProblemState = {
   max_hints: number
   misread_count: number
   pending_invite: DeskPendingInvite | null
+  last_verification?: DeskVerificationResult | null
   late_reminded: boolean
 }
 
 export type DeskCameraCommand = {
   id: string
-  action: 'capture_clean' | 'capture_draft' | 'capture_preview'
+  action: 'capture_clean' | 'capture_draft' | 'capture_preview' | 'capture_sheet'
   ts: number
 }
 
@@ -1533,11 +1585,14 @@ export type DeskCameraSettings = {
   zoom: 1 | 1.5 | 2
   rotation: 0 | 90 | 180 | 270
   dim_screen: boolean
+  exposure?: DeskCameraExposure
+  live_view?: boolean
 }
 
 export type DeskSessionState = {
   session_id: string
   experiment_mode: 'A_timer' | 'B_vision'
+  default_subject?: DeskSubject
   sleep_guard_enabled: boolean
   sleep_guard_hour: number
   sleep_guard_active: boolean
@@ -1547,8 +1602,11 @@ export type DeskSessionState = {
   camera_client: string
   camera_last_seen_age_sec?: number | null
   camera_settings?: DeskCameraSettings
+  camera_telemetry?: DeskCameraTelemetry | null
   has_preview_frame?: boolean
   preview_revision?: number
+  has_live_frame?: boolean
+  live_revision?: number
   pending_camera_cmd?: DeskCameraCommand | null
   paused: boolean
   occluded: boolean

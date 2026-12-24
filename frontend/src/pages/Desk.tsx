@@ -2,17 +2,34 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   api,
+  DeskCameraExposure,
+  DeskCameraSettings,
   DeskConfig,
   DeskExperimentStats,
   DeskHintResponse,
   DeskLogItem,
   DeskSessionState,
+  DeskSubject,
+  DeskVerificationResult,
 } from '../api'
 import { useAuth } from '../auth'
+import DeskWebLiveView, { WebCropBox } from '../components/DeskWebLiveView'
 import MathText from '../components/MathText'
 import QrCodeSvg from '../components/QrCodeSvg'
 
 type FocusBox = { x1: number; y1: number; x2: number; y2: number }
+
+const WEB_EXPOSURE_LABELS: Record<DeskCameraExposure, string> = {
+  anti_glare: '🌑 抗反光',
+  standard: '☀️ 标准',
+  bright: '🔆 提亮',
+}
+
+function nextWebExposure(cur?: DeskCameraExposure): DeskCameraExposure {
+  if (cur === 'anti_glare') return 'bright'
+  if (cur === 'bright') return 'standard'
+  return 'anti_glare'
+}
 
 function formatDuration(sec: number): string {
   const s = Math.max(0, Math.floor(sec))
@@ -41,6 +58,7 @@ export default function Desk() {
 
   // 开题表单状态
   const [experimentMode, setExperimentMode] = useState<'A_timer' | 'B_vision'>('A_timer')
+  const [subject, setSubject] = useState<DeskSubject>('数学')
   const [sleepGuard, setSleepGuard] = useState(true)
   const [problemLabel, setProblemLabel] = useState('')
   const [preset, setPreset] = useState<'standard' | 'challenge'>('standard')
@@ -50,8 +68,14 @@ export default function Desk() {
   const [localElapsed, setLocalElapsed] = useState(0)
   const [activeHint, setActiveHint] = useState<DeskHintResponse | null>(null)
   const [hintLoading, setHintLoading] = useState(false)
+  const [verifyLoading, setVerifyLoading] = useState(false)
+  const [activeVerification, setActiveVerification] = useState<DeskVerificationResult | null>(null)
+  const [dismissedVerifyTs, setDismissedVerifyTs] = useState<number | null>(null)
+  const [retryPresolveBusy, setRetryPresolveBusy] = useState(false)
   const [showCleanOverlay, setShowCleanOverlay] = useState(false)
   const [showExtractPreview, setShowExtractPreview] = useState(false)
+  const [showHwGuide, setShowHwGuide] = useState(false)
+  const [copiedHwCmd, setCopiedHwCmd] = useState(false)
 
   // “看错了”局部框选纠偏 & 笔迹澄清回复
   const [showCorrection, setShowCorrection] = useState(false)
@@ -283,6 +307,24 @@ export default function Desk() {
     return `${window.location.origin}/desk/camera?code=${session.pair_code}`
   }, [session?.pair_code])
 
+  const hwBridgeCmd = useMemo(() => {
+    const origin =
+      typeof window !== 'undefined' ? window.location.origin : 'https://edu.executor.life'
+    const code = session?.pair_code || '<6位配对码>'
+    const sq = (v: string) => `'${v.replace(/'/g, "'\\''")}'`
+    return `python3 backend/desk_cam_bridge.py --server ${sq(origin)} --source usb:0 --code ${sq(code)} --lan-host 0.0.0.0 --lan-port 8765`
+  }, [session?.pair_code])
+
+  const handleCopyHwCmd = async () => {
+    try {
+      await navigator.clipboard.writeText(hwBridgeCmd)
+      setCopiedHwCmd(true)
+      window.setTimeout(() => setCopiedHwCmd(false), 2000)
+    } catch {
+      /* ignore */
+    }
+  }
+
   const handleOpenSession = async () => {
     setError(null)
     try {
@@ -290,9 +332,11 @@ export default function Desk() {
         experiment_mode: experimentMode,
         sleep_guard_enabled: sleepGuard,
         sleep_guard_hour: 22,
+        default_subject: subject,
       })
       setSession(st)
       setActiveHint(null)
+      setActiveVerification(null)
       setShowCleanOverlay(false)
       setShowCorrection(false)
     } catch (e: any) {
@@ -307,10 +351,11 @@ export default function Desk() {
       await api.endDeskSession(session.session_id)
       setSession(null)
       setActiveHint(null)
+      setActiveVerification(null)
       setShowCleanOverlay(false)
       setShowExtractPreview(false)
       setShowCorrection(false)
-      setStatusNotice('今晚伴学已结束，内存图片已清空，iPhone 相机将自动停止')
+      setStatusNotice('今晚伴学已结束，内存图片已清空，摄像头将自动停止')
       window.setTimeout(() => setStatusNotice(null), 4000)
     } catch (e: any) {
       setError(e?.message || '结束会话失败')
@@ -326,15 +371,18 @@ export default function Desk() {
           experiment_mode: experimentMode,
           sleep_guard_enabled: sleepGuard,
           sleep_guard_hour: 22,
+          default_subject: subject,
         })
       }
       const st = await api.startDeskProblem(current.session_id, {
         label: problemLabel.trim() || undefined,
         preset,
+        subject,
       })
       setSession(st)
       setProblemLabel('')
       setActiveHint(null)
+      setActiveVerification(null)
       setShowCleanOverlay(false)
       setShowExtractPreview(false)
       setShowCorrection(false)
@@ -344,25 +392,48 @@ export default function Desk() {
       setSubQuestionFocus('')
       setShowParkModal(false)
       reqSeqRef.current = 0
+      if (
+        !st.problem?.has_clean_frame &&
+        st.camera_connected &&
+        !st.paused &&
+        (st.camera_last_seen_age_sec ?? 0) <= 45
+      ) {
+        void api
+          .sendDeskCameraCommand(st.session_id, 'capture_clean')
+          .then(() => {
+            setStatusNotice('已开题，正自动让摄像头定格原题（请移开手约 2 秒）…')
+            window.setTimeout(() => setStatusNotice(null), 3200)
+          })
+          .catch(() => {
+            /* 自动定格失败时不展示假成功提示，用户可随时点远程拍原题 */
+          })
+      }
     } catch (e: any) {
       setError(e?.message || '开题失败')
     }
   }
 
   const handleRemoteCameraCapture = async (
-    action: 'capture_clean' | 'capture_draft' | 'capture_preview'
+    action: 'capture_clean' | 'capture_draft' | 'capture_preview',
+    cropRegion?: WebCropBox
   ) => {
     if (!session?.session_id || remoteShutterBusy) return
     setError(null)
     setRemoteShutterBusy(true)
     try {
-      await api.sendDeskCameraCommand(session.session_id, action)
+      if (cropRegion) {
+        await api.sendDeskCameraCommand(session.session_id, action, { cropRegion })
+      } else {
+        await api.sendDeskCameraCommand(session.session_id, action)
+      }
       setStatusNotice(
         action === 'capture_clean'
-          ? '已通知头顶 iPhone 拍摄干净原题，请移开手保持纸面静止约 2 秒…'
+          ? cropRegion
+            ? '✂️ 已通知摄像头高分抓拍并裁出框中单题，请移开手静止约 2 秒…'
+            : '已通知摄像头拍摄干净原题，请移开手保持纸面静止约 2 秒…'
           : action === 'capture_preview'
-            ? '正在让头顶 iPhone 回传一张取景预览（约 2 秒）…'
-            : '已通知头顶 iPhone 同步最新草稿…'
+            ? '正在让摄像头回传一张取景预览（约 2 秒）…'
+            : '已通知摄像头同步最新草稿…'
       )
       window.setTimeout(() => setStatusNotice(null), 3500)
     } catch (e: any) {
@@ -372,8 +443,48 @@ export default function Desk() {
     }
   }
 
+  const handleRetryPresolve = async () => {
+    if (
+      !session?.session_id ||
+      !session.problem?.has_clean_frame ||
+      session.paused ||
+      retryPresolveBusy
+    ) {
+      return
+    }
+    setRetryPresolveBusy(true)
+    setError(null)
+    try {
+      const res = await api.retryDeskPresolve(session.session_id)
+      if (res?.state) setSession(res.state)
+      setStatusNotice('🔄 已复用当前原题图重新识题预解（无需重拍）…')
+      window.setTimeout(() => setStatusNotice(null), 3200)
+    } catch (e: any) {
+      setError(e?.message || '重新识题失败，可稍后再试或重拍原题')
+    } finally {
+      setRetryPresolveBusy(false)
+    }
+  }
+
+  const handleVerifySolution = async () => {
+    if (!session?.session_id || !session.problem || verifyLoading) return
+    setVerifyLoading(true)
+    setError(null)
+    try {
+      const res = await api.verifyDeskSolution(session.session_id)
+      setActiveVerification(res)
+      setDismissedVerifyTs(null)
+      const st = await api.getDeskSession(session.session_id).catch(() => null)
+      if (st) setSession(st)
+    } catch (e: any) {
+      setError(e?.message || '核对解答失败，请确认已拍原题和草稿后再试')
+    } finally {
+      setVerifyLoading(false)
+    }
+  }
+
   const handleUpdateCameraSettings = async (
-    patch: { zoom?: 1 | 1.5 | 2; rotation?: 0 | 90 | 180 | 270; dim_screen?: boolean },
+    patch: Partial<DeskCameraSettings>,
     triggerPreview = false
   ) => {
     if (!session?.session_id) return
@@ -385,7 +496,7 @@ export default function Desk() {
       })
       setSession(st)
       if (triggerPreview) {
-        setStatusNotice('已调整头顶 iPhone 构图，约 2 秒后刷新取景图…')
+        setStatusNotice('已调整摄像头构图，约 2 秒后刷新取景图…')
         window.setTimeout(() => setStatusNotice(null), 2800)
       }
     } catch (e: any) {
@@ -618,6 +729,9 @@ export default function Desk() {
   const cameraStale = Boolean(
     session?.camera_connected && (session.camera_last_seen_age_sec ?? 0) > 45
   )
+  const rawVerification = activeVerification ?? problem?.last_verification ?? null
+  const displayedVerification =
+    rawVerification && rawVerification.ts !== dismissedVerifyTs ? rawVerification : null
 
   return (
     <div className="min-h-screen bg-[#0c1f1b] text-[#f3f5ec] flex flex-col">
@@ -634,7 +748,7 @@ export default function Desk() {
             <div className="flex items-center gap-2">
               <span className="text-lg font-semibold tracking-wide">下一笔</span>
               <span className="hidden text-xs text-[#8cb0a1] sm:inline">
-                初三数学纸笔陪练 · 把下一步留给自己
+                初三数学·科学纸笔陪练 · 把下一步留给自己
               </span>
             </div>
           </div>
@@ -707,19 +821,60 @@ export default function Desk() {
           </div>
         )}
 
-        {/* 场景 A: 尚未开题 -> 极简开题与双机配对面板 */}
+        {/* 场景 A: 尚未开题 -> 实时摄像头窗（已连时）+ 极简开题与多端配对面板 */}
         {!problem && (
-          <div className="grid gap-5 lg:grid-cols-5">
-            <section className="lg:col-span-3 rounded-3xl border border-[#21473f] bg-[#122d27] p-6 sm:p-8 space-y-6">
-              <div>
-                <p className="text-xs uppercase tracking-[0.18em] text-[#89b5a2]">难题陪练模式</p>
-                <h1 className="mt-2 text-2xl font-semibold text-[#f5f6ee]">
-                  挑一道想认真啃的数学题
-                </h1>
-                <p className="mt-1.5 text-sm text-[#9dbab0]">
-                  普通基础题照常写就好。遇到几何综合或二次函数难题再开陪练，一次最多给 2 句短问句，绝不剧透答案。
-                </p>
-              </div>
+          <div className="space-y-5">
+            {session && !session.ended && session.camera_connected && (
+              <DeskWebLiveView
+                sessionId={session.session_id}
+                cameraConnected={session.camera_connected}
+                paused={session.paused}
+                cameraSettings={session.camera_settings}
+                lanPreviewUrl={session.camera_telemetry?.lan_preview_url}
+                remoteShutterBusy={remoteShutterBusy}
+                onToggleLiveView={(enabled) =>
+                  void handleUpdateCameraSettings({ live_view: enabled }, false)
+                }
+                onUpdateCameraSettings={(patch, trig) =>
+                  void handleUpdateCameraSettings(patch, trig)
+                }
+                onCaptureClean={() => void handleRemoteCameraCapture('capture_clean')}
+                onCaptureCleanCropped={(box) =>
+                  void handleRemoteCameraCapture('capture_clean', box)
+                }
+              />
+            )}
+            <div className="grid gap-5 lg:grid-cols-5">
+              <section className="lg:col-span-3 rounded-3xl border border-[#21473f] bg-[#122d27] p-6 sm:p-8 space-y-6">
+                <div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs uppercase tracking-[0.18em] text-[#89b5a2]">难题陪练模式</p>
+                    <div className="flex items-center gap-1.5">
+                      {(['数学', '科学'] as const).map((sub) => (
+                        <button
+                          key={sub}
+                          type="button"
+                          onClick={() => setSubject(sub)}
+                          className={`rounded-full border px-3 py-1 text-xs font-medium transition ${
+                            subject === sub
+                              ? 'border-[#b9e6b2] bg-[#daf1ce] text-[#11392e] font-semibold'
+                              : 'border-[#2a544b] bg-[#0e231f] text-[#b9d3c7]'
+                          }`}
+                        >
+                          {sub === '科学' ? '🔬 科学' : '📐 数学'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <h1 className="mt-2 text-2xl font-semibold text-[#f5f6ee]">
+                    {subject === '科学' ? '挑一道想啃透的初三科学题' : '挑一道想认真啃的数学题'}
+                  </h1>
+                  <p className="mt-1.5 text-sm text-[#9dbab0]">
+                    {subject === '科学'
+                      ? '覆盖浙教版初三物理力学/电学与化学酸碱盐综合题，支持不剧透启发提示与写完秒核对解答。'
+                      : '普通基础题照常写就好。遇到几何综合或二次函数难题再开陪练，一次最多给 2 句短问句，绝不剧透答案。'}
+                  </p>
+                </div>
 
               <div className="grid gap-4 sm:grid-cols-2">
                 <label className="block space-y-1.5 text-sm">
@@ -808,54 +963,70 @@ export default function Desk() {
               </button>
             </section>
 
-            {/* 右侧: iPhone 17 Pro Max 扫码/配对码一键配对卡 */}
+            {/* 右侧: 观察眼配对卡（支持 Android / iPhone 双手机与 USB/RTSP 硬件摄像头） */}
             <aside className="lg:col-span-2 rounded-3xl border border-[#21473f] bg-[#102823] p-6 flex flex-col justify-between gap-5">
               <div className="space-y-3">
-                <p className="text-xs uppercase tracking-[0.18em] text-[#89b5a2]">iPhone 观察眼配对</p>
+                <p className="text-xs uppercase tracking-[0.18em] text-[#89b5a2]">
+                  观察眼配对（手机 / 硬件摄像头）
+                </p>
                 {!session || session.ended ? (
                   <>
                     <p className="text-sm leading-relaxed text-[#a8c5b8]">
-                      开启双机会话后生成一次性配对二维码与 6 位码。iPhone 17 Pro Max 扫码即可免登录接入，结束即作废。
+                      开启会话后生成一次性配对二维码与 6 位码。支持 Android / iPhone 扫码免登接入，也支持 USB 4K 高拍仪或 RTSP 独立摄像头。
                     </p>
                     <button
                       type="button"
                       onClick={handleOpenSession}
                       className="min-h-11 rounded-2xl border border-[#32685b] bg-[#184138] px-4 text-sm font-medium text-[#e4f3e9] hover:bg-[#205448]"
                     >
-                      生成 iPhone 配对码
+                      生成摄像头配对码
                     </button>
                   </>
                 ) : session.camera_connected ? (
                   <div className="rounded-2xl border border-emerald-500/30 bg-emerald-950/30 p-4 space-y-3">
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-sm font-semibold text-emerald-200">
-                        ✓ iPhone 俯拍已就绪
+                        ✓ 观察眼俯拍已就绪 ({session.camera_client || 'cam'})
                       </span>
-                      <button
-                        type="button"
-                        disabled={remoteShutterBusy}
-                        onClick={() => void handleRemoteCameraCapture('capture_preview')}
-                        className="rounded-xl bg-[#daf1ce] px-2.5 py-1 text-xs font-semibold text-[#11392e] disabled:opacity-50"
-                      >
-                        🔭 看一眼取景
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleUpdateCameraSettings(
+                              { live_view: !session.camera_settings?.live_view },
+                              false
+                            )
+                          }
+                          className="rounded-xl border border-[#32685b] bg-[#163930] px-2.5 py-1 text-xs font-semibold text-[#d9f3e3]"
+                        >
+                          {session.camera_settings?.live_view ? '🌿 关闭实时流' : '📺 开启实时画面'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={remoteShutterBusy}
+                          onClick={() => void handleRemoteCameraCapture('capture_preview')}
+                          className="rounded-xl bg-[#daf1ce] px-2.5 py-1 text-xs font-semibold text-[#11392e] disabled:opacity-50"
+                        >
+                          🔭 看一眼取景
+                        </button>
+                      </div>
                     </div>
                     <p className="text-xs text-[#a5c5b8]">
-                      手机夹在灯杆朝下拍时屏幕朝天花板，直接在 iPad 就能远程看取景、调变焦与旋转（零 AI 费用）。
+                      直接在观测台即可看实时画面、远程变焦、旋转与切换大路灯抗反光曝光（零 AI 费用）。
                     </p>
 
                     {session.has_preview_frame && (
                       <div className="relative overflow-hidden rounded-xl border border-[#2c5d51] bg-black/50">
                         <img
                           src={`/api/desk/sessions/${session.session_id}/preview-frame?rev=${session.preview_revision || 0}`}
-                          alt="头顶 iPhone 实时取景校准"
+                          alt="摄像头实时取景校准"
                           className="max-h-44 w-full object-contain"
                         />
                         <div className="pointer-events-none absolute inset-x-2 top-1/2 border-t border-dashed border-emerald-300/40" />
                       </div>
                     )}
 
-                    {/* 远程调头顶 iPhone 变焦、旋转与熄屏防发热 */}
+                    {/* 远程调摄像头变焦、曝光、旋转与熄屏防发热 */}
                     <div className="space-y-2 border-t border-emerald-500/20 pt-2.5 text-xs">
                       <div className="flex flex-wrap items-center justify-between gap-1.5">
                         <span className="text-[#8cb6a5]">远程变焦:</span>
@@ -866,7 +1037,12 @@ export default function Desk() {
                               <button
                                 key={z}
                                 type="button"
-                                onClick={() => void handleUpdateCameraSettings({ zoom: z }, true)}
+                                onClick={() =>
+                                  void handleUpdateCameraSettings(
+                                    { zoom: z },
+                                    !session.camera_settings?.live_view
+                                  )
+                                }
                                 className={`rounded-lg px-2 py-0.5 font-mono ${
                                   activeZoom === z
                                     ? 'bg-[#daf1ce] font-semibold text-[#11392e]'
@@ -877,6 +1053,18 @@ export default function Desk() {
                               </button>
                             )
                           })}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleUpdateCameraSettings(
+                                { exposure: nextWebExposure(session.camera_settings?.exposure) },
+                                !session.camera_settings?.live_view
+                              )
+                            }
+                            className="rounded-lg border border-[#2b584d] px-2 py-0.5 text-[#c6e2d5] hover:bg-[#173a32]"
+                          >
+                            {WEB_EXPOSURE_LABELS[session.camera_settings?.exposure ?? 'standard']}
+                          </button>
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -885,7 +1073,10 @@ export default function Desk() {
                           onClick={() => {
                             const cur = session.camera_settings?.rotation ?? 0
                             const next = (((cur + 90) % 360) as 0 | 90 | 180 | 270)
-                            void handleUpdateCameraSettings({ rotation: next }, true)
+                            void handleUpdateCameraSettings(
+                              { rotation: next },
+                              !session.camera_settings?.live_view
+                            )
                           }}
                           className="rounded-lg border border-[#2b584d] px-2.5 py-1 text-[#c6e2d5] hover:bg-[#173a32]"
                         >
@@ -901,7 +1092,7 @@ export default function Desk() {
                           }
                           className="rounded-lg border border-[#2b584d] px-2.5 py-1 text-[#c6e2d5] hover:bg-[#173a32]"
                         >
-                          {session.camera_settings?.dim_screen ? '☀️ 亮起手机屏' : '🌙 熄暗手机屏'}
+                          {session.camera_settings?.dim_screen ? '☀️ 亮起采集屏' : '🌙 熄暗采集屏'}
                         </button>
                       </div>
                     </div>
@@ -918,7 +1109,9 @@ export default function Desk() {
                   <div className="space-y-3 text-center">
                     {pairUrl && <QrCodeSvg value={pairUrl} size={140} />}
                     <div className="rounded-2xl border border-[#2c5e52] bg-[#0b1d19] py-2.5 px-4">
-                      <div className="text-[11px] text-[#8db2a2]">iPhone 扫码或输入 6 位一次性配对码</div>
+                      <div className="text-[11px] text-[#8db2a2]">
+                        另一台手机（Android / iPhone）扫码或输入 6 位码
+                      </div>
                       <div className="mt-0.5 font-mono text-2xl font-bold tracking-[0.26em] text-[#daf1ce]">
                         {session.pair_code || '------'}
                       </div>
@@ -933,12 +1126,41 @@ export default function Desk() {
                       </button>
                       <button
                         type="button"
+                        onClick={() => setShowHwGuide((v) => !v)}
+                        className="min-h-10 rounded-xl border border-[#2d5d51] bg-[#122e27] px-3 text-xs text-[#cde8da]"
+                      >
+                        {showHwGuide ? '收起硬件指令' : '🔌 USB/RTSP 摄像头'}
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => void api.refreshDeskPairCode(session.session_id).then(setSession)}
                         className="min-h-10 rounded-xl border border-[#264b43] px-3 text-xs text-[#a8c5b8]"
                       >
                         刷新
                       </button>
                     </div>
+                    {showHwGuide && (
+                      <div className="rounded-2xl border border-[#29554a] bg-[#0b1d19] p-3 text-left space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-[#d7f0e2]">
+                            独立硬件摄像头（USB 4K AF / RTSP）
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyHwCmd()}
+                            className="rounded-lg border border-[#34695c] px-2 py-0.5 text-[11px] text-[#daf1ce]"
+                          >
+                            {copiedHwCmd ? '已复制 ✓' : '📋 复制命令'}
+                          </button>
+                        </div>
+                        <p className="text-[11px] text-[#8db2a2] leading-relaxed">
+                          先用 <code className="text-[#c5e8d6]">--list-cameras</code> 查 USB 编号，在书房电脑或树莓派执行（支持 <code className="text-[#c5e8d6]">--source rtsp://...</code>）：
+                        </p>
+                        <pre className="overflow-x-auto rounded-xl bg-black/50 p-2 font-mono text-[11px] text-[#daf1ce] select-all">
+                          {hwBridgeCmd}
+                        </pre>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -947,6 +1169,7 @@ export default function Desk() {
                 只拍桌面纸笔，不拍人脸，不录视频文件，不向家长端推送实时画面。按暂停或换题立刻清空内存原图。
               </div>
             </aside>
+            </div>
           </div>
         )}
 
@@ -963,6 +1186,11 @@ export default function Desk() {
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm text-[#a8c5b8]">
               <div className="flex flex-wrap items-center gap-2.5">
                 <span className="font-semibold text-[#eaf3eb]">{problem.label}</span>
+                {problem.subject === '科学' && (
+                  <span className="rounded-full bg-[#1a435a] px-2.5 py-0.5 text-xs text-[#c7e6f5]">
+                    🔬 科学
+                  </span>
+                )}
                 {problem.problem_extract?.topic_tag && (
                   <span className="rounded-full bg-[#1a433a] px-2.5 py-0.5 text-xs text-[#c7e6d5]">
                     {problem.problem_extract.topic_tag}
@@ -980,8 +1208,22 @@ export default function Desk() {
                   </span>
                 )}
                 {(problem.blueprint_status === 'failed' || problem.problem_extract?.legible === false) && (
-                  <span className="rounded-full border border-amber-500/40 bg-amber-950/60 px-2.5 py-0.5 text-xs text-amber-200">
-                    ⚠️ 原题偏糊或被遮挡 · 建议重拍
+                  <span className="inline-flex flex-wrap items-center gap-2">
+                    <span className="rounded-full border border-amber-500/40 bg-amber-950/60 px-2.5 py-0.5 text-xs text-amber-200">
+                      ⚠️ 原题偏糊或被遮挡 · 建议重拍
+                    </span>
+                    {problem.blueprint_status === 'failed' &&
+                      problem.has_clean_frame &&
+                      !session?.paused && (
+                        <button
+                          type="button"
+                          disabled={retryPresolveBusy}
+                          onClick={() => void handleRetryPresolve()}
+                          className="rounded-xl border border-[#34695c] bg-[#163930] px-2.5 py-0.5 text-xs text-[#d9f3e3] disabled:opacity-50"
+                        >
+                          {retryPresolveBusy ? '重试中…' : '🔄 重试识题'}
+                        </button>
+                      )}
                   </span>
                 )}
               </div>
@@ -1021,6 +1263,79 @@ export default function Desk() {
                 </button>
               </div>
             </div>
+
+            {/* 做题中的实时摄像头画面窗（一键切换专注隐屏 / 点图框单题） */}
+            {session && !session.ended && session.camera_connected && (
+              <div className="mt-4">
+                <DeskWebLiveView
+                  sessionId={session.session_id}
+                  cameraConnected={session.camera_connected}
+                  paused={session.paused}
+                  cameraSettings={session.camera_settings}
+                  lanPreviewUrl={session.camera_telemetry?.lan_preview_url}
+                  remoteShutterBusy={remoteShutterBusy}
+                  onToggleLiveView={(enabled) =>
+                    void handleUpdateCameraSettings({ live_view: enabled }, false)
+                  }
+                  onUpdateCameraSettings={(patch, trig) =>
+                    void handleUpdateCameraSettings(patch, trig)
+                  }
+                  onCaptureClean={() => void handleRemoteCameraCapture('capture_clean')}
+                  onCaptureCleanCropped={(box) =>
+                    void handleRemoteCameraCapture('capture_clean', box)
+                  }
+                  onCaptureDraft={() => void handleRemoteCameraCapture('capture_draft')}
+                />
+              </div>
+            )}
+
+            {/* 写完秒核对解答结果横幅（不扣提示次数 · 绝不剧透答案） */}
+            {displayedVerification && !session?.paused && (
+              <div
+                className={`mt-4 rounded-2xl border p-4 text-left space-y-2 ${
+                  displayedVerification.verdict === 'correct'
+                    ? 'border-emerald-400/50 bg-emerald-950/45'
+                    : displayedVerification.verdict === 'minor_slip' ||
+                        displayedVerification.verdict === 'needs_rethink'
+                      ? 'border-amber-400/50 bg-amber-950/35'
+                      : 'border-[#2c5b50] bg-[#102924]'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-[#e6f5ed]">
+                    {displayedVerification.verdict === 'correct'
+                      ? '✅ 推导与结论核对正确！'
+                      : displayedVerification.verdict === 'minor_slip'
+                        ? '🔍 思路对，但有一处小瑕疵待核对'
+                        : displayedVerification.verdict === 'needs_rethink'
+                          ? '🧭 这一步方向可以再检视一下'
+                          : '📝 核对结果'}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="rounded-md bg-black/30 px-2 py-0.5 text-[11px] text-[#91b9a9]">
+                      不扣提示次数 · 无剧透
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveVerification(null)
+                        setDismissedVerifyTs(displayedVerification.ts)
+                      }}
+                      className="text-[#9ab9ac] hover:underline"
+                    >
+                      收起
+                    </button>
+                  </div>
+                </div>
+                <p className="text-sm text-[#f3f7f2]">{displayedVerification.feedback}</p>
+                {displayedVerification.first_issue_line &&
+                  displayedVerification.verdict !== 'correct' && (
+                    <p className="text-xs font-medium text-amber-200">
+                      重点复核：{displayedVerification.first_issue_line}
+                    </p>
+                  )}
+              </div>
+            )}
 
             {/* 可折叠：核对已识题干与原图构图（纯题目核对，绝不含解答/蓝图） */}
             {showExtractPreview && (
@@ -1401,6 +1716,14 @@ export default function Desk() {
                       {hintsUsed === 0 ? '我需要提示' : '试过了，再给一句'}
                     </button>
                   )}
+                  <button
+                    type="button"
+                    disabled={verifyLoading || hintLoading}
+                    onClick={() => void handleVerifySolution()}
+                    className="min-h-12 rounded-2xl border border-emerald-500/40 bg-emerald-950/40 px-5 text-sm font-medium text-emerald-100 hover:bg-emerald-900/50 disabled:opacity-45"
+                  >
+                    {verifyLoading ? '核对中…' : '✓ 核对解答'}
+                  </button>
                   <button
                     type="button"
                     onClick={() => void handleFinish(false)}

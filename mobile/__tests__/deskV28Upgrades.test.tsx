@@ -373,6 +373,13 @@ describe('Build 28 combined industry upgrades UI & state contracts', () => {
     act(() => {
       stagePressable!.props.onPress({ nativeEvent: { locationX: 200, locationY: 200 } })
     })
+    const confirmBtn = tree.root
+      .findAllByType(Pressable)
+      .find((p) => allText(p).includes('确认裁出这题'))
+    expect(confirmBtn).toBeDefined()
+    act(() => {
+      confirmBtn!.props.onPress()
+    })
     expect(onSelectCustomBox).toHaveBeenCalledTimes(1)
     const [bx1, by1, bx2, by2] = onSelectCustomBox.mock.calls[0][0] as number[]
     expect(bx2 - bx1).toBeGreaterThanOrEqual(0.5)

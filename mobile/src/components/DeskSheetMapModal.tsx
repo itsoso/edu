@@ -25,11 +25,18 @@ type Props = {
   onSelectCustomBox: (bbox: [number, number, number, number]) => void
 }
 
+const SHEET_CROP_PRESETS = [
+  { key: 'compact' as const, label: '紧凑', minW: 0.42, minH: 0.22 },
+  { key: 'standard' as const, label: '标准', minW: 0.56, minH: 0.28 },
+  { key: 'wide' as const, label: '大题含图', minW: 0.82, minH: 0.46 },
+]
+type SheetCropPresetKey = (typeof SHEET_CROP_PRESETS)[number]['key']
+
 /**
  * 整页试卷可视题框地图（React.memo + 适配 iPhone Duo / iPad Pro 四边非对称安全区）：
  * - 在四点拉直后的 2200px 整页试卷上叠加可点击的编号题框；
  * - 轻点任意题框直接自动裁剪该题为 T0 干净原题并启动后台预解；
- * - 若有遗漏题目，切到「手动点选任意题」轻点纸面对应位置即可自动扩框裁剪。
+ * - 若有遗漏题目，切到「手动点选任意题」轻点纸面对应位置即可实时预览荧光绿选框，支持紧凑/标准/大题含图三档速调再确认裁剪。
  */
 const DeskSheetMapModal = React.memo(function DeskSheetMapModal({
   visible,
@@ -42,6 +49,8 @@ const DeskSheetMapModal = React.memo(function DeskSheetMapModal({
 }: Props) {
   const insets = useSafeInsetsSafe()
   const [manualTapMode, setManualTapMode] = useState(false)
+  const [manualCenter, setManualCenter] = useState<{ nx: number; ny: number } | null>(null)
+  const [cropPreset, setCropPreset] = useState<SheetCropPresetKey>('standard')
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 })
   const sourceKey =
     typeof imageSource === 'object' && imageSource !== null && 'uri' in imageSource
@@ -69,6 +78,21 @@ const DeskSheetMapModal = React.memo(function DeskSheetMapModal({
     return { offX: (cw - renderW) / 2, offY: 0, renderW, renderH }
   }, [stageSize, matchedNatural, naturalSize.width, naturalSize.height])
 
+  const manualPreviewBox = useMemo(() => {
+    if (!manualTapMode || !manualCenter) return null
+    const p = SHEET_CROP_PRESETS.find((it) => it.key === cropPreset) ?? SHEET_CROP_PRESETS[1]
+    return expandBoxToProblemCrop(
+      {
+        x1: Math.max(0, manualCenter.nx - 0.12),
+        y1: Math.max(0, manualCenter.ny - 0.08),
+        x2: Math.min(1, manualCenter.nx + 0.12),
+        y2: Math.min(1, manualCenter.ny + 0.08),
+      },
+      p.minW,
+      p.minH
+    )
+  }, [manualTapMode, manualCenter, cropPreset])
+
   if (!visible) return null
 
   const handleStageLayout = (e: LayoutChangeEvent) => {
@@ -82,18 +106,20 @@ const DeskSheetMapModal = React.memo(function DeskSheetMapModal({
     const nx = (locationX - renderRect.offX) / renderRect.renderW
     const ny = (locationY - renderRect.offY) / renderRect.renderH
     if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return
-    const box = expandBoxToProblemCrop(
-      {
-        x1: Math.max(0, nx - 0.12),
-        y1: Math.max(0, ny - 0.08),
-        x2: Math.min(1, nx + 0.12),
-        y2: Math.min(1, ny + 0.08),
-      },
-      0.56,
-      0.28
-    )
+    setManualCenter({ nx, ny })
+  }
+
+  const handleConfirmManualCrop = () => {
+    if (!manualPreviewBox || busy) return
+    const chosen: [number, number, number, number] = [
+      manualPreviewBox.x1,
+      manualPreviewBox.y1,
+      manualPreviewBox.x2,
+      manualPreviewBox.y2,
+    ]
+    setManualCenter(null)
     setManualTapMode(false)
-    onSelectCustomBox([box.x1, box.y1, box.x2, box.y2])
+    onSelectCustomBox(chosen)
   }
 
   return (
@@ -127,7 +153,12 @@ const DeskSheetMapModal = React.memo(function DeskSheetMapModal({
           </View>
           <Pressable
             disabled={!matchedNatural}
-            onPress={() => setManualTapMode((v) => !v)}
+            onPress={() => {
+              setManualTapMode((v) => {
+                if (v) setManualCenter(null)
+                return !v
+              })
+            }}
             style={({ pressed }) => [
               styles.modeBtn,
               manualTapMode && styles.modeBtnActive,
@@ -166,6 +197,20 @@ const DeskSheetMapModal = React.memo(function DeskSheetMapModal({
                   }
                 }}
               />
+              {manualPreviewBox && renderRect.renderW > 0 && renderRect.renderH > 0 && (
+                <View
+                  pointerEvents="none"
+                  style={[
+                    styles.manualCropBox,
+                    {
+                      left: renderRect.offX + manualPreviewBox.x1 * renderRect.renderW,
+                      top: renderRect.offY + manualPreviewBox.y1 * renderRect.renderH,
+                      width: (manualPreviewBox.x2 - manualPreviewBox.x1) * renderRect.renderW,
+                      height: (manualPreviewBox.y2 - manualPreviewBox.y1) * renderRect.renderH,
+                    },
+                  ]}
+                />
+              )}
               {!manualTapMode &&
                 renderRect.renderW > 0 &&
                 renderRect.renderH > 0 &&
@@ -223,6 +268,43 @@ const DeskSheetMapModal = React.memo(function DeskSheetMapModal({
             </View>
           )}
         </View>
+
+        {/* 手动点选预览确认条（支持三档尺寸速调后再裁剪，避免切掉配图） */}
+        {manualPreviewBox && (
+          <View style={styles.manualConfirmBar}>
+            <Pressable
+              disabled={busy}
+              onPress={handleConfirmManualCrop}
+              style={({ pressed }) => [
+                styles.confirmCropBtn,
+                busy && { opacity: 0.45 },
+                pressed && styles.pressed,
+              ]}
+            >
+              <Text style={styles.confirmCropBtnText}>✂️ 确认裁出这题</Text>
+            </Pressable>
+            {SHEET_CROP_PRESETS.map((p) => {
+              const active = cropPreset === p.key
+              return (
+                <Pressable
+                  key={p.key}
+                  onPress={() => setCropPreset(p.key)}
+                  style={[styles.presetChip, active && styles.presetChipActive]}
+                >
+                  <Text style={[styles.presetChipText, active && styles.presetChipTextActive]}>
+                    {p.label}
+                  </Text>
+                </Pressable>
+              )
+            })}
+            <Pressable
+              onPress={() => setManualCenter(null)}
+              style={({ pressed }) => [styles.cancelChip, pressed && styles.pressed]}
+            >
+              <Text style={styles.cancelChipText}>✕ 重选</Text>
+            </Pressable>
+          </View>
+        )}
 
         {/* 底部快捷题号条（小屏或折叠外屏单手也能秒点切题） */}
         {items.length > 0 && (
@@ -424,6 +506,69 @@ const styles = StyleSheet.create({
     color: '#eef9f2',
     fontSize: 12,
     fontWeight: '700',
+  },
+  manualCropBox: {
+    position: 'absolute',
+    zIndex: 5,
+    borderRadius: 12,
+    borderWidth: 2,
+    borderColor: '#6ee7b7',
+    backgroundColor: 'rgba(110, 231, 183, 0.2)',
+  },
+  manualConfirmBar: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderTopWidth: 1,
+    borderTopColor: '#255a4c',
+    backgroundColor: '#0e2822',
+  },
+  confirmCropBtn: {
+    borderRadius: 10,
+    backgroundColor: '#daf1ce',
+    paddingHorizontal: 13,
+    paddingVertical: 8,
+  },
+  confirmCropBtnText: {
+    color: '#11392e',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  presetChip: {
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: '#2c5f52',
+    backgroundColor: '#12312a',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  presetChipActive: {
+    borderColor: '#daf1ce',
+    backgroundColor: '#daf1ce',
+  },
+  presetChipText: {
+    color: '#c7e3d6',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  presetChipTextActive: {
+    color: '#11392e',
+    fontWeight: '700',
+  },
+  cancelChip: {
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: '#2a544b',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  cancelChipText: {
+    color: '#a8c6ba',
+    fontSize: 12,
+    fontWeight: '600',
   },
   pressed: {
     opacity: 0.72,

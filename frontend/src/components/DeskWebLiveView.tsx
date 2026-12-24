@@ -1,0 +1,564 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { api, DeskCameraExposure, DeskCameraSettings } from '../api'
+
+export type WebCropBox = { x1: number; y1: number; x2: number; y2: number }
+
+const EXPOSURE_LABELS: Record<DeskCameraExposure, string> = {
+  anti_glare: '🌑 抗反光',
+  standard: '☀️ 标准',
+  bright: '🔆 提亮',
+}
+
+function nextExposure(cur?: DeskCameraExposure): DeskCameraExposure {
+  if (cur === 'anti_glare') return 'bright'
+  if (cur === 'bright') return 'standard'
+  return 'anti_glare'
+}
+
+const CROP_PRESETS = [
+  { key: 'compact' as const, label: '紧凑', hw: 0.17, hh: 0.11 },
+  { key: 'standard' as const, label: '标准', hw: 0.24, hh: 0.17 },
+  { key: 'wide' as const, label: '大题含图', hw: 0.36, hh: 0.26 },
+]
+type CropPresetKey = (typeof CROP_PRESETS)[number]['key']
+
+function buildCropBox(cx: number, cy: number, presetKey: CropPresetKey): WebCropBox {
+  const p = CROP_PRESETS.find((it) => it.key === presetKey) ?? CROP_PRESETS[1]
+  const w = Math.min(0.96, p.hw * 2)
+  const h = Math.min(0.96, p.hh * 2)
+  let x1 = cx - w / 2
+  let y1 = cy - h / 2
+  if (x1 < 0) x1 = 0
+  if (y1 < 0) y1 = 0
+  if (x1 + w > 1) x1 = Math.max(0, 1 - w)
+  if (y1 + h > 1) y1 = Math.max(0, 1 - h)
+  return {
+    x1: Number(x1.toFixed(4)),
+    y1: Number(y1.toFixed(4)),
+    x2: Number(Math.min(1, x1 + w).toFixed(4)),
+    y2: Number(Math.min(1, y1 + h).toFixed(4)),
+  }
+}
+
+type Props = {
+  sessionId: string
+  cameraConnected: boolean
+  paused: boolean
+  cameraSettings?: DeskCameraSettings
+  lanPreviewUrl?: string | null
+  remoteShutterBusy?: boolean
+  onToggleLiveView: (enabled: boolean) => void
+  onUpdateCameraSettings: (patch: Partial<DeskCameraSettings>, triggerPreview?: boolean) => void
+  onCaptureClean?: () => void
+  onCaptureCleanCropped?: (box: WebCropBox) => void
+  onCaptureDraft?: () => void
+}
+
+/**
+ * Web 观测台实时摄像头画面窗：
+ * - 双缓冲零闪烁拉帧（HTTP 页面同 Wi-Fi 优先 5fps 局域网直连；HTTPS 页面自动走同源云中继避免 Mixed Content 拦截）；
+ * - 点击画面任意题目 -> 出现荧光绿选框 + 紧凑/标准/大题含图三档速调 -> 一键「✂️ 只定格框中这题」；
+ * - 一键切换「🌿 专注隐屏」，切后台标签页自动停止拉流。
+ */
+export default function DeskWebLiveView({
+  sessionId,
+  cameraConnected,
+  paused,
+  cameraSettings,
+  lanPreviewUrl = null,
+  remoteShutterBusy = false,
+  onToggleLiveView,
+  onUpdateCameraSettings,
+  onCaptureClean,
+  onCaptureCleanCropped,
+  onCaptureDraft,
+}: Props) {
+  const liveViewOn = Boolean(cameraSettings?.live_view)
+  const zoom = cameraSettings?.zoom ?? 1
+  const rotation = cameraSettings?.rotation ?? 0
+  const exposure: DeskCameraExposure = cameraSettings?.exposure ?? 'standard'
+
+  // HTTPS 页面禁止加载非加密 http:// 局域网地址，避免浏览器 Mixed Content 静默拦截
+  const allowLanDirect = useMemo(() => {
+    if (!lanPreviewUrl || !lanPreviewUrl.startsWith('http://')) return false
+    if (typeof window !== 'undefined' && window.location?.protocol === 'https:') return false
+    return true
+  }, [lanPreviewUrl])
+
+  const [slots, setSlots] = useState<[number, number]>([0, 0])
+  const [frontSlot, setFrontSlot] = useState<0 | 1>(0)
+  const [liveReady, setLiveReady] = useState(false)
+  const [liveError, setLiveError] = useState<string | null>(null)
+  const [shownRev, setShownRev] = useState(0)
+  const [useLanDirect, setUseLanDirect] = useState<boolean>(allowLanDirect)
+  const [lanConfirmed, setLanConfirmed] = useState(false)
+  const [tapCenter, setTapCenter] = useState<{ cx: number; cy: number } | null>(null)
+  const [cropPreset, setCropPreset] = useState<CropPresetKey>('standard')
+  const [natSize, setNatSize] = useState({ width: 0, height: 0 })
+  const [vpSize, setVpSize] = useState({ width: 0, height: 0 })
+
+  const latestRevRef = useRef(0)
+  const slotsRef = useRef<[number, number]>([0, 0])
+  const frontSlotRef = useRef<0 | 1>(0)
+  const lanFailRef = useRef(0)
+  const viewportRef = useRef<HTMLDivElement | null>(null)
+
+  slotsRef.current = slots
+  frontSlotRef.current = frontSlot
+
+  const tapBox = useMemo(
+    () => (tapCenter ? buildCropBox(tapCenter.cx, tapCenter.cy, cropPreset) : null),
+    [tapCenter, cropPreset]
+  )
+
+  const renderRect = useMemo(() => {
+    const bw = vpSize.width
+    const bh = vpSize.height
+    const nw = natSize.width
+    const nh = natSize.height
+    if (!bw || !bh || !nw || !nh) return { offX: 0, offY: 0, renderW: 0, renderH: 0 }
+    const imgAspect = nw / nh
+    const boxAspect = bw / bh
+    if (imgAspect > boxAspect) {
+      const renderH = bw / imgAspect
+      return { offX: 0, offY: (bh - renderH) / 2, renderW: bw, renderH }
+    }
+    const renderW = bh * imgAspect
+    return { offX: (bw - renderW) / 2, offY: 0, renderW, renderH: bh }
+  }, [vpSize, natSize])
+
+  useEffect(() => {
+    const el = viewportRef.current
+    if (!el || !liveViewOn) return
+    const measure = () => {
+      const r = el.getBoundingClientRect()
+      if (r.width > 0 && r.height > 0) {
+        setVpSize((prev) =>
+          prev.width === r.width && prev.height === r.height
+            ? prev
+            : { width: r.width, height: r.height }
+        )
+      }
+    }
+    measure()
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(measure)
+      ro.observe(el)
+      return () => ro.disconnect()
+    }
+    window.addEventListener('resize', measure)
+    return () => window.removeEventListener('resize', measure)
+  }, [liveViewOn, cameraConnected])
+
+  useEffect(() => {
+    lanFailRef.current = 0
+    latestRevRef.current = 0
+    setLanConfirmed(false)
+    setUseLanDirect(allowLanDirect)
+  }, [allowLanDirect, sessionId])
+
+  useEffect(() => {
+    if (!liveViewOn || !cameraConnected || paused) {
+      latestRevRef.current = 0
+      slotsRef.current = [0, 0]
+      setSlots([0, 0])
+      setShownRev(0)
+      setLiveReady(false)
+      setLiveError(null)
+      setTapCenter(null)
+    }
+  }, [liveViewOn, cameraConnected, paused, sessionId])
+
+  // 局域网 5fps 驱动（HTTP 页面可用）
+  useEffect(() => {
+    if (!liveViewOn || !cameraConnected || paused || !sessionId || !allowLanDirect || !useLanDirect) {
+      return
+    }
+    let cancelled = false
+    let seq = 0
+    const id = window.setInterval(() => {
+      if (cancelled || document.visibilityState !== 'visible') return
+      seq += 1
+      const back: 0 | 1 = frontSlotRef.current === 0 ? 1 : 0
+      setSlots((prev) => (back === 0 ? [seq, prev[1]] : [prev[0], seq]))
+    }, 220)
+    return () => {
+      cancelled = true
+      window.clearInterval(id)
+    }
+  }, [sessionId, liveViewOn, cameraConnected, paused, allowLanDirect, useLanDirect])
+
+  // 同源云中继 2fps 驱动
+  useEffect(() => {
+    if (!liveViewOn || !cameraConnected || paused || !sessionId) return
+    if (allowLanDirect && useLanDirect) return
+    let cancelled = false
+    let inFlight = false
+    let failCount = 0
+    let timerId: number | null = null
+
+    const tick = async () => {
+      if (cancelled) return
+      let nextDelayMs = 550
+      let stopPolling = false
+      if (!inFlight && document.visibilityState === 'visible') {
+        inFlight = true
+        try {
+          const meta = await api.getDeskLiveFrameMeta(sessionId)
+          if (cancelled) return
+          failCount = 0
+          setLiveError(null)
+          if (meta?.ended) {
+            setLiveReady(false)
+            stopPolling = true
+          } else if (meta?.paused) {
+            setLiveReady(false)
+            nextDelayMs = 1500
+          } else if (meta?.has_live_frame && meta.live_revision > latestRevRef.current) {
+            latestRevRef.current = meta.live_revision
+            const back: 0 | 1 = frontSlotRef.current === 0 ? 1 : 0
+            setSlots((prev) =>
+              back === 0 ? [meta.live_revision, prev[1]] : [prev[0], meta.live_revision]
+            )
+          }
+        } catch (err: any) {
+          if (cancelled) return
+          const msg = String(err?.message || '')
+          if (msg.includes('401') || msg.includes('403') || msg.includes('404')) {
+            setLiveReady(false)
+            setLiveError('会话已结束或权限失效')
+            stopPolling = true
+          } else {
+            failCount += 1
+            nextDelayMs = Math.min(5000, 550 * Math.pow(2, Math.min(failCount, 3)))
+            if (failCount >= 2) setLiveError('网络波动，正在自动重连…')
+          }
+        } finally {
+          inFlight = false
+        }
+      }
+      if (!cancelled && !stopPolling) {
+        timerId = window.setTimeout(() => void tick(), nextDelayMs)
+      }
+    }
+
+    void tick()
+    return () => {
+      cancelled = true
+      if (timerId !== null) window.clearTimeout(timerId)
+    }
+  }, [sessionId, liveViewOn, cameraConnected, paused, allowLanDirect, useLanDirect])
+
+  const makeUrl = useCallback(
+    (rev: number): string | undefined => {
+      if (rev <= 0) return undefined
+      if (allowLanDirect && useLanDirect && lanPreviewUrl) {
+        const sep = lanPreviewUrl.includes('?') ? '&' : '?'
+        return `${lanPreviewUrl}${sep}t=${rev}`
+      }
+      return `/api/desk/sessions/${sessionId}/live-frame?rev=${rev}`
+    },
+    [sessionId, allowLanDirect, useLanDirect, lanPreviewUrl]
+  )
+
+  const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!onCaptureCleanCropped || paused || !liveReady) return
+    const rect = e.currentTarget.getBoundingClientRect()
+    if (!rect.width || !rect.height || !natSize.width || !natSize.height) return
+    const imgAspect = natSize.width / natSize.height
+    const boxAspect = rect.width / rect.height
+    let offX = 0
+    let offY = 0
+    let renderW = rect.width
+    let renderH = rect.height
+    if (imgAspect > boxAspect) {
+      renderH = rect.width / imgAspect
+      offY = (rect.height - renderH) / 2
+    } else {
+      renderW = rect.height * imgAspect
+      offX = (rect.width - renderW) / 2
+    }
+    setVpSize((prev) =>
+      prev.width === rect.width && prev.height === rect.height
+        ? prev
+        : { width: rect.width, height: rect.height }
+    )
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left - offX) / renderW))
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top - offY) / renderH))
+    setTapCenter({ cx: nx, cy: ny })
+  }
+
+  const handleImgError = () => {
+    if (allowLanDirect && useLanDirect) {
+      lanFailRef.current += 1
+      if (lanFailRef.current >= 2) {
+        setUseLanDirect(false)
+        setLanConfirmed(false)
+        latestRevRef.current = 0
+        slotsRef.current = [0, 0]
+        setSlots([0, 0])
+      }
+    }
+  }
+
+  if (!cameraConnected) return null
+
+  if (!liveViewOn) {
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#255246] bg-[#0e2520] px-4 py-3 text-left">
+        <div>
+          <div className="text-sm font-semibold text-[#cde8da]">
+            🌿 专注隐屏中（摄像头后台静默守护）
+          </div>
+          <div className="text-xs text-[#7fa798]">
+            展开即可实时看桌面纸面、点选单题直裁或调焦曝光
+          </div>
+        </div>
+        <button
+          type="button"
+          disabled={paused}
+          onClick={() => onToggleLiveView(true)}
+          className="rounded-xl bg-[#daf1ce] px-3.5 py-2 text-xs font-semibold text-[#11392e] disabled:opacity-45"
+        >
+          📺 实时画面
+        </button>
+      </div>
+    )
+  }
+
+  const url0 = makeUrl(slots[0])
+  const url1 = makeUrl(slots[1])
+
+  return (
+    <div className="rounded-3xl border border-emerald-400/35 bg-[#0d221e] p-4 text-left space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-xs font-semibold text-[#d7f4e5]">
+          <span
+            className={`inline-block h-2 w-2 rounded-full ${
+              liveReady ? 'bg-emerald-400' : 'bg-amber-400 animate-pulse'
+            }`}
+          />
+          <span>
+            {paused
+              ? '已暂停'
+              : liveError
+                ? liveError
+                : liveReady
+                  ? lanConfirmed && useLanDirect
+                    ? '⚡ 局域网直连 · 5fps'
+                    : `实时画面${shownRev > 0 ? ` · #${shownRev}` : ''}`
+                  : '连接实时画面中…'}
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          {allowLanDirect && !useLanDirect && !paused && (
+            <button
+              type="button"
+              onClick={() => {
+                lanFailRef.current = 1
+                latestRevRef.current = 0
+                setLanConfirmed(false)
+                setLiveError(null)
+                setUseLanDirect(true)
+              }}
+              className="rounded-xl border border-[#2a544b] bg-[#112a24] px-2.5 py-1 text-xs text-[#d0e6dc]"
+            >
+              ⚡ 试直连
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onToggleLiveView(false)}
+            className="rounded-xl border border-[#316a5a] bg-[#163930] px-3 py-1 text-xs font-medium text-[#bde8d3]"
+          >
+            🌿 专注隐屏
+          </button>
+        </div>
+      </div>
+
+      <div
+        ref={viewportRef}
+        onClick={handleViewportClick}
+        className="relative h-64 w-full cursor-crosshair overflow-hidden rounded-2xl border border-[#1e4239] bg-[#050b09]"
+      >
+        {url0 && (
+          <img
+            src={url0}
+            alt="摄像头实时画面 A"
+            onLoad={(e) => {
+              const nw = e.currentTarget.naturalWidth
+              const nh = e.currentTarget.naturalHeight
+              if (nw > 0 && nh > 0) {
+                setNatSize((prev) =>
+                  prev.width === nw && prev.height === nh ? prev : { width: nw, height: nh }
+                )
+              }
+              setLiveReady(true)
+              if (useLanDirect && allowLanDirect) {
+                lanFailRef.current = 0
+                setLanConfirmed(true)
+              }
+              const [r0, r1] = slotsRef.current
+              if (r0 > r1) {
+                setFrontSlot(0)
+                setShownRev(r0)
+              }
+            }}
+            onError={handleImgError}
+            className={`absolute inset-0 h-full w-full object-contain ${
+              frontSlot === 0 ? 'z-20 opacity-100' : 'z-10 opacity-0'
+            }`}
+          />
+        )}
+        {url1 && (
+          <img
+            src={url1}
+            alt="摄像头实时画面 B"
+            onLoad={(e) => {
+              const nw = e.currentTarget.naturalWidth
+              const nh = e.currentTarget.naturalHeight
+              if (nw > 0 && nh > 0) {
+                setNatSize((prev) =>
+                  prev.width === nw && prev.height === nh ? prev : { width: nw, height: nh }
+                )
+              }
+              setLiveReady(true)
+              if (useLanDirect && allowLanDirect) {
+                lanFailRef.current = 0
+                setLanConfirmed(true)
+              }
+              const [r0, r1] = slotsRef.current
+              if (r1 > r0) {
+                setFrontSlot(1)
+                setShownRev(r1)
+              }
+            }}
+            onError={handleImgError}
+            className={`absolute inset-0 h-full w-full object-contain ${
+              frontSlot === 1 ? 'z-20 opacity-100' : 'z-10 opacity-0'
+            }`}
+          />
+        )}
+        {tapBox && renderRect.renderW > 0 && renderRect.renderH > 0 && (
+          <div
+            style={{
+              left: renderRect.offX + tapBox.x1 * renderRect.renderW,
+              top: renderRect.offY + tapBox.y1 * renderRect.renderH,
+              width: (tapBox.x2 - tapBox.x1) * renderRect.renderW,
+              height: (tapBox.y2 - tapBox.y1) * renderRect.renderH,
+            }}
+            className="pointer-events-none absolute z-30 rounded-lg border-2 border-emerald-300 bg-emerald-300/20"
+          />
+        )}
+        {!liveReady && (
+          <div className="absolute inset-0 z-30 flex items-center justify-center text-xs text-[#8bb3a4]">
+            正在等待摄像头回传实时帧…
+          </div>
+        )}
+      </div>
+
+      {tapBox && onCaptureCleanCropped ? (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <button
+            type="button"
+            disabled={remoteShutterBusy || paused}
+            onClick={() => {
+              const chosen = tapBox
+              setTapCenter(null)
+              onCaptureCleanCropped(chosen)
+            }}
+            className="rounded-xl bg-[#daf1ce] px-3 py-1.5 font-semibold text-[#11392e] disabled:opacity-45"
+          >
+            ✂️ 只定格框中这题
+          </button>
+          {CROP_PRESETS.map((p) => (
+            <button
+              key={p.key}
+              type="button"
+              onClick={() => setCropPreset(p.key)}
+              className={`rounded-lg border px-2.5 py-1 ${
+                cropPreset === p.key
+                  ? 'border-[#daf1ce] bg-[#daf1ce] font-semibold text-[#11392e]'
+                  : 'border-[#2b584d] text-[#c0ddd0]'
+              }`}
+            >
+              {p.label}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => setTapCenter(null)}
+            className="rounded-lg border border-[#2a544b] px-2.5 py-1 text-[#d0e6dc]"
+          >
+            ✕ 取消
+          </button>
+        </div>
+      ) : onCaptureCleanCropped && liveReady ? (
+        <div className="text-[11px] text-[#7da898]">
+          💡 点击画面中任意一道题，可高分直裁「只定格这一题」
+        </div>
+      ) : null}
+
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {([1, 1.5, 2] as const).map((z) => (
+            <button
+              key={z}
+              type="button"
+              onClick={() => onUpdateCameraSettings({ zoom: z }, false)}
+              className={`rounded-lg border px-2 py-1 font-mono ${
+                zoom === z
+                  ? 'border-[#daf1ce] bg-[#daf1ce] font-semibold text-[#11392e]'
+                  : 'border-[#2b584d] text-[#c0ddd0]'
+              }`}
+            >
+              {z}×
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => {
+              const next = (((rotation + 90) % 360) as 0 | 90 | 180 | 270)
+              onUpdateCameraSettings({ rotation: next }, false)
+            }}
+            className="rounded-lg border border-[#2a544b] bg-[#112a24] px-2.5 py-1 text-[#d0e6dc]"
+          >
+            🔄 {rotation}°
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              onUpdateCameraSettings({ exposure: nextExposure(exposure) }, false)
+            }
+            className="rounded-lg border border-[#2a544b] bg-[#112a24] px-2.5 py-1 text-[#d0e6dc]"
+          >
+            {EXPOSURE_LABELS[exposure]}
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {onCaptureClean && (
+            <button
+              type="button"
+              disabled={remoteShutterBusy || paused}
+              onClick={onCaptureClean}
+              className="rounded-xl bg-[#daf1ce] px-3 py-1.5 font-semibold text-[#11392e] disabled:opacity-45"
+            >
+              📸 定格原题
+            </button>
+          )}
+          {onCaptureDraft && (
+            <button
+              type="button"
+              disabled={remoteShutterBusy || paused}
+              onClick={onCaptureDraft}
+              className="rounded-lg border border-[#2a544b] bg-[#112a24] px-2.5 py-1 text-[#d0e6dc] disabled:opacity-45"
+            >
+              📝 同步草稿
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
