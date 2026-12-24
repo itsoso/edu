@@ -395,7 +395,10 @@ const DeskFirstStepDrillModal = React.memo(function DeskFirstStepDrillModal({
                 <MathText text={current.questionText} style={styles.questionText} />
               ) : null}
               <View style={styles.goalBox}>
-                <Text style={styles.goalText}>🎯 本卡目标：{current.firstStepGoal}</Text>
+                <MathText
+                  text={`🎯 本卡目标：${current.firstStepGoal}`}
+                  style={styles.goalText}
+                />
               </View>
 
               <Pressable
@@ -408,7 +411,7 @@ const DeskFirstStepDrillModal = React.memo(function DeskFirstStepDrillModal({
               </Pressable>
               {clueVisible && (
                 <View style={styles.clueBox}>
-                  <Text style={styles.clueText}>{current.selfCheckClue}</Text>
+                  <MathText text={current.selfCheckClue} style={styles.clueText} />
                 </View>
               )}
             </View>

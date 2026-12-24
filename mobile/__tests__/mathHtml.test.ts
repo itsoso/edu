@@ -80,4 +80,106 @@ describe('readable solutions', () => {
     onResize()
     expect(messages).toEqual(['12000', '14000', '8000'])
   })
+
+  it('supports $$...$$, \\(...\\), \\[...\\], bare LaTeX, science symbols, and URL safety', () => {
+    const raw = '用 \\(a^2+b^2=c^2\\) 与 \\[\\frac{1}{2}mv^2\\]，还有 \\triangle ABC 和 \\text{CO}_2\\uparrow'
+    const segs = splitMathSegments(raw)
+    expect(segs.filter((s) => s.isMath)).toEqual([
+      { text: 'a^2+b^2=c^2', isMath: true, isRawLatex: true, display: false },
+      { text: '\\frac{1}{2}mv^2', isMath: true, isRawLatex: true, display: true },
+      { text: '\\triangle ABC', isMath: true, isRawLatex: true, display: false },
+      { text: '\\text{CO}_2\\uparrow', isMath: true, isRawLatex: true, display: false },
+    ])
+
+    const unclosed = splitMathSegments('化简得 $\\frac{x+1}{x-1}')
+    expect(unclosed).toEqual([
+      { text: '化简得 ', isMath: false },
+      { text: '\\frac{x+1}{x-1}', isMath: true, isRawLatex: true, display: false },
+    ])
+
+    const url = '打开 https://edu.executor.life/desk/camera?code=123456 配对'
+    expect(splitMathSegments(url)).toEqual([{ text: url, isMath: false }])
+
+    const plainBody = renderReadingBody('$$x^2+1$$ 与 \\(\\angle A=90^\\circ\\)', false)
+    expect(plainBody).toContain('<span class="math math-display">x^2+1</span>')
+    expect(plainBody).toContain('<span class="math">\\angle A=90^\\circ</span>')
+  })
+
+  it('loads self-hosted KaTeX first with CDN fallback, passes displayMode, and formats offline fallback', () => {
+    const html = buildMathHtml(
+      '$$\\frac{1}{2} + \\text{CO}_2\\uparrow$$ 与 $\\angle A = 90^{\\circ}$',
+      16,
+      '#ffffff',
+      false,
+      { textAlign: 'center', fontWeight: '700', assetBaseUrl: 'https://edu.executor.life' },
+    )
+    expect(html).toContain('text-align: center;')
+    expect(html).toContain('font-weight: 700;')
+    expect(html).toContain('https://edu.executor.life/katex')
+    expect(html).toContain('https://cdn.jsdelivr.net/npm/katex@0.16.45/dist')
+
+    const script = html.split('<script>')[1].split('</script>')[0]
+
+    // 1) Self-hosted KaTeX succeeds -> displayMode matches classList
+    const appended: Array<{ rel?: string; href?: string; src?: string; onload?: () => void; onerror?: () => void }> = []
+    const renderCalls: Array<{ raw: string; displayMode: boolean }> = []
+    const formulas = [
+      {
+        textContent: '\\frac{1}{2} + \\text{CO}_2\\uparrow',
+        classList: { contains: (c: string) => c === 'math-display', add: jest.fn() },
+      },
+      {
+        textContent: '\\angle A = 90^{\\circ}',
+        classList: { contains: () => false, add: jest.fn() },
+      },
+    ]
+    const status = { hidden: true, textContent: '' }
+    runInNewContext(script, {
+      document: {
+        getElementById: (id: string) => (id === 'content' ? { getBoundingClientRect: () => ({ height: 40 }), querySelectorAll: () => formulas } : status),
+        createElement: () => ({}),
+        head: { appendChild: (el: typeof appended[number]) => appended.push(el) },
+      },
+      window: {
+        addEventListener: jest.fn(),
+        katex: { render: (raw: string, _el: unknown, opts: { displayMode: boolean }) => renderCalls.push({ raw, displayMode: opts.displayMode }) },
+      },
+      requestAnimationFrame: (fn: () => void) => fn(),
+      setTimeout: jest.fn(),
+      clearTimeout: jest.fn(),
+    })
+    expect(appended[0].href).toBe('https://edu.executor.life/katex/katex.min.css')
+    appended[0].onload?.()
+    expect(renderCalls).toEqual([
+      { raw: '\\frac{1}{2} + \\text{CO}_2\\uparrow', displayMode: true },
+      { raw: '\\angle A = 90^{\\circ}', displayMode: false },
+    ])
+
+    // 2) Both primary and CDN fail -> offline Unicode fallback formats cleanly
+    const offAppended: typeof appended = []
+    const offFormulas = [
+      { textContent: '\\frac{a+1}{2} + \\text{CO}_2\\uparrow', classList: { contains: () => true, add: jest.fn() } },
+      { textContent: '\\triangle ABC, \\angle A = 90^{\\circ}, \\sqrt{x^2+1}', classList: { contains: () => false, add: jest.fn() } },
+    ]
+    const offStatus = { hidden: true, textContent: '' }
+    runInNewContext(script, {
+      document: {
+        getElementById: (id: string) => (id === 'content' ? { getBoundingClientRect: () => ({ height: 40 }), querySelectorAll: () => offFormulas } : offStatus),
+        createElement: () => ({}),
+        head: { appendChild: (el: typeof appended[number]) => offAppended.push(el) },
+      },
+      window: { addEventListener: jest.fn() },
+      requestAnimationFrame: (fn: () => void) => fn(),
+      setTimeout: jest.fn(),
+      clearTimeout: jest.fn(),
+    })
+    expect(offAppended[0].href).toBe('https://edu.executor.life/katex/katex.min.css')
+    offAppended[0].onerror?.()
+    expect(offAppended[2].href).toBe('https://cdn.jsdelivr.net/npm/katex@0.16.45/dist/katex.min.css')
+    offAppended[2].onerror?.()
+    expect(offStatus.hidden).toBe(false)
+    expect(offStatus.textContent).toBe('离线简排模式')
+    expect(offFormulas[0].textContent).toBe('(a+1)/2 + CO₂↑')
+    expect(offFormulas[1].textContent).toBe('△ABC, ∠A = 90°, √(x²+1)')
+  })
 })

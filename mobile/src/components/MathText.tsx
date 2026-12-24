@@ -1,12 +1,12 @@
 import React, { useMemo, useState } from 'react'
-import { StyleSheet, Text, TextStyle, View } from 'react-native'
+import { StyleProp, StyleSheet, Text, TextStyle, View } from 'react-native'
 import { WebView } from 'react-native-webview'
 import { colors } from '../lib/theme'
 import { buildMathHtml, splitMathSegments } from './mathHtml'
 
 type Props = {
   text: string
-  style?: TextStyle
+  style?: StyleProp<TextStyle>
   markdown?: boolean
 }
 
@@ -24,42 +24,54 @@ function shallowEqualStyle(a?: TextStyle, b?: TextStyle): boolean {
 
 const MathText = React.memo(
   function MathText({ text, style, markdown = false }: Props) {
-  const hasMath = useMemo(() => splitMathSegments(text).some(s => s.isMath), [text])
-  const fontSize = style?.fontSize || 14
-  const color = (style?.color as string) || colors.slate800
-  const source = useMemo(
-    () => ({ html: buildMathHtml(text, fontSize, color, markdown) }),
-    [text, fontSize, color, markdown],
-  )
-  const [height, setHeight] = useState(Math.max(24, fontSize * 1.75))
+    const hasMath = useMemo(() => splitMathSegments(text).some(s => s.isMath), [text])
+    const flatStyle = StyleSheet.flatten(style) || {}
+    const fontSize = flatStyle.fontSize || 14
+    const color = (flatStyle.color as string) || colors.slate800
+    const textAlign = flatStyle.textAlign
+    const fontWeight = flatStyle.fontWeight ? String(flatStyle.fontWeight) : undefined
+    const lineHeight = flatStyle.lineHeight
 
-  if (!hasMath && !markdown) return <Text style={style}>{text}</Text>
+    const source = useMemo(
+      () => ({
+        html: buildMathHtml(text, fontSize, color, markdown, {
+          textAlign,
+          fontWeight,
+          lineHeight,
+        }),
+      }),
+      [text, fontSize, color, markdown, textAlign, fontWeight, lineHeight],
+    )
+    const [height, setHeight] = useState(Math.max(24, Math.ceil(lineHeight || fontSize * 1.75)))
 
-  return (
-    <View style={[styles.wrap, { height }]} pointerEvents="none">
-      <WebView
-        originWhitelist={['*']}
-        source={source}
-        scrollEnabled={false}
-        bounces={false}
-        style={styles.web}
-        javaScriptEnabled
-        onMessage={(event) => {
-          const measured = Number(event.nativeEvent.data)
-          if (Number.isFinite(measured) && measured > 0) {
-            setHeight(Math.ceil(measured))
-          }
-        }}
-        showsVerticalScrollIndicator={false}
-        showsHorizontalScrollIndicator={false}
-        androidLayerType="hardware"
-      />
-    </View>
-  )
-}, (prev, next) =>
-  prev.text === next.text &&
-  prev.markdown === next.markdown &&
-  shallowEqualStyle(prev.style, next.style),
+    if (!hasMath && !markdown) return <Text style={style}>{text}</Text>
+
+    return (
+      <View style={[styles.wrap, { height }]} pointerEvents="none">
+        <WebView
+          originWhitelist={['*']}
+          source={source}
+          scrollEnabled={false}
+          bounces={false}
+          style={styles.web}
+          javaScriptEnabled
+          onMessage={(event) => {
+            const measured = Number(event.nativeEvent.data)
+            if (Number.isFinite(measured) && measured > 0) {
+              setHeight(Math.ceil(measured))
+            }
+          }}
+          showsVerticalScrollIndicator={false}
+          showsHorizontalScrollIndicator={false}
+          androidLayerType="hardware"
+        />
+      </View>
+    )
+  },
+  (prev, next) =>
+    prev.text === next.text &&
+    prev.markdown === next.markdown &&
+    shallowEqualStyle(StyleSheet.flatten(prev.style), StyleSheet.flatten(next.style)),
 )
 
 export default MathText

@@ -1,6 +1,7 @@
 import React from 'react'
 import { Pressable, StyleSheet, Text, View } from 'react-native'
 import type { DeskRegion, DeskVerificationResult } from '../lib/api'
+import MathText from './MathText'
 
 type Props = {
   verification: DeskVerificationResult
@@ -66,10 +67,13 @@ const DeskVerifyBanner = React.memo(function DeskVerifyBanner({
         </View>
       </View>
 
-      <Text style={styles.feedback}>{verification.feedback}</Text>
+      <MathText text={verification.feedback} style={styles.feedback} />
 
       {verification.first_issue_line && verification.verdict !== 'correct' ? (
-        <Text style={styles.checkLine}>重点复核：{verification.first_issue_line}</Text>
+        <MathText
+          text={`重点复核：${verification.first_issue_line}`}
+          style={styles.checkLine}
+        />
       ) : null}
 
       <View style={styles.actions}>

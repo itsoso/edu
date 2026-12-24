@@ -3,6 +3,7 @@ import { Pressable, StyleSheet, Text, View } from 'react-native'
 import Svg, { Circle, Line, Path, Polygon, Text as SvgText } from 'react-native-svg'
 import type { DeskMicroBoard, DeskMicroBoardElement } from '../lib/api'
 import { useResponsive } from '../lib/responsive'
+import MathText from './MathText'
 
 type Props = {
   board: DeskMicroBoard
@@ -155,7 +156,7 @@ const DeskMicroBoardCard = React.memo(function DeskMicroBoardCard({
         </Svg>
       </View>
 
-      <Text style={styles.caption}>{currentStep.caption}</Text>
+      <MathText text={currentStep.caption} style={styles.caption} />
 
       <View style={styles.controls}>
         <View style={styles.stepTabs}>

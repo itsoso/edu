@@ -1327,12 +1327,14 @@ export default function Desk() {
                     </button>
                   </div>
                 </div>
-                <p className="text-sm text-[#f3f7f2]">{displayedVerification.feedback}</p>
+                <div className="text-sm text-[#f3f7f2]">
+                  <MathText text={displayedVerification.feedback} />
+                </div>
                 {displayedVerification.first_issue_line &&
                   displayedVerification.verdict !== 'correct' && (
-                    <p className="text-xs font-medium text-amber-200">
-                      重点复核：{displayedVerification.first_issue_line}
-                    </p>
+                    <div className="text-xs font-medium text-amber-200">
+                      重点复核：<MathText text={displayedVerification.first_issue_line} />
+                    </div>
                   )}
               </div>
             )}
@@ -1365,12 +1367,12 @@ export default function Desk() {
                   problem.problem_extract.given_conditions.length > 0 && (
                     <div className="flex flex-wrap gap-1.5 text-xs">
                       {problem.problem_extract.given_conditions.map((c, idx) => (
-                        <span
-                          key={idx}
-                          className="rounded-lg bg-[#16362f] px-2 py-0.5 text-[#c0dfd0]"
-                        >
-                          {c}
-                        </span>
+                          <span
+                            key={idx}
+                            className="rounded-lg bg-[#16362f] px-2 py-0.5 text-[#c0dfd0]"
+                          >
+                            <MathText text={c} />
+                          </span>
                       ))}
                     </div>
                   )}
@@ -1537,7 +1539,7 @@ export default function Desk() {
                         : '给自己选一下'}
                   </div>
                   <h2 className="text-2xl sm:text-3xl font-medium text-[#f7f8f0]">
-                    {pendingInvite.message}
+                    <MathText text={pendingInvite.message} />
                   </h2>
                   <p className="text-xs text-[#a5c5b8]">
                     正在有思路的话直接继续写，无需理会。
@@ -1949,10 +1951,14 @@ export default function Desk() {
                       </span>
                     </div>
                     {item.park_note && (
-                      <p className="text-xs text-[#b5d0c4]">{item.park_note}</p>
+                      <div className="text-xs text-[#b5d0c4]">
+                        <MathText text={item.park_note} />
+                      </div>
                     )}
                     {item.transfer_prompt && (
-                      <p className="text-xs text-amber-200/80">{item.transfer_prompt}</p>
+                      <div className="text-xs text-amber-200/80">
+                        <MathText text={item.transfer_prompt} />
+                      </div>
                     )}
                   </div>
 

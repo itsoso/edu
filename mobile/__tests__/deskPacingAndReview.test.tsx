@@ -42,6 +42,15 @@ function findByText(root: renderer.ReactTestInstance, text: string) {
   })
 }
 
+function findInMathOrText(root: renderer.ReactTestInstance, text: string) {
+  const plain = findByText(root, text)
+  const web = root.findAll((node) => {
+    const html = node.props?.source?.html
+    return typeof html === 'string' && html.includes(text)
+  })
+  return [...plain, ...web]
+}
+
 function findPressableWithText(root: renderer.ReactTestInstance, text: string) {
   return root.find((node) => {
     if (typeof node.props?.onPress !== 'function') return false
@@ -201,7 +210,7 @@ describe('DeskYesterdayReviewCard', () => {
     expect(findByText(tree.root, '昨晚 2 分钟微复盘').length).toBeGreaterThan(0)
     expect(findByText(tree.root, '二次函数').length).toBeGreaterThan(0)
     expect(findByText(tree.root, '卡壳').length).toBeGreaterThan(0)
-    expect(findByText(tree.root, '先写出第一步').length).toBe(2)
+    expect(findInMathOrText(tree.root, '先写出第一步').length).toBe(2)
     expect(findByText(tree.root, '昨晚记号：辅助线没想到').length).toBeGreaterThan(0)
     act(() => {
       tree.unmount()
@@ -215,16 +224,16 @@ describe('DeskYesterdayReviewCard', () => {
         <DeskYesterdayReviewCard items={[makeItem()]} totalPending={1} onMarkTransfer={jest.fn()} />
       )
     })
-    expect(findByText(tree.root, '先写出第一步').length).toBe(1)
+    expect(findInMathOrText(tree.root, '先写出第一步').length).toBe(1)
     act(() => {
       findPressableWithText(tree.root, '暂不复盘').props.onPress()
     })
-    expect(findByText(tree.root, '先写出第一步').length).toBe(0)
+    expect(findInMathOrText(tree.root, '先写出第一步').length).toBe(0)
     expect(findByText(tree.root, '展开').length).toBeGreaterThan(0)
     act(() => {
       findPressableWithText(tree.root, '展开').props.onPress()
     })
-    expect(findByText(tree.root, '先写出第一步').length).toBe(1)
+    expect(findInMathOrText(tree.root, '先写出第一步').length).toBe(1)
     act(() => {
       tree.unmount()
     })

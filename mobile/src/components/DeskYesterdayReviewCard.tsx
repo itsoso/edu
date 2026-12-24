@@ -5,6 +5,7 @@ import {
   type DeskPrereqGap,
   type DeskYesterdayReviewItem,
 } from '../lib/api'
+import MathText from './MathText'
 
 type Props = {
   items: DeskYesterdayReviewItem[]
@@ -127,11 +128,12 @@ const DeskYesterdayReviewCard = React.memo(function DeskYesterdayReviewCard({
                     </Pressable>
                   ) : null}
                   <View style={{ flex: 1, gap: 6 }}>
-                    <Text style={styles.promptText}>{item.transfer_prompt}</Text>
+                    <MathText text={item.transfer_prompt} style={styles.promptText} />
                     {item.park_note ? (
-                      <Text style={styles.noteText} numberOfLines={2}>
-                        昨晚记号：{item.park_note}
-                      </Text>
+                      <MathText
+                        text={`昨晚记号：${item.park_note}`}
+                        style={styles.noteText}
+                      />
                     ) : null}
                     {item.prereq_nodes && item.prereq_nodes.length > 0 ? (
                       <Text style={styles.prereqText} numberOfLines={1}>

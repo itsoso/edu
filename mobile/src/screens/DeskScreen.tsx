@@ -3003,7 +3003,12 @@ export default function DeskScreen({ navigation, route }: any) {
             {/* 草稿防呆静默哨兵顶部轻胶囊（仅抓高置信度低级算错/抄错，不打断思路、不占提示次数） */}
             {problem.slip_alert && !session?.paused && (
               <View style={styles.slipCapsule}>
-                <Text style={styles.slipCapsuleText}>💡 {problem.slip_alert.message}</Text>
+                <View style={{ flex: 1, minWidth: 180 }}>
+                  <MathText
+                    text={`💡 ${problem.slip_alert.message}`}
+                    style={styles.slipCapsuleText}
+                  />
+                </View>
                 <View style={styles.slipCapsuleBtns}>
                   {draftImgSource && (
                     <Pressable
@@ -3192,9 +3197,10 @@ export default function DeskScreen({ navigation, route }: any) {
                   </Text>
                   {activeHint.action === 'micro_check' ? (
                     <View style={styles.microCheckWrap}>
-                      <Text style={styles.microCheckPrompt}>
-                        {activeHint.micro_check?.prompt || activeHint.question}
-                      </Text>
+                      <MathText
+                        text={activeHint.micro_check?.prompt || activeHint.question || ''}
+                        style={styles.microCheckPrompt}
+                      />
                       <View style={styles.microCheckOptions}>
                         {(activeHint.micro_check?.options || []).map((opt) => (
                           <Pressable
@@ -3206,7 +3212,7 @@ export default function DeskScreen({ navigation, route }: any) {
                               pressed && styles.btnPressed,
                             ]}
                           >
-                            <Text style={styles.microCheckBtnText}>👉 {opt}</Text>
+                            <MathText text={`👉 ${opt}`} style={styles.microCheckBtnText} />
                           </Pressable>
                         ))}
                       </View>
@@ -3366,7 +3372,7 @@ export default function DeskScreen({ navigation, route }: any) {
                         ? '前面有个小细节'
                         : '给自己选一下'}
                   </Text>
-                  <Text style={styles.bigHeadline}>{pendingInvite.message}</Text>
+                  <MathText text={pendingInvite.message} style={styles.bigHeadline} />
                   <Text style={styles.mutedSmall}>正在有思路的话直接继续写，无需理会。</Text>
                 </View>
               ) : (

@@ -177,14 +177,14 @@ const DeskHistorySection = React.memo(function DeskHistorySection({
                 text={d.problem_text}
                 style={{ fontSize: 14, color: '#ecf4ee', lineHeight: 22 }}
               />
-              <Text style={styles.amberSmall}>目标：{d.first_step_goal}</Text>
+              <MathText text={`目标：${d.first_step_goal}`} style={styles.amberSmall} />
               <Pressable onPress={() => onToggleRevealDrill(idx)} style={styles.outlineChip}>
                 <Text style={styles.outlineChipText}>
                   {revealedDrillIdx[idx] ? '收起核对线索' : '写完第一步后点此核对线索'}
                 </Text>
               </Pressable>
               {revealedDrillIdx[idx] && (
-                <Text style={styles.emeraldText}>线索：{d.self_check_clue}</Text>
+                <MathText text={`线索：${d.self_check_clue}`} style={styles.emeraldText} />
               )}
             </View>
           ))}
@@ -253,9 +253,11 @@ const DeskHistorySection = React.memo(function DeskHistorySection({
               {item.study_date} · {item.experiment_mode === 'B_vision' ? 'B 纸面' : 'A 计时'} ·{' '}
               {formatDuration(item.duration_sec)} · {item.hints_count} 条提示
             </Text>
-            {item.park_note ? <Text style={styles.logNote}>{item.park_note}</Text> : null}
+            {item.park_note ? (
+              <MathText text={item.park_note} style={styles.logNote} />
+            ) : null}
             {item.transfer_prompt ? (
-              <Text style={styles.amberSmall}>{item.transfer_prompt}</Text>
+              <MathText text={item.transfer_prompt} style={styles.amberSmall} />
             ) : null}
           </View>
 

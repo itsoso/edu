@@ -1,18 +1,11 @@
 /**
- * MathText — 自动检测并渲染数学公式的文本组件.
+ * MathText — 自动检测并渲染数学/科学公式的文本组件.
  *
- * 策略:
- * 1. 已有 $...$ LaTeX → 直接渲染
- * 2. 检测"数学片段" → 贪婪匹配连续数学字符 → 包成 $...$
- * 3. 纯中文/纯文本 → 不做任何处理
- *
- * "数学片段"定义:
- *   以 √ / 字母 / 数字 / ( 开头, 后续包含运算符 (+−×÷=≤≥≠<>^)
- *   或 √ / ² ³ 等数学标记的连续序列.
- *
- * 用法:
- *   <MathText text="若√(bx1-x2)+√(bx2-cx1)=0" />
- *   <MathText text="bx²+(4b-3)x+3(b-3)=0" />
+ * 支持:
+ * 1. 显式 LaTeX 分隔符: $$...$$ / \[...\] (块级), $...$ / \(...\) (行内), 含 \$ 转义与未闭合 $ 容错
+ * 2. 裸 LaTeX 命令: \frac, \sqrt, \triangle, \angle, \text{CaCO}_3, \Omega, \perp, \parallel 等
+ * 3. 伪数学文本自动识别与转写 (如 √(bx1-x2)=0, bx²+4x=0, 0 <= x <= 2)
+ * 4. URL 安全保护, 纯中文/纯文本直出零开销
  */
 import { useMemo } from 'react'
 import katex from 'katex'
@@ -23,107 +16,324 @@ type Props = {
   className?: string
 }
 
-// 数学字符集: 能出现在数学表达式里的字符
-const MATH_CHARS = /[a-zA-Z0-9√²³⁴⁵⁶⁷⁸⁹⁰+\-*/=<>≤≥≠≈±×÷^_()\[\]{},.\s]/
-const MATH_SIGNAL = /[√²³⁴⁵⁶⁷⁸⁹⁰^=≤≥≠±×÷]/  // 表明"这是数学不是普通文字"的信号字符
+export type MathSegment = {
+  text: string
+  isMath: boolean
+  isRawLatex?: boolean
+  display?: boolean
+}
+
+const MATH_CHARS = /[a-zA-Z0-9\\√²³⁴⁵⁶⁷⁸⁹⁰°△∠⊥∥πΩ+\-*/=<>≤≥≠≈±×÷^_()\[\]{},. \t]/
+const MATH_SIGNAL = /[√²³⁴⁵⁶⁷⁸⁹⁰^=≤≥≠±×÷△∠⊥∥]/
+const CJK = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/
+
+const BARE_LATEX_CMD_SOURCE =
+  '\\\\(?:frac|dfrac|tfrac|sqrt|triangle|angle|perp|parallel|cong|sim|leq|le|geq|ge|neq|ne|pm|mp|times|div|cdot|approx|equiv|infty|alpha|beta|gamma|delta|theta|lambda|mu|pi|rho|sigma|omega|Delta|Omega|Sigma|Phi|Psi|circ|degree|text|mathrm|mathbf|overline|overrightarrow|vec|hat|bar|sin|cos|tan|cot|log|ln|lg|lim|sum|int|left|right|uparrow|downarrow|rightarrow|leftrightarrow|Rightarrow|Leftrightarrow|because|therefore)\\b'
+
+const BARE_LATEX_CMD = new RegExp(BARE_LATEX_CMD_SOURCE)
+const BARE_LATEX_CMD_GLOBAL = new RegExp(BARE_LATEX_CMD_SOURCE, 'g')
+
+const UNCLOSED_LATEX_CMD =
+  /\\(?:frac|dfrac|tfrac|sqrt|cdot|left|right|sum|int|times|div|leq|le|geq|ge|neq|ne|pm|mp|approx|infty|alpha|beta|gamma|theta|pi|rho|Omega|Delta|triangle|angle|perp|parallel|cong|sim|circ|text|mathrm|uparrow|downarrow|rightarrow)\b/
+
+const URL_REGEX = /https?:\/\/[^\s\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+/g
 
 /**
- * 把含数学的文本拆成 [文本段, 数学段, 文本段, ...].
- *
- * 核心策略: 找到"数学信号字符" → 向左右扩展到连续数学字符的边界 → 整段标记为数学.
- * 没有信号字符的纯字母数字不会被误判为数学.
+ * 找到从 openBrace ('{') 开始匹配的闭合 '}' 索引; 未找到则返回 -1.
  */
-function splitMathSegments(raw: string): { text: string; isMath: boolean; isRawLatex?: boolean }[] {
-  // 如果已有 $...$ 分隔符, 用它. 标记 isRawLatex=true 表示已经是 LaTeX, 不需要 toLatex()
-  if (raw.includes('$')) {
-    return splitByDollar(raw).map((s) => ({
-      ...s,
-      isRawLatex: s.isMath, // $...$ 里的内容已经是 LaTeX
-    }))
+function findMatchingBrace(s: string, openBrace: number): number {
+  if (s[openBrace] !== '{') return -1
+  let depth = 0
+  for (let i = openBrace; i < s.length; i++) {
+    if (s[i] === '\\' && i + 1 < s.length) {
+      i++
+      continue
+    }
+    if (s[i] === '{') depth++
+    else if (s[i] === '}') {
+      depth--
+      if (depth === 0) return i
+    }
   }
+  return -1
+}
 
-  // 没有任何数学信号, 纯文本
-  if (!MATH_SIGNAL.test(raw)) {
-    return [{ text: raw, isMath: false }]
-  }
+/**
+ * 确定性字符扫描器: 拆分 $$...$$, \[...\], \(...\), $...$ 与转义 \$.
+ */
+function splitByDelimiters(raw: string): MathSegment[] {
+  const segments: MathSegment[] = []
+  let plainStart = 0
+  let i = 0
 
-  // 找所有数学信号字符的位置, 向左右扩展
-  const isMathChar = new Array(raw.length).fill(false)
-
-  for (let i = 0; i < raw.length; i++) {
-    if (MATH_SIGNAL.test(raw[i])) {
-      // 标记这个位置及其左右连续的数学字符
-      isMathChar[i] = true
-      // 向左扩展
-      for (let j = i - 1; j >= 0; j--) {
-        if (MATH_CHARS.test(raw[j]) && !/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(raw[j])) {
-          isMathChar[j] = true
-        } else break
-      }
-      // 向右扩展
-      for (let j = i + 1; j < raw.length; j++) {
-        if (MATH_CHARS.test(raw[j]) && !/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(raw[j])) {
-          isMathChar[j] = true
-        } else break
-      }
+  const flushPlain = (end: number) => {
+    if (end > plainStart) {
+      segments.push({ text: raw.slice(plainStart, end), isMath: false })
     }
   }
 
-  // 合并连续段
-  const segments: { text: string; isMath: boolean }[] = []
-  let i = 0
   while (i < raw.length) {
-    const math = isMathChar[i]
+    const ch = raw[i]
+
+    // 转义 \$ -> 字面量 $, 不触发公式
+    if (ch === '\\' && raw[i + 1] === '$') {
+      flushPlain(i)
+      segments.push({ text: '$', isMath: false })
+      i += 2
+      plainStart = i
+      continue
+    }
+
+    // 块级 \[...\]
+    if (ch === '\\' && raw[i + 1] === '[') {
+      const end = raw.indexOf('\\]', i + 2)
+      if (end >= 0) {
+        const inner = raw.slice(i + 2, end).trim()
+        if (inner.length > 0) {
+          flushPlain(i)
+          segments.push({ text: inner, isMath: true, isRawLatex: true, display: true })
+          i = end + 2
+          plainStart = i
+          continue
+        }
+      }
+      i += 2
+      continue
+    }
+
+    // 行内 \(...\)
+    if (ch === '\\' && raw[i + 1] === '(') {
+      const end = raw.indexOf('\\)', i + 2)
+      if (end >= 0) {
+        const inner = raw.slice(i + 2, end).trim()
+        if (inner.length > 0) {
+          flushPlain(i)
+          segments.push({ text: inner, isMath: true, isRawLatex: true, display: false })
+          i = end + 2
+          plainStart = i
+          continue
+        }
+      }
+      i += 2
+      continue
+    }
+
+    // 块级 $$...$$ (允许跨行)
+    if (ch === '$' && raw[i + 1] === '$') {
+      const end = raw.indexOf('$$', i + 2)
+      if (end >= 0) {
+        const inner = raw.slice(i + 2, end).trim()
+        if (inner.length > 0) {
+          flushPlain(i)
+          segments.push({ text: inner, isMath: true, isRawLatex: true, display: true })
+          i = end + 2
+          plainStart = i
+          continue
+        }
+      }
+      i += 2
+      continue
+    }
+
+    // 行内 $...$ (不跨 \n\n)
+    if (ch === '$') {
+      let end = -1
+      let j = i + 1
+      while (j < raw.length) {
+        if (raw[j] === '\\' && j + 1 < raw.length && raw[j + 1] === '$') {
+          j += 2
+          continue
+        }
+        if (raw[j] === '\n' && raw[j + 1] === '\n') {
+          break
+        }
+        if (raw[j] === '$') {
+          end = j
+          break
+        }
+        j++
+      }
+
+      if (end > i + 1) {
+        const inner = raw.slice(i + 1, end)
+        if (inner.trim().length > 0) {
+          flushPlain(i)
+          segments.push({ text: inner, isMath: true, isRawLatex: true, display: false })
+          i = end + 1
+          plainStart = i
+          continue
+        }
+        i = end + 1
+        continue
+      }
+
+      // 容错: 未闭合尾部 $ 且包含明确 LaTeX 命令 -> 恢复为行内公式
+      const paraEnd = raw.indexOf('\n\n', i + 1)
+      const tailEnd = paraEnd >= 0 ? paraEnd : raw.length
+      const tail = raw.slice(i + 1, tailEnd)
+      if (end === -1 && tail.trim().length > 0 && UNCLOSED_LATEX_CMD.test(tail)) {
+        flushPlain(i)
+        segments.push({ text: tail, isMath: true, isRawLatex: true, display: false })
+        i = tailEnd
+        plainStart = i
+        continue
+      }
+    }
+
+    i++
+  }
+
+  flushPlain(raw.length)
+  return segments
+}
+
+function splitNonUrlChunkForMath(chunk: string): MathSegment[] {
+  if (!BARE_LATEX_CMD.test(chunk) && !MATH_SIGNAL.test(chunk)) {
+    return [{ text: chunk, isMath: false }]
+  }
+
+  const mask = new Array<boolean>(chunk.length).fill(false)
+  const seeds: Array<{ start: number; end: number }> = []
+
+  // 1) 裸 LaTeX 命令种子 (若为 \text{...}/\mathrm{...}/\mathbf{...}, 连同配对花括号一起保护)
+  BARE_LATEX_CMD_GLOBAL.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = BARE_LATEX_CMD_GLOBAL.exec(chunk)) !== null) {
+    const start = match.index
+    let end = start + match[0].length
+    const cmd = match[0]
+    if ((cmd === '\\text' || cmd === '\\mathrm' || cmd === '\\mathbf') && chunk[end] === '{') {
+      const close = findMatchingBrace(chunk, end)
+      if (close > end) end = close + 1
+    }
+    for (let k = start; k < end; k++) mask[k] = true
+    seeds.push({ start, end })
+  }
+
+  // 2) 数学符号种子
+  for (let i = 0; i < chunk.length; i++) {
+    if (MATH_SIGNAL.test(chunk[i])) {
+      mask[i] = true
+      seeds.push({ start: i, end: i + 1 })
+    }
+  }
+
+  // 3) 向左右扩展连续数学字符 (不跨中文与换行)
+  for (const seed of seeds) {
+    for (let j = seed.start - 1; j >= 0; j--) {
+      if (MATH_CHARS.test(chunk[j]) && !CJK.test(chunk[j])) {
+        mask[j] = true
+      } else break
+    }
+    for (let j = seed.end; j < chunk.length; ) {
+      if (
+        (chunk.startsWith('\\text{', j) ||
+          chunk.startsWith('\\mathrm{', j) ||
+          chunk.startsWith('\\mathbf{', j))
+      ) {
+        const openBrace = chunk.indexOf('{', j)
+        const close = findMatchingBrace(chunk, openBrace)
+        if (close > openBrace) {
+          for (let k = j; k <= close; k++) mask[k] = true
+          j = close + 1
+          continue
+        }
+      }
+      if (MATH_CHARS.test(chunk[j]) && !CJK.test(chunk[j])) {
+        mask[j] = true
+        j++
+      } else break
+    }
+  }
+
+  // 4) 合并连续段, 并把首尾空白及末尾英文句读剥离回纯文本 (保证 100% 无损拼接)
+  const segments: MathSegment[] = []
+  let i = 0
+  while (i < chunk.length) {
+    const isMath = mask[i]
     let j = i + 1
-    while (j < raw.length && isMathChar[j] === math) j++
-    const chunk = raw.slice(i, j).trim()
-    if (chunk) {
-      segments.push({ text: raw.slice(i, j), isMath: math })
+    while (j < chunk.length && mask[j] === isMath) j++
+    const slice = chunk.slice(i, j)
+    if (!isMath) {
+      segments.push({ text: slice, isMath: false })
     } else {
-      segments.push({ text: raw.slice(i, j), isMath: false })
+      const leadMatch = slice.match(/^[ \t]+/)
+      const lead = leadMatch ? leadMatch[0] : ''
+      const afterLead = slice.slice(lead.length)
+      const trailMatch = afterLead.match(/[,.;: \t]+$/)
+      const trail = trailMatch ? trailMatch[0] : ''
+      const core = afterLead.slice(0, afterLead.length - trail.length)
+      if (lead) segments.push({ text: lead, isMath: false })
+      if (core) {
+        segments.push({
+          text: core,
+          isMath: true,
+          isRawLatex: core.includes('\\'),
+          display: false,
+        })
+      }
+      if (trail) segments.push({ text: trail, isMath: false })
     }
     i = j
   }
   return segments
 }
 
-function splitByDollar(raw: string): { text: string; isMath: boolean }[] {
-  const segments: { text: string; isMath: boolean }[] = []
-  const regex = /\$([^$]+)\$/g
-  let lastIndex = 0
-  let match: RegExpExecArray | null
-  while ((match = regex.exec(raw)) !== null) {
-    if (match.index > lastIndex) {
-      segments.push({ text: raw.slice(lastIndex, match.index), isMath: false })
+function splitPlainTextForMath(raw: string): MathSegment[] {
+  if (!raw) return []
+  if (!BARE_LATEX_CMD.test(raw) && !MATH_SIGNAL.test(raw)) {
+    return [{ text: raw, isMath: false }]
+  }
+
+  // 保护 URL, 防止 ?code=123 等参数被误判为公式
+  const out: MathSegment[] = []
+  URL_REGEX.lastIndex = 0
+  let last = 0
+  let m: RegExpExecArray | null
+  while ((m = URL_REGEX.exec(raw)) !== null) {
+    if (m.index > last) {
+      out.push(...splitNonUrlChunkForMath(raw.slice(last, m.index)))
     }
-    segments.push({ text: match[1], isMath: true })
-    lastIndex = regex.lastIndex
+    out.push({ text: m[0], isMath: false })
+    last = m.index + m[0].length
   }
-  // 容错: 余下文本里若有未闭合 $ 且 $ 后含 LaTeX 命令, 把 $ 之后到末尾当作 math.
-  // (LLM 生成时偶尔遗漏闭合 $, 不容错就整段不渲染)
-  const tail = raw.slice(lastIndex)
-  const lonelyDollar = tail.indexOf('$')
-  const hasLatexCmd = /\\(frac|sqrt|cdot|left|right|sum|int|times|div|leq|geq|neq|pm|approx|infty|alpha|beta|theta|pi)\b/.test(tail)
-  if (lonelyDollar >= 0 && hasLatexCmd) {
-    if (lonelyDollar > 0) segments.push({ text: tail.slice(0, lonelyDollar), isMath: false })
-    segments.push({ text: tail.slice(lonelyDollar + 1), isMath: true })
-  } else if (tail.length > 0) {
-    segments.push({ text: tail, isMath: false })
+  if (last < raw.length) {
+    out.push(...splitNonUrlChunkForMath(raw.slice(last)))
   }
-  return segments
+  return out
 }
 
 /**
- * 把伪数学文本转成 LaTeX.
- * √(expr) → \sqrt{expr}
- * x1 → x_{1}
- * ² → ^{2}
- * bx² → bx^{2}
+ * 把含数学/科学公式的文本拆成 [文本段, 数学段, ...].
  */
-function toLatex(expr: string): string {
+export function splitMathSegments(raw: string): MathSegment[] {
+  if (!raw) return [{ text: raw, isMath: false }]
+  const hasExplicit = raw.includes('$') || raw.includes('\\(') || raw.includes('\\[')
+  const base = hasExplicit ? splitByDelimiters(raw) : [{ text: raw, isMath: false }]
+  const out: MathSegment[] = []
+  for (const seg of base) {
+    const expanded = seg.isMath ? [seg] : splitPlainTextForMath(seg.text)
+    for (const part of expanded) {
+      if (!part.isMath && out.length > 0 && !out[out.length - 1].isMath) {
+        out[out.length - 1] = {
+          text: out[out.length - 1].text + part.text,
+          isMath: false,
+        }
+      } else {
+        out.push(part)
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * 把伪数学/伪科学文本转成 LaTeX.
+ */
+export function toLatex(expr: string): string {
   let s = expr.trim()
 
-  // √(expr) → \sqrt{expr}  (支持中英文括号)
+  // √(expr) → \sqrt{expr} (支持中英文括号)
   s = s.replace(/√[（(]([^)）]+)[)）]/g, (_, inner) => `\\sqrt{${toLatex(inner)}}`)
   // 独立 √x → \sqrt{x}
   s = s.replace(/√(\w+)/g, (_, inner) => `\\sqrt{${inner}}`)
@@ -137,10 +347,16 @@ function toLatex(expr: string): string {
     s = s.replace(new RegExp(sup, 'g'), `^{${num}}`)
   }
 
-  // 变量下标: x1 → x_{1}, 但不影响纯数字如 123
+  // 变量下标: x1 → x_{1}, H2O → H_{2}O (不影响纯数字如 123)
   s = s.replace(/([a-zA-Z])(\d+)(?![}\d])/g, '$1_{$2}')
 
-  // ×→\times  ÷→\div  ≤→\leq  ≥→\geq  ≠→\neq  ±→\pm
+  // ASCII 比较符
+  s = s.replace(/<=/g, '\\leq ')
+  s = s.replace(/>=/g, '\\geq ')
+  s = s.replace(/!=/g, '\\neq ')
+
+  // 常见数学与科学 Unicode 符号
+  s = s.replace(/°/g, '^{\\circ}')
   s = s.replace(/×/g, '\\times ')
   s = s.replace(/÷/g, '\\div ')
   s = s.replace(/≤/g, '\\leq ')
@@ -148,40 +364,70 @@ function toLatex(expr: string): string {
   s = s.replace(/≠/g, '\\neq ')
   s = s.replace(/±/g, '\\pm ')
   s = s.replace(/≈/g, '\\approx ')
+  s = s.replace(/△/g, '\\triangle ')
+  s = s.replace(/∠/g, '\\angle ')
+  s = s.replace(/⊥/g, '\\perp ')
+  s = s.replace(/∥/g, '\\parallel ')
+  s = s.replace(/π/g, '\\pi ')
+  s = s.replace(/Ω/g, '\\Omega ')
+  s = s.replace(/↑/g, '\\uparrow ')
+  s = s.replace(/↓/g, '\\downarrow ')
 
   return s
 }
 
+/**
+ * 修复 LLM 生成 LaTeX 时常见错误:
+ *  - 缺反斜杠: sqrt{x} → \sqrt{x}, frac{a}{b} → \frac{a}{b}, text{CaCO}_3 → \text{CaCO}_3
+ *  - 混入 Unicode 符号: ° / ² / ³ / × / △ / ∠ / ⊥ / ∥ / ↑ / ↓ / π / Ω 等
+ */
+export function fixCommonLatex(s: string): string {
+  let out = s
+  out = out.replace(
+    /(^|[^\\a-zA-Z])(sqrt|frac|dfrac|tfrac|cdot|times|div|leq|geq|neq|pm|approx|infty|alpha|beta|gamma|theta|pi|rho|Omega|Delta|sum|int|left|right|triangle|angle|perp|parallel|cong|uparrow|downarrow|rightarrow)\b/g,
+    '$1\\$2'
+  )
+  out = out.replace(/(^|[^\\a-zA-Z])(text|mathrm)(?=\{)/g, '$1\\$2')
+
+  out = out.replace(/°/g, '^{\\circ}')
+  out = out.replace(/²/g, '^{2}')
+  out = out.replace(/³/g, '^{3}')
+  out = out.replace(/×/g, '\\times ')
+  out = out.replace(/÷/g, '\\div ')
+  out = out.replace(/≤/g, '\\leq ')
+  out = out.replace(/≥/g, '\\geq ')
+  out = out.replace(/≠/g, '\\neq ')
+  out = out.replace(/±/g, '\\pm ')
+  out = out.replace(/≈/g, '\\approx ')
+  out = out.replace(/△/g, '\\triangle ')
+  out = out.replace(/∠/g, '\\angle ')
+  out = out.replace(/⊥/g, '\\perp ')
+  out = out.replace(/∥/g, '\\parallel ')
+  out = out.replace(/↑/g, '\\uparrow ')
+  out = out.replace(/↓/g, '\\downarrow ')
+  out = out.replace(/π/g, '\\pi ')
+  out = out.replace(/Ω/g, '\\Omega ')
+
+  return out
+}
+
 function renderSegments(
-  segments: { text: string; isMath: boolean; isRawLatex?: boolean }[]
-): (string | { html: string })[] {
+  segments: MathSegment[]
+): (string | { html: string; display: boolean })[] {
   return segments.map((seg) => {
     if (!seg.isMath) return seg.text
-    // isRawLatex: $...$ 里已经是 LaTeX, 直接给 KaTeX, 不经过 toLatex()
-    // 否则 (信号扩展法匹配的伪数学): 需要 toLatex() 转换
     const latex = seg.isRawLatex ? fixCommonLatex(seg.text) : toLatex(seg.text)
+    const display = Boolean(seg.display)
     try {
       const html = katex.renderToString(latex, {
         throwOnError: false,
-        displayMode: false,
+        displayMode: display,
       })
-      return { html }
+      return { html, display }
     } catch {
-      // KaTeX 解析失败, 返回原文本 (带 $ 分隔符以便用户看到是公式)
       return seg.isRawLatex ? `$${seg.text}$` : seg.text
     }
   })
-}
-
-/** 修复 LLM 生成 LaTeX 时常见错误:
- *  - 缺反斜杠: sqrt{x} → \sqrt{x}, frac{a}{b} → \frac{a}{b}
- *  - 不闭合: \frac{1sqrt{2}+1} → \frac{1}{\sqrt{2}+1}  (启发式)
- */
-function fixCommonLatex(s: string): string {
-  let out = s
-  // 给独立的 sqrt{...} / frac{...} / cdot 等加上反斜杠
-  out = out.replace(/(^|[^\\a-zA-Z])(sqrt|frac|cdot|times|div|leq|geq|neq|pm|approx|infty|alpha|beta|theta|pi|sum|int|left|right)\b/g, '$1\\$2')
-  return out
 }
 
 export default function MathText({ text, className }: Props) {
@@ -200,6 +446,12 @@ export default function MathText({ text, className }: Props) {
       {parts.map((part, i) =>
         typeof part === 'string' ? (
           <span key={i}>{part}</span>
+        ) : part.display ? (
+          <span
+            key={i}
+            className="block my-1.5 overflow-x-auto"
+            dangerouslySetInnerHTML={{ __html: part.html }}
+          />
         ) : (
           <span key={i} dangerouslySetInnerHTML={{ __html: part.html }} />
         )
