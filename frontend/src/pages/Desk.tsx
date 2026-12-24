@@ -11,11 +11,16 @@ import {
   DeskSessionState,
   DeskSubject,
   DeskVerificationResult,
+  DeskWeekendDrillResponse,
+  DeskYesterdayReviewItem,
+  DeskYesterdayReviewResponse,
 } from '../api'
 import { useAuth } from '../auth'
 import DeskWebLiveView, { WebCropBox } from '../components/DeskWebLiveView'
+import DeskWebMicroBoard from '../components/DeskWebMicroBoard'
 import MathText from '../components/MathText'
 import QrCodeSvg from '../components/QrCodeSvg'
+import { isWebSpeechSupported, speakDeskText, stopDeskSpeech } from '../lib/deskSpeech'
 
 type FocusBox = { x1: number; y1: number; x2: number; y2: number }
 
@@ -54,6 +59,19 @@ export default function Desk() {
   const [logs, setLogs] = useState<DeskLogItem[]>([])
   const [stats, setStats] = useState<DeskExperimentStats | null>(null)
   const [showStats, setShowStats] = useState(false)
+  const [yesterdayReview, setYesterdayReview] = useState<DeskYesterdayReviewResponse | null>(null)
+  const [reviewBusyId, setReviewBusyId] = useState<number | null>(null)
+  const [historySubject, setHistorySubject] = useState<'all' | DeskSubject>('all')
+  const [weekendDrill, setWeekendDrill] = useState<DeskWeekendDrillResponse | null>(null)
+  const [weekendDrillBusy, setWeekendDrillBusy] = useState(false)
+  const [revealedDrillIdx, setRevealedDrillIdx] = useState<Record<number, boolean>>({})
+  const [ttsEnabled, setTtsEnabled] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && window.localStorage?.getItem('edu.desk.webTts') === '1'
+    } catch {
+      return false
+    }
+  })
   const [error, setError] = useState<string | null>(null)
 
   // 开题表单状态
@@ -73,6 +91,8 @@ export default function Desk() {
   const [dismissedVerifyTs, setDismissedVerifyTs] = useState<number | null>(null)
   const [retryPresolveBusy, setRetryPresolveBusy] = useState(false)
   const [showCleanOverlay, setShowCleanOverlay] = useState(false)
+  const [showDraftHintOverlay, setShowDraftHintOverlay] = useState(false)
+  const [showSlipDraftOverlay, setShowSlipDraftOverlay] = useState(false)
   const [showExtractPreview, setShowExtractPreview] = useState(false)
   const [showHwGuide, setShowHwGuide] = useState(false)
   const [copiedHwCmd, setCopiedHwCmd] = useState(false)
@@ -106,25 +126,31 @@ export default function Desk() {
 
   const loadHistory = useCallback(async () => {
     try {
-      const [items, st] = await Promise.all([api.listDeskLogs(14), api.getDeskStats(14)])
+      const [items, st, yr] = await Promise.all([
+        api.listDeskLogs(14),
+        api.getDeskStats(14),
+        api.getDeskYesterdayReview ? api.getDeskYesterdayReview(5, 14).catch(() => null) : Promise.resolve(null),
+      ])
       setLogs(items)
       setStats(st)
+      if (yr) setYesterdayReview(yr)
     } catch {
       /* ignore */
     }
   }, [])
 
-  // 初始化: 加载模型配置 + 自动续接活跃会话 (刷新/切页回来免重新扫码) + 最近 14 天实验记录
+  // 初始化: 加载模型配置 + 自动续接活跃会话 (刷新/切页回来免重新扫码) + 最近 14 天实验记录 + 昨晚微复盘
   useEffect(() => {
     if (!isStudent) return
     let active = true
     void (async () => {
       try {
-        const [cfg, activeRes, recent, st] = await Promise.all([
+        const [cfg, activeRes, recent, st, yr] = await Promise.all([
           api.getDeskConfig(),
           api.getActiveDeskSession().catch(() => ({ session: null })),
           api.listDeskLogs(14),
           api.getDeskStats(14).catch(() => null),
+          api.getDeskYesterdayReview ? api.getDeskYesterdayReview(5, 14).catch(() => null) : Promise.resolve(null),
         ])
         if (!active) return
         setConfig(cfg)
@@ -133,6 +159,7 @@ export default function Desk() {
         }
         setLogs(recent)
         setStats(st)
+        if (yr) setYesterdayReview(yr)
       } catch (e: any) {
         if (active) setError(e?.message || '初始化失败')
       }
@@ -141,6 +168,13 @@ export default function Desk() {
       active = false
     }
   }, [isStudent])
+
+  // 组件卸载时停止浏览器朗读
+  useEffect(() => {
+    return () => {
+      stopDeskSpeech()
+    }
+  }, [])
 
   // iPad 做题期间自动保持防息屏常亮 (Screen Wake Lock), 带 cancelled 守卫消除异步释放竞态
   useEffect(() => {
@@ -504,6 +538,86 @@ export default function Desk() {
     }
   }
 
+  const handleToggleTts = () => {
+    setTtsEnabled((prev) => {
+      const next = !prev
+      if (!next) stopDeskSpeech()
+      try {
+        window.localStorage?.setItem('edu.desk.webTts', next ? '1' : '0')
+      } catch {
+        /* ignore */
+      }
+      return next
+    })
+  }
+
+  const handleDismissSlipAlert = async () => {
+    if (!session?.session_id) return
+    try {
+      const st = await api.dismissDeskSlipAlert(session.session_id)
+      setSession(st)
+      setShowSlipDraftOverlay(false)
+    } catch (e: any) {
+      setError(e?.message || '关闭提醒失败')
+    }
+  }
+
+  const handleStartRedoFromMistake = async (
+    item: DeskYesterdayReviewItem,
+    redoMode: 'fading_1' | 'solo_0'
+  ) => {
+    if (reviewBusyId !== null) return
+    setError(null)
+    setReviewBusyId(item.id)
+    try {
+      let current = session
+      if (!current || current.ended) {
+        current = await api.createDeskSession({
+          experiment_mode: experimentMode,
+          sleep_guard_enabled: sleepGuard,
+          sleep_guard_hour: 22,
+          default_subject: item.subject || subject,
+        })
+      }
+      const st = await api.startDeskProblemFromMistake(current.session_id, {
+        ...(item.saved_mistake_id ? { mistake_id: item.saved_mistake_id } : {}),
+        log_id: item.id,
+        redo_mode: redoMode,
+        preset,
+      })
+      setSession(st)
+      setActiveHint(null)
+      setActiveVerification(null)
+      setShowCleanOverlay(false)
+      setShowDraftHintOverlay(false)
+      setShowSlipDraftOverlay(false)
+      setShowCorrection(false)
+      setStatusNotice(
+        redoMode === 'solo_0' ? '🏆 已开启零提示独立挑战' : '已上灯杆重做，本题最多 1 条线索'
+      )
+      window.setTimeout(() => setStatusNotice(null), 3200)
+    } catch (e: any) {
+      setError(e?.message || '启动重做失败，请稍后重试')
+    } finally {
+      setReviewBusyId(null)
+    }
+  }
+
+  const handleGenerateWeekendDrill = async () => {
+    if (weekendDrillBusy) return
+    setWeekendDrillBusy(true)
+    setError(null)
+    try {
+      const res = await api.getDeskWeekendDrill(14, historySubject)
+      setWeekendDrill(res)
+      setRevealedDrillIdx({})
+    } catch (e: any) {
+      setError(e?.message || '生成周末微练卡失败，请稍后再试')
+    } finally {
+      setWeekendDrillBusy(false)
+    }
+  }
+
   const handleReopenLastHint = () => {
     const list = session?.problem?.hints_given || []
     if (list.length === 0) return
@@ -513,6 +627,8 @@ export default function Desk() {
       action: 'ask_question',
       question: last.question,
       region: last.region || null,
+      draft_region: last.draft_region || null,
+      micro_board: last.micro_board || null,
       show_clean_diagram: Boolean(last.show_clean_diagram),
       hint_level: last.level,
       hints_used: list.length,
@@ -520,12 +636,15 @@ export default function Desk() {
       source: last.source,
     })
     setShowCorrection(false)
+    setShowDraftHintOverlay(false)
   }
 
   const handleRequestHint = async (opts?: {
     inlineDraftB64?: string
     studentNote?: string
     focusRegion?: FocusBox
+    skipMicroCheck?: boolean
+    microCheckChoice?: string
   }) => {
     if (!session?.problem || hintLoading) return
     setError(null)
@@ -543,6 +662,8 @@ export default function Desk() {
         draft_image_b64: opts?.inlineDraftB64,
         student_note: composedNote,
         focus_region: opts?.focusRegion,
+        ...(opts?.skipMicroCheck ? { skip_micro_check: true } : {}),
+        ...(opts?.microCheckChoice ? { micro_check_choice: opts.microCheckChoice } : {}),
       })
       if (seq !== reqSeqRef.current) return
       if (res.action === 'stale_discarded') {
@@ -552,8 +673,18 @@ export default function Desk() {
         hintShownAtRef.current = Date.now()
         setActiveHint(res)
         setShowCleanOverlay(false)
+        setShowDraftHintOverlay(false)
         setShowCorrection(false)
         setClarifyReply('')
+        if (ttsEnabled) {
+          const speakText =
+            res.action === 'micro_check'
+              ? res.micro_check?.prompt || res.question || ''
+              : res.action === 'hold'
+                ? '方向已经对了，最后一步留给你自己写完。'
+                : res.question || ''
+          if (speakText) speakDeskText(speakText)
+        }
       }
       const st = await api.getDeskSession(session.session_id)
       if (seq === reqSeqRef.current) {
@@ -692,11 +823,15 @@ export default function Desk() {
     logId: number,
     status: 'step1_ok' | 'full_ok' | 'skipped'
   ) => {
+    if (reviewBusyId !== null) return
+    setReviewBusyId(logId)
     try {
       await api.updateDeskTransfer(logId, status)
       await loadHistory()
     } catch {
       /* ignore */
+    } finally {
+      setReviewBusyId(null)
     }
   }
 
@@ -732,6 +867,11 @@ export default function Desk() {
   const rawVerification = activeVerification ?? problem?.last_verification ?? null
   const displayedVerification =
     rawVerification && rawVerification.ts !== dismissedVerifyTs ? rawVerification : null
+  const visibleLogs =
+    historySubject === 'all'
+      ? logs
+      : logs.filter((item) => (item.subject || '数学') === historySubject)
+  const speechAvailable = isWebSpeechSupported()
 
   return (
     <div className="min-h-screen bg-[#0c1f1b] text-[#f3f5ec] flex flex-col">
@@ -754,6 +894,19 @@ export default function Desk() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
+            {speechAvailable && (
+              <button
+                type="button"
+                onClick={handleToggleTts}
+                className={`rounded-full border px-3 py-1 transition ${
+                  ttsEnabled
+                    ? 'border-[#4d937e] bg-[#1b4a3d] text-[#dcf7e7]'
+                    : 'border-[#275148] bg-[#122b26] text-[#9eb9ad] hover:bg-[#173932]'
+                }`}
+              >
+                {ttsEnabled ? '🔊 轻声朗读开' : '🔇 静音'}
+              </button>
+            )}
             {session && !session.ended && (
               <>
                 <span
@@ -1289,6 +1442,56 @@ export default function Desk() {
               </div>
             )}
 
+            {/* 草稿防呆静默哨兵顶部轻胶囊（仅抓高置信度低级算错/抄错，不占提示次数） */}
+            {problem.slip_alert && !session?.paused && (
+              <div className="mt-4 rounded-2xl border border-amber-400/45 bg-amber-950/35 px-4 py-3 text-left space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1 text-xs sm:text-sm font-medium text-amber-100">
+                    <MathText text={`💡 ${problem.slip_alert.message}`} />
+                  </div>
+                  <div className="flex items-center gap-2 text-xs">
+                    {problem.draft_frame_count > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowSlipDraftOverlay((v) => !v)}
+                        className="rounded-lg border border-amber-400/40 bg-amber-900/40 px-2.5 py-1 text-amber-100 hover:bg-amber-900/60"
+                      >
+                        {showSlipDraftOverlay ? '收起该行' : '🎯 看该行'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleDismissSlipAlert()}
+                      className="rounded-lg border border-[#3a6357] px-2.5 py-1 text-[#d4e8dd] hover:bg-[#183d35]"
+                    >
+                      知道了
+                    </button>
+                  </div>
+                </div>
+                {showSlipDraftOverlay && problem.draft_frame_count > 0 && (
+                  <div className="relative mx-auto max-w-md overflow-hidden rounded-xl border border-amber-400/40 bg-black/45">
+                    <img
+                      src={`/api/desk/sessions/${session?.session_id}/draft-frame?rev=${problem.draft_revision}`}
+                      alt="草稿防呆疑点行"
+                      className="max-h-52 w-full object-contain"
+                    />
+                    {problem.slip_alert.focus_bbox && (
+                      <div
+                        title={problem.slip_alert.line_ref || '复核此处'}
+                        style={{
+                          left: `${problem.slip_alert.focus_bbox[0] * 100}%`,
+                          top: `${problem.slip_alert.focus_bbox[1] * 100}%`,
+                          width: `${(problem.slip_alert.focus_bbox[2] - problem.slip_alert.focus_bbox[0]) * 100}%`,
+                          height: `${(problem.slip_alert.focus_bbox[3] - problem.slip_alert.focus_bbox[1]) * 100}%`,
+                        }}
+                        className="pointer-events-none absolute rounded-lg border-2 border-amber-300 bg-amber-300/15 shadow-[0_0_16px_rgba(251,191,36,0.45)]"
+                      />
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* 写完秒核对解答结果横幅（不扣提示次数 · 绝不剧透答案） */}
             {displayedVerification && !session?.paused && (
               <div
@@ -1456,17 +1659,58 @@ export default function Desk() {
                   <div className="text-xs tracking-[0.16em] text-[#bfe0cc]">
                     {activeHint.action === 'clarify_reading'
                       ? '先确认一下笔迹（不计入提示次数）'
-                      : activeHint.action === 'hold'
-                        ? '快做出来啦'
-                        : `线索 ${activeHint.hint_level || hintsUsed} / ${maxHints}`}
+                      : activeHint.action === 'micro_check'
+                        ? '先做个 1 秒微判断（答完给更准线索）'
+                        : activeHint.action === 'hold'
+                          ? '快做出来啦'
+                          : `线索 ${activeHint.hint_level || hintsUsed} / ${maxHints}`}
                   </div>
-                  <h2 className="text-2xl sm:text-3xl font-semibold leading-relaxed text-[#f7f8f0]">
-                    {activeHint.action === 'hold' ? (
-                      '方向已经对了，最后一步留给你自己写完。'
-                    ) : (
-                      <MathText text={activeHint.question || ''} />
-                    )}
-                  </h2>
+                  {activeHint.action === 'micro_check' ? (
+                    <div className="space-y-4">
+                      <h2 className="text-xl sm:text-2xl font-semibold leading-relaxed text-[#f7f8f0]">
+                        <MathText
+                          text={activeHint.micro_check?.prompt || activeHint.question || ''}
+                        />
+                      </h2>
+                      <div className="flex flex-col gap-2.5">
+                        {(activeHint.micro_check?.options || []).map((opt) => (
+                          <button
+                            key={opt}
+                            type="button"
+                            disabled={hintLoading}
+                            onClick={() => void handleRequestHint({ microCheckChoice: opt })}
+                            className="min-h-12 w-full rounded-2xl border border-[#48997e] bg-[#163f35] px-4 py-2.5 text-sm sm:text-base font-semibold text-[#eefbf3] transition hover:bg-[#1f5447] disabled:opacity-50"
+                          >
+                            <MathText text={`👉 ${opt}`} />
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={hintLoading}
+                        onClick={() => void handleRequestHint({ skipMicroCheck: true })}
+                        className="text-xs text-[#a5c5b8] underline hover:text-[#dcf1e5] disabled:opacity-50"
+                      >
+                        我真卡住了，直接看下一条线索 →
+                      </button>
+                    </div>
+                  ) : (
+                    <h2 className="text-2xl sm:text-3xl font-semibold leading-relaxed text-[#f7f8f0]">
+                      {activeHint.action === 'hold' ? (
+                        '方向已经对了，最后一步留给你自己写完。'
+                      ) : (
+                        <MathText text={activeHint.question || ''} />
+                      )}
+                    </h2>
+                  )}
+
+                  {/* SVG 动态示意微板书 */}
+                  {activeHint.micro_board && (
+                    <DeskWebMicroBoard
+                      board={activeHint.micro_board}
+                      onSpeakCaption={speechAvailable ? speakDeskText : undefined}
+                    />
+                  )}
 
                   {/* 笔迹澄清时提供一句话快速回复框 */}
                   {activeHint.action === 'clarify_reading' && (
@@ -1495,18 +1739,35 @@ export default function Desk() {
                     </div>
                   )}
 
-                  {/* 线索 2 可选展开: 未涂画干净原图 + 遗漏条件柔光框 (绝不画辅助线) */}
-                  {(activeHint.show_clean_diagram || activeHint.region) && problem.has_clean_frame && (
-                    <div className="pt-2">
-                      <button
-                        type="button"
-                        onClick={() => setShowCleanOverlay((v) => !v)}
-                        className="rounded-xl border border-[#3b6e61] bg-[#184138] px-4 py-2 text-xs text-[#d8efe2]"
-                      >
-                        {showCleanOverlay ? '收起干净原图' : '对照干净原图看条件'}
-                      </button>
-                      {showCleanOverlay && (
-                        <div className="relative mx-auto mt-3 max-w-md overflow-hidden rounded-2xl border border-[#316356] bg-black/40">
+                  {/* 线索可展开: 干净原图条件框 + 草稿疑点行定位 */}
+                  {((activeHint.show_clean_diagram || activeHint.region) && problem.has_clean_frame) ||
+                  (activeHint.draft_region && problem.draft_frame_count > 0) ? (
+                    <div className="space-y-3 pt-2">
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        {(activeHint.show_clean_diagram || activeHint.region) &&
+                          problem.has_clean_frame && (
+                            <button
+                              type="button"
+                              onClick={() => setShowCleanOverlay((v) => !v)}
+                              className="rounded-xl border border-[#3b6e61] bg-[#184138] px-4 py-2 text-xs text-[#d8efe2]"
+                            >
+                              {showCleanOverlay ? '收起干净原图' : '对照干净原图看条件'}
+                            </button>
+                          )}
+                        {activeHint.draft_region && problem.draft_frame_count > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowDraftHintOverlay((v) => !v)}
+                            className="rounded-xl border border-amber-400/45 bg-amber-950/35 px-4 py-2 text-xs text-amber-100"
+                          >
+                            {showDraftHintOverlay
+                              ? '收起草稿疑点行'
+                              : `🎯 查看草稿疑点行（${activeHint.draft_region.label}）`}
+                          </button>
+                        )}
+                      </div>
+                      {showCleanOverlay && problem.has_clean_frame && (
+                        <div className="relative mx-auto max-w-md overflow-hidden rounded-2xl border border-[#316356] bg-black/40">
                           <img
                             src={`/api/desk/sessions/${session?.session_id}/clean-frame?rev=${problem.clean_revision ?? problem.draft_revision}`}
                             alt="干净原题图"
@@ -1526,8 +1787,27 @@ export default function Desk() {
                           )}
                         </div>
                       )}
+                      {showDraftHintOverlay && activeHint.draft_region && problem.draft_frame_count > 0 && (
+                        <div className="relative mx-auto max-w-md overflow-hidden rounded-2xl border border-amber-400/45 bg-black/40">
+                          <img
+                            src={`/api/desk/sessions/${session?.session_id}/draft-frame?rev=${problem.draft_revision}`}
+                            alt="草稿疑点行定位"
+                            className="w-full object-contain"
+                          />
+                          <div
+                            title={activeHint.draft_region.label}
+                            style={{
+                              left: `${activeHint.draft_region.bbox[0] * 100}%`,
+                              top: `${activeHint.draft_region.bbox[1] * 100}%`,
+                              width: `${(activeHint.draft_region.bbox[2] - activeHint.draft_region.bbox[0]) * 100}%`,
+                              height: `${(activeHint.draft_region.bbox[3] - activeHint.draft_region.bbox[1]) * 100}%`,
+                            }}
+                            className="pointer-events-none absolute rounded-lg border-2 border-amber-300 bg-amber-300/15 shadow-[0_0_16px_rgba(251,191,36,0.45)]"
+                          />
+                        </div>
+                      )}
                     </div>
-                  )}
+                  ) : null}
                 </div>
               ) : pendingInvite ? (
                 <div className="max-w-lg space-y-3">
@@ -1880,7 +2160,96 @@ export default function Desk() {
           </div>
         )}
 
-        {/* 最近 14 天陪练、A/B 家庭实验统计与次日迁移复查 */}
+        {/* 昨晚 2 分钟微复盘（支持一键上灯杆重做与零提示挑战） */}
+        {!problem && yesterdayReview && yesterdayReview.items.length > 0 && (
+          <section className="rounded-3xl border border-[#28564a] bg-[#112c26] p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-[#eaf5ee]">
+                  🌙 昨晚 2 分钟微复盘（待巩固 {yesterdayReview.total_pending} 题）
+                </h2>
+                <p className="text-xs text-[#8cb4a3]">
+                  盖住旧稿独立写出第一步
+                  {(yesterdayReview.fire_compressed_count || 0) > 0
+                    ? ` · FIRe 已合并免练 ${yesterdayReview.fire_compressed_count} 道基础前驱题`
+                    : ''}
+                </p>
+              </div>
+            </div>
+            <div className="space-y-3">
+              {yesterdayReview.items.map((item) => {
+                const isBusy = reviewBusyId === item.id
+                return (
+                  <div
+                    key={item.id}
+                    className="rounded-2xl border border-[#1f483e] bg-[#0d221d] p-4 space-y-2.5"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-semibold text-[#eef6f0]">
+                        {item.subject === '科学' ? '🔬 ' : ''}
+                        {item.problem_label}
+                      </span>
+                      {item.topic_tag && (
+                        <span className="rounded-lg bg-[#193f36] px-2 py-0.5 text-[#a9d1be]">
+                          {item.topic_tag}
+                        </span>
+                      )}
+                      {item.stuck_reason_label && (
+                        <span className="rounded-lg bg-amber-950/60 px-2 py-0.5 text-amber-200">
+                          {item.stuck_reason_label}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-sm text-[#e6f3ea]">
+                      <MathText text={item.transfer_prompt} />
+                    </div>
+                    {item.park_note && (
+                      <div className="text-xs text-[#a5c5b8]">
+                        <MathText text={`昨晚记号：${item.park_note}`} />
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleStartRedoFromMistake(item, 'fading_1')}
+                        className="rounded-xl bg-[#daf1ce] px-3 py-1.5 font-semibold text-[#11392e] disabled:opacity-50"
+                      >
+                        上灯杆重做
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleStartRedoFromMistake(item, 'solo_0')}
+                        className="rounded-xl border border-amber-400/45 bg-amber-950/35 px-3 py-1.5 text-amber-100 disabled:opacity-50"
+                      >
+                        零提示挑战
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleTransferUpdate(item.id, 'step1_ok')}
+                        className="rounded-xl border border-[#2c5e52] px-2.5 py-1.5 text-[#cde6d8] hover:bg-[#194339] disabled:opacity-50"
+                      >
+                        第一步独立 ✓
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleTransferUpdate(item.id, 'full_ok')}
+                        className="rounded-xl border border-[#3c7465] px-2.5 py-1.5 text-[#c8edd9] hover:bg-[#194339] disabled:opacity-50"
+                      >
+                        整题做对 ✓
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </section>
+        )}
+
+        {/* 最近 14 天陪练、A/B 家庭实验统计、周末微练与纯净 PDF 导出 */}
         {!problem && logs.length > 0 && (
           <section className="rounded-3xl border border-[#1d3e37] bg-[#102621] p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1890,16 +2259,97 @@ export default function Desk() {
                   次日盖住旧稿，检验能否独立写出第一步
                 </span>
               </div>
-              {stats && stats.overall.count > 0 && (
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {(['all', '数学', '科学'] as const).map((sub) => (
+                  <button
+                    key={sub}
+                    type="button"
+                    onClick={() => setHistorySubject(sub)}
+                    className={`rounded-xl px-2.5 py-1.5 transition ${
+                      historySubject === sub
+                        ? 'bg-[#daf1ce] font-semibold text-[#11392e]'
+                        : 'border border-[#2a544b] text-[#b7d6c8] hover:bg-[#173a32]'
+                    }`}
+                  >
+                    {sub === 'all' ? '全部' : sub === '科学' ? '🔬 科学' : '📐 数学'}
+                  </button>
+                ))}
                 <button
                   type="button"
-                  onClick={() => setShowStats((v) => !v)}
-                  className="rounded-xl border border-[#2a544b] px-3 py-1.5 text-xs text-[#b7d6c8] hover:bg-[#173a32]"
+                  disabled={weekendDrillBusy}
+                  onClick={() => void handleGenerateWeekendDrill()}
+                  className="rounded-xl border border-[#3c7465] bg-[#163f35] px-3 py-1.5 text-[#d8f3e4] hover:bg-[#1f5447] disabled:opacity-50"
                 >
-                  {showStats ? '收起 A/B 对照' : '查看两周 A/B 对照'}
+                  {weekendDrillBusy ? '生成中…' : '🎯 生成周末第一步微练'}
                 </button>
-              )}
+                <a
+                  href={api.getDeskWorksheetPdfUrl({ days: 14, subject: historySubject })}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="rounded-xl border border-[#2a544b] px-3 py-1.5 text-[#cde6d8] hover:bg-[#173a32]"
+                >
+                  🖨️ 导出 A4 纯净错题卷 PDF
+                </a>
+                {stats && stats.overall.count > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowStats((v) => !v)}
+                    className="rounded-xl border border-[#2a544b] px-3 py-1.5 text-[#b7d6c8] hover:bg-[#173a32]"
+                  >
+                    {showStats ? '收起 A/B 对照' : '查看两周 A/B 对照'}
+                  </button>
+                )}
+              </div>
             </div>
+
+            {weekendDrill && weekendDrill.drills.length > 0 && (
+              <div className="space-y-3 rounded-2xl border border-[#2c5e52] bg-[#0d201c] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-semibold text-[#e6f5ed]">
+                    🎯 周末第一步突破微练 · 专攻「{weekendDrill.focus_label}」
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setWeekendDrill(null)}
+                    className="text-[#9ec2b2] hover:underline"
+                  >
+                    收起
+                  </button>
+                </div>
+                <div className="grid gap-3 md:grid-cols-2">
+                  {weekendDrill.drills.map((d, idx) => (
+                    <div
+                      key={`${d.title}_${idx}`}
+                      className="rounded-xl border border-[#1f483e] bg-[#122b26] p-3.5 space-y-2 text-xs"
+                    >
+                      <div className="font-semibold text-[#eef6f0]">
+                        {idx + 1}. {d.title}（{d.topic_tag}）
+                      </div>
+                      <div className="text-sm leading-relaxed text-[#ecf4ee]">
+                        <MathText text={d.problem_text} />
+                      </div>
+                      <div className="text-amber-200">
+                        <MathText text={`目标：${d.first_step_goal}`} />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRevealedDrillIdx((prev) => ({ ...prev, [idx]: !prev[idx] }))
+                        }
+                        className="rounded-lg border border-[#2f6255] px-2.5 py-1 text-[#c6e4d5] hover:bg-[#194339]"
+                      >
+                        {revealedDrillIdx[idx] ? '收起核对线索' : '写完第一步后点此核对线索'}
+                      </button>
+                      {revealedDrillIdx[idx] && (
+                        <div className="text-emerald-200">
+                          <MathText text={`线索：${d.self_check_clue}`} />
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {showStats && stats && (
               <div className="grid gap-3 sm:grid-cols-2 rounded-2xl border border-[#1f443c] bg-[#0d201c] p-4 text-xs">
@@ -1932,7 +2382,7 @@ export default function Desk() {
             )}
 
             <div className="divide-y divide-[#1b3a33]">
-              {logs.slice(0, 10).map((item) => (
+              {visibleLogs.slice(0, 10).map((item) => (
                 <div
                   key={item.id}
                   className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm"

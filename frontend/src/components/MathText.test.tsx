@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { render } from '@testing-library/react'
-import MathText, { fixCommonLatex, splitMathSegments, toLatex } from './MathText'
+import MathText, { expandChemCe, fixCommonLatex, splitMathSegments, toLatex } from './MathText'
 import SolutionSteps from './SolutionSteps'
+import { MarkdownMathContent } from './MdViewer'
 
 describe('MathText LaTeX parsing & rendering (Web)', () => {
   it('supports $...$, $$...$$, \\(...\\), \\[...\\], and escaped \\$', () => {
@@ -87,5 +88,44 @@ describe('MathText LaTeX parsing & rendering (Web)', () => {
     const { container } = render(<SolutionSteps steps={steps} />)
     expect(container.querySelectorAll('.katex').length).toBeGreaterThanOrEqual(3)
     expect(container.querySelectorAll('.katex-display').length).toBe(1)
+  })
+
+  it('expands \\ce{...} chemistry equations cleanly with zero KaTeX errors', () => {
+    expect(expandChemCe('\\ce{CaCO3 ->[\\Delta] CaO + CO2 ^}')).toContain('\\xrightarrow{\\Delta}')
+    expect(expandChemCe('\\ce{CuSO4 + 2NaOH -> Cu(OH)2 v + Na2SO4}')).toContain('\\downarrow')
+    expect(expandChemCe('\\ce{Fe^3+ + 3OH-}')).toContain('^{3+}')
+    expect(expandChemCe('\\ce{SO4^2-}')).toContain('^{2-}')
+    expect(expandChemCe('\\ce{H2O+CO2->H2CO3}')).toContain(' + ')
+
+    const eq =
+      '反应1：$\\ce{CaCO3 ->[\\Delta] CaO + CO2 ^}$；反应2：\\ce{CuSO4 + 2NaOH -> Cu(OH)2 v + Na2SO4}；酸：\\ce{H2SO4}'
+    const { container } = render(<MathText text={eq} />)
+    expect(container.querySelectorAll('.katex-error').length).toBe(0)
+    expect(container.querySelectorAll('.katex').length).toBeGreaterThanOrEqual(3)
+    const rendered = Array.from(container.querySelectorAll('.katex-html'))
+      .map((el) => el.textContent || '')
+      .join(' ')
+    expect(rendered).toContain('CaCO')
+    expect(rendered).toContain('↑')
+    expect(rendered).toContain('↓')
+    expect(rendered).toContain('SO')
+  })
+
+  it('renders MarkdownMathContent with LaTeX while protecting subscripts and code blocks', () => {
+    const md = [
+      '说明：当 $x_1 + x_2 = 5$ 且包含 \\ce{CO2 ^} 时：',
+      '',
+      '$$\\frac{1}{2}mv^2$$',
+      '',
+      '```txt',
+      'keep $raw_code_1$ untouched',
+      '```',
+    ].join('\n')
+    const { container } = render(<MarkdownMathContent content={md} />)
+    expect(container.querySelectorAll('.katex-error').length).toBe(0)
+    expect(container.querySelectorAll('.katex').length).toBeGreaterThanOrEqual(3)
+    expect(container.querySelectorAll('.katex-display').length).toBe(1)
+    expect(container.querySelector('em')).toBeNull()
+    expect(container.querySelector('code')?.textContent).toContain('$raw_code_1$')
   })
 })

@@ -802,6 +802,17 @@ describe('不抬头轻语音伴学（数学口语化、唤醒解析与离线偏�
     expect(spoken).not.toContain('$')
     expect(spoken).not.toContain('slant')
     expect(spoken).not.toContain('arrow')
+
+    const scienceSpoken = mathTextToSpeech(
+      '\\(\\dfrac{1}{2}x^2\\) 与 \\[\\text{CaCO}_3\\] 及 \\mathrm{CO}_2\\uparrow，反应 \\ce{CaCO3 ->[\\Delta] CaO + CO2 ^}'
+    )
+    expect(scienceSpoken).toContain('2分之1x的平方')
+    expect(scienceSpoken).toContain('碳酸钙')
+    expect(scienceSpoken).toContain('二氧化碳气体')
+    expect(scienceSpoken).toContain('加热生成')
+    expect(scienceSpoken).not.toContain('\\')
+    expect(scienceSpoken).not.toContain('[')
+    expect(scienceSpoken).not.toContain(']')
   })
 
   it('parseVoiceCommand 在免唤醒模式防误触、在一键轻说模式直接提取意图与卡点', () => {

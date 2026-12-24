@@ -1,6 +1,12 @@
 import { describe, it, expect, jest } from '@jest/globals'
 import { runInNewContext } from 'node:vm'
-import { buildMathHtml, renderReadingBody, splitMathSegments } from '../src/components/mathHtml'
+import {
+  buildMathHtml,
+  expandChemCe,
+  formatSimpleNativeMath,
+  renderReadingBody,
+  splitMathSegments,
+} from '../src/components/mathHtml'
 
 describe('readable solutions', () => {
   it('renders inline step labels as separate paragraphs with bold headings', () => {
@@ -181,5 +187,46 @@ describe('readable solutions', () => {
     expect(offStatus.textContent).toBe('离线简排模式')
     expect(offFormulas[0].textContent).toBe('(a+1)/2 + CO₂↑')
     expect(offFormulas[1].textContent).toBe('△ABC, ∠A = 90°, √(x²+1)')
+  })
+
+  it('expands \\ce{...} chemistry equations and handles reaction arrows in offline fallback', () => {
+    expect(expandChemCe('\\ce{CaCO3 ->[\\Delta] CaO + CO2 ^}')).toContain('\\xrightarrow{\\Delta}')
+    expect(expandChemCe('\\ce{CuSO4 + 2NaOH -> Cu(OH)2 v + Na2SO4}')).toContain('\\downarrow')
+    expect(splitMathSegments('反应：\\ce{H2SO4 + 2NaOH -> Na2SO4 + 2H2O}').some((s) => s.isMath)).toBe(true)
+
+    const html = buildMathHtml('$\\ce{CaCO3 ->[\\Delta] CaO + CO2 ^}$', 16, '#fff', false)
+    const script = html.split('<script>')[1].split('</script>')[0]
+    const offAppended: Array<{ href?: string; onerror?: () => void }> = []
+    const offFormulas = [
+      { textContent: '\\mathrm{CaCO}_{3} \\xrightarrow{\\Delta} \\mathrm{CaO} + \\mathrm{CO}_{2}\\uparrow', classList: { contains: () => false, add: jest.fn() } },
+    ]
+    const offStatus = { hidden: true, textContent: '' }
+    runInNewContext(script, {
+      document: {
+        getElementById: (id: string) => (id === 'content' ? { getBoundingClientRect: () => ({ height: 40 }), querySelectorAll: () => offFormulas } : offStatus),
+        createElement: () => ({}),
+        head: { appendChild: (el: { href?: string; onerror?: () => void }) => offAppended.push(el) },
+      },
+      window: { addEventListener: jest.fn() },
+      requestAnimationFrame: (fn: () => void) => fn(),
+      setTimeout: jest.fn(),
+      clearTimeout: jest.fn(),
+    })
+    offAppended[0].onerror?.()
+    offAppended[2].onerror?.()
+    expect(offFormulas[0].textContent).toContain('→')
+    expect(offFormulas[0].textContent).toContain('CO₂↑')
+  })
+
+  it('formatSimpleNativeMath handles simple inline formulas and defers complex LaTeX to WebView', () => {
+    expect(formatSimpleNativeMath('由 \\triangle ABC 中 \\angle A = 90^\\circ 得')).toBe('由 △ABC 中 ∠A = 90° 得')
+    expect(formatSimpleNativeMath('二次方程 $x^2 + 1 = 0$')).toBe('二次方程 x² + 1 = 0')
+    expect(formatSimpleNativeMath('生成 \\text{CO}_2\\uparrow')).toBe('生成 CO₂↑')
+    expect(formatSimpleNativeMath('纯中文文本')).toBeNull()
+    expect(formatSimpleNativeMath('分式 $\\frac{1}{2}$')).toBeNull()
+    expect(formatSimpleNativeMath('根号 $\\sqrt{x^2+1}$')).toBeNull()
+    expect(formatSimpleNativeMath('块级 $$x^2+1$$')).toBeNull()
+    expect(formatSimpleNativeMath('复杂下标 $y_{max}$')).toBeNull()
+    expect(formatSimpleNativeMath('\\ce{CaCO3 ->[\\Delta] CaO + CO2 ^}')).toBeNull()
   })
 })

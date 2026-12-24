@@ -544,4 +544,219 @@ describe('Desk (下一笔 iPad 副屏)', () => {
     fireEvent.click(screen.getByText('☀️ 标准'))
     expect(screen.getByText('🌑 抗反光')).toBeInTheDocument()
   })
+
+  it('Build 39: Web 观测台支持昨晚微复盘、周末微练与PDF导出、防呆胶囊、micro_check 及动态微板书', async () => {
+    vi.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen4-max',
+      solver_configured: true,
+      solver_model: 'qwen4-max',
+      hint_model: 'qwen4-max',
+      solver_protocol: 'openai',
+    })
+    vi.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 1, avg_duration_sec: 320, max_duration_sec: 320, avg_hints: 1, misread_total: 0, parked_count: 1, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 1, avg_duration_sec: 320, max_duration_sec: 320, avg_hints: 1, misread_total: 0, parked_count: 1, transfer_checked: 0, transfer_pass_rate: null },
+    })
+    const yesterdaySpy = vi.spyOn(api, 'getDeskYesterdayReview').mockResolvedValue({
+      total_pending: 1,
+      fire_compressed_count: 2,
+      items: [
+        {
+          id: 901,
+          study_date: '2026-12-23',
+          subject: '数学',
+          problem_label: '第 21 题',
+          topic_tag: '相似三角形',
+          duration_sec: 320,
+          hints_count: 1,
+          parked: 1,
+          park_note: '辅助线没连出来',
+          stuck_reason_label: '辅助线卡壳',
+          transfer_prompt: '盖住旧稿画出第一步平行线',
+          transfer_status: 'pending',
+          saved_mistake_id: 55,
+        },
+      ],
+    })
+    vi.spyOn(api, 'listDeskLogs').mockResolvedValue([
+      {
+        id: 901,
+        study_date: '2026-12-23',
+        subject: '数学',
+        experiment_mode: 'B_vision',
+        problem_label: '第 21 题',
+        topic_tag: '相似三角形',
+        duration_sec: 320,
+        hints_count: 1,
+        misread_count: 0,
+        parked: 1,
+        park_note: '辅助线没连出来',
+        transfer_prompt: '盖住旧稿画出第一步平行线',
+        transfer_status: 'pending',
+        saved_mistake_id: 55,
+        created_at: '2026-12-23 20:00:00',
+      },
+    ])
+    const transferSpy = vi.spyOn(api, 'updateDeskTransfer').mockResolvedValue({
+      ok: true,
+      id: 901,
+      transfer_status: 'step1_ok',
+    })
+    const drillSpy = vi.spyOn(api, 'getDeskWeekendDrill').mockResolvedValue({
+      focus_reason: 'aux_line',
+      focus_label: '辅助线卡壳',
+      source_count: 3,
+      drills: [
+        {
+          title: '中位线变式',
+          topic_tag: '相似三角形',
+          stuck_reason_label: '辅助线卡壳',
+          problem_text: '在 \\triangle ABC 中取中点 D',
+          first_step_goal: '先标出平行关系',
+          self_check_clue: '观察 \\frac{1}{2} 比例',
+        },
+      ],
+    })
+    const slipSession = {
+      session_id: 'desk_web_39',
+      experiment_mode: 'B_vision' as const,
+      default_subject: '数学' as const,
+      sleep_guard_enabled: true,
+      sleep_guard_hour: 22,
+      sleep_guard_active: false,
+      pair_code: null,
+      pair_code_expires_in: 0,
+      camera_connected: true,
+      camera_client: 'ios',
+      camera_last_seen_age_sec: 2,
+      paused: false,
+      occluded: false,
+      ended: false,
+      problem: {
+        problem_id: 'p_39',
+        label: '第 22 题',
+        subject: '数学' as const,
+        preset: 'standard' as const,
+        early_min: 4,
+        late_min: 10,
+        effective_late_min: 10,
+        elapsed_sec: 120,
+        has_clean_frame: true,
+        draft_frame_count: 1,
+        draft_revision: 3,
+        blueprint_status: 'ready' as const,
+        problem_extract: null,
+        hints_given: [],
+        hints_used: 0,
+        max_hints: 2,
+        misread_count: 0,
+        pending_invite: null,
+        slip_alert: {
+          id: 'slip_1',
+          line_ref: '第 2 行',
+          message: '符号疑似抄反，检查一下正负号',
+          focus_bbox: [0.1, 0.2, 0.6, 0.35] as [number, number, number, number],
+          revision: 3,
+          created_at: 1000,
+        },
+        late_reminded: false,
+      },
+    }
+    const dismissSlipSpy = vi.spyOn(api, 'dismissDeskSlipAlert').mockResolvedValue({
+      ...slipSession,
+      problem: { ...slipSession.problem, slip_alert: null },
+    })
+    const hintSpy = vi
+      .spyOn(api, 'requestDeskHint')
+      .mockResolvedValueOnce({
+        action: 'micro_check',
+        question: '这两条三角形是什么关系？',
+        micro_check: {
+          prompt: '先判断：这两组角相等能推出什么？',
+          options: ['两个三角形相似', '两条直线平行'],
+        },
+        hints_used: 0,
+        max_hints: 2,
+      })
+      .mockResolvedValueOnce({
+        action: 'ask_question',
+        question: '试试写出对应边比例？',
+        hint_level: 1,
+        hints_used: 1,
+        max_hints: 2,
+        micro_board: {
+          title: '相似比例提示',
+          viewBox: '0 0 240 160',
+          steps: [
+            { caption: '先看第一组等角', elements: [{ type: 'line', x1: 20, y1: 120, x2: 180, y2: 120, tone: 'focus' }] },
+            { caption: '再标出对应边', elements: [{ type: 'point', cx: 100, cy: 50, label: 'A', tone: 'highlight' }] },
+          ],
+        },
+      })
+    const activeSpy = vi.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: null })
+    vi.spyOn(api, 'getDeskSession').mockResolvedValue(slipSession)
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <Desk />
+      </MemoryRouter>
+    )
+
+    await waitFor(() => {
+      expect(yesterdaySpy).toHaveBeenCalled()
+      expect(screen.getByText(/昨晚 2 分钟微复盘/)).toBeInTheDocument()
+      expect(screen.getByText(/FIRe 已合并免练 2 道/)).toBeInTheDocument()
+    })
+
+    const pdfLink = screen.getByText('🖨️ 导出 A4 纯净错题卷 PDF').closest('a')
+    expect(pdfLink?.getAttribute('href')).toContain('/api/desk/printable-worksheet.pdf')
+
+    fireEvent.click(screen.getByText('🎯 生成周末第一步微练'))
+    await waitFor(() => {
+      expect(drillSpy).toHaveBeenCalledWith(14, 'all')
+      expect(screen.getByText(/中位线变式/)).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getAllByText('第一步独立 ✓')[0])
+    await waitFor(() => {
+      expect(transferSpy).toHaveBeenCalledWith(901, 'step1_ok')
+    })
+
+    unmount()
+
+    activeSpy.mockResolvedValue({ session: slipSession })
+    render(
+      <MemoryRouter>
+        <Desk />
+      </MemoryRouter>
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText(/符号疑似抄反/)).toBeInTheDocument()
+    })
+    fireEvent.click(screen.getByText('知道了'))
+    await waitFor(() => {
+      expect(dismissSlipSpy).toHaveBeenCalledWith('desk_web_39')
+    })
+
+    fireEvent.click(screen.getByText('我需要提示'))
+    await waitFor(() => {
+      expect(screen.getByText(/两个三角形相似/)).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByText(/两个三角形相似/))
+    await waitFor(() => {
+      expect(hintSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ micro_check_choice: '两个三角形相似' })
+      )
+      expect(screen.getByText(/动态示意微板书 · 相似比例提示/)).toBeInTheDocument()
+      expect(screen.getByText('先看第一组等角')).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByText('下一步 →'))
+    expect(screen.getByText('再标出对应边')).toBeInTheDocument()
+  })
 })

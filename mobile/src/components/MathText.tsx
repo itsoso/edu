@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react'
 import { StyleProp, StyleSheet, Text, TextStyle, View } from 'react-native'
 import { WebView } from 'react-native-webview'
 import { colors } from '../lib/theme'
-import { buildMathHtml, splitMathSegments } from './mathHtml'
+import { buildMathHtml, formatSimpleNativeMath, splitMathSegments } from './mathHtml'
 
 type Props = {
   text: string
@@ -24,7 +24,11 @@ function shallowEqualStyle(a?: TextStyle, b?: TextStyle): boolean {
 
 const MathText = React.memo(
   function MathText({ text, style, markdown = false }: Props) {
-    const hasMath = useMemo(() => splitMathSegments(text).some(s => s.isMath), [text])
+    const hasMath = useMemo(() => splitMathSegments(text).some((s) => s.isMath), [text])
+    const nativeFastText = useMemo(
+      () => (markdown || !hasMath ? null : formatSimpleNativeMath(text)),
+      [text, markdown, hasMath],
+    )
     const flatStyle = StyleSheet.flatten(style) || {}
     const fontSize = flatStyle.fontSize || 14
     const color = (flatStyle.color as string) || colors.slate800
@@ -32,25 +36,31 @@ const MathText = React.memo(
     const fontWeight = flatStyle.fontWeight ? String(flatStyle.fontWeight) : undefined
     const lineHeight = flatStyle.lineHeight
 
+    const needsWebView = markdown || (hasMath && nativeFastText === null)
     const source = useMemo(
-      () => ({
-        html: buildMathHtml(text, fontSize, color, markdown, {
-          textAlign,
-          fontWeight,
-          lineHeight,
-        }),
-      }),
-      [text, fontSize, color, markdown, textAlign, fontWeight, lineHeight],
+      () =>
+        needsWebView
+          ? {
+              html: buildMathHtml(text, fontSize, color, markdown, {
+                textAlign,
+                fontWeight,
+                lineHeight,
+              }),
+            }
+          : null,
+      [needsWebView, text, fontSize, color, markdown, textAlign, fontWeight, lineHeight],
     )
     const [height, setHeight] = useState(Math.max(24, Math.ceil(lineHeight || fontSize * 1.75)))
 
-    if (!hasMath && !markdown) return <Text style={style}>{text}</Text>
+    if (!markdown && (!hasMath || nativeFastText !== null)) {
+      return <Text style={style}>{nativeFastText ?? text}</Text>
+    }
 
     return (
       <View style={[styles.wrap, { height }]} pointerEvents="none">
         <WebView
           originWhitelist={['*']}
-          source={source}
+          source={source!}
           scrollEnabled={false}
           bounces={false}
           style={styles.web}

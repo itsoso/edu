@@ -1079,6 +1079,23 @@ export const api = {
     request<DeskSessionState>(`/desk/sessions/${sessionId}/dismiss-invite`, {
       method: 'POST',
     }),
+  dismissDeskSlipAlert: (sessionId: string) =>
+    request<DeskSessionState>(`/desk/sessions/${sessionId}/dismiss-slip`, {
+      method: 'POST',
+    }),
+  startDeskProblemFromMistake: (
+    sessionId: string,
+    payload: {
+      mistake_id?: number
+      log_id?: number
+      redo_mode?: 'fading_1' | 'solo_0'
+      preset?: 'standard' | 'challenge'
+    }
+  ) =>
+    request<DeskSessionState>(`/desk/sessions/${sessionId}/start-from-mistake`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   reportDeskMisread: (sessionId: string) =>
     request<DeskSessionState>(`/desk/sessions/${sessionId}/misread`, {
       method: 'POST',
@@ -1091,6 +1108,9 @@ export const api = {
     student_note?: string
     draft_image_b64?: string
     focus_region?: { x1: number; y1: number; x2: number; y2: number }
+    enable_micro_check?: boolean
+    skip_micro_check?: boolean
+    micro_check_choice?: string
   }) =>
     request<DeskHintResponse>('/desk/hint', {
       method: 'POST',
@@ -1118,6 +1138,24 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   listDeskLogs: (days = 14) => request<DeskLogItem[]>(`/desk/logs?days=${days}`),
+  getDeskYesterdayReview: (limit = 5, days = 14) =>
+    request<DeskYesterdayReviewResponse>(`/desk/yesterday-review?limit=${limit}&days=${days}`),
+  getDeskWeekendDrill: (days = 14, subject?: DeskSubject | 'all') =>
+    request<DeskWeekendDrillResponse>('/desk/weekend-drill', {
+      method: 'POST',
+      body: JSON.stringify({
+        days,
+        ...(subject && subject !== 'all' ? { subject } : {}),
+      }),
+    }),
+  getDeskWorksheetPdfUrl: (opts?: { days?: number; limit?: number; subject?: string }) => {
+    const q = new URLSearchParams()
+    if (opts?.days) q.set('days', String(opts.days))
+    if (opts?.limit) q.set('limit', String(opts.limit))
+    if (opts?.subject && opts.subject !== 'all') q.set('subject', opts.subject)
+    const qs = q.toString()
+    return `/api/desk/printable-worksheet.pdf${qs ? `?${qs}` : ''}`
+  },
   getDeskStats: (days = 14) => request<DeskExperimentStats>(`/desk/stats?days=${days}`),
   updateDeskTransfer: (logId: number, transfer_status: 'pending' | 'step1_ok' | 'full_ok' | 'skipped') =>
     request<{ ok: boolean; id: number; transfer_status: string }>(`/desk/logs/${logId}/transfer`, {
@@ -1569,11 +1607,123 @@ export type DeskRegion = {
   bbox: [number, number, number, number]
 }
 
+export type DeskMicroCheck = {
+  prompt: string
+  options: [string, string] | string[]
+}
+
+export type DeskMicroBoardElement =
+  | { type: 'line'; x1: number; y1: number; x2: number; y2: number; dashed?: boolean; tone?: 'base' | 'focus' | 'highlight' }
+  | { type: 'circle'; cx: number; cy: number; r: number; dashed?: boolean; tone?: 'base' | 'focus' | 'highlight' }
+  | { type: 'polygon'; points: string; dashed?: boolean; tone?: 'base' | 'focus' | 'highlight' }
+  | { type: 'curve'; d: string; dashed?: boolean; tone?: 'base' | 'focus' | 'highlight' }
+  | { type: 'point'; cx: number; cy: number; label?: string; dashed?: boolean; tone?: 'base' | 'focus' | 'highlight' }
+
+export type DeskMicroBoardStep = {
+  caption: string
+  elements: DeskMicroBoardElement[]
+}
+
+export type DeskMicroBoard = {
+  title: string
+  viewBox: string
+  steps: DeskMicroBoardStep[]
+}
+
+export type DeskSlipAlert = {
+  id: string
+  line_ref: string
+  message: string
+  focus_bbox?: [number, number, number, number] | null
+  revision: number
+  created_at: number
+}
+
+export type DeskPrereqNode = {
+  id: string
+  name: string
+  grade: string
+  category: string
+  remediation_tip: string
+}
+
+export type DeskPrereqGap = {
+  node_id: string
+  name: string
+  grade: string
+  category: string
+  impact_score: number
+  affected_topics: string[]
+  remediation_tip: string
+}
+
+export type DeskYesterdayReviewItem = {
+  id: number
+  study_date: string
+  subject?: DeskSubject
+  problem_label: string
+  topic_tag: string | null
+  duration_sec: number
+  hints_count: number
+  parked: number
+  park_note: string | null
+  stuck_reason?: string | null
+  stuck_reason_label?: string
+  transfer_prompt: string
+  transfer_status: 'pending' | 'step1_ok' | 'full_ok' | 'skipped'
+  saved_mistake_id?: number | null
+  clean_image_url?: string | null
+  knowledge_node_id?: string | null
+  prereq_nodes?: DeskPrereqNode[]
+}
+
+export type DeskYesterdayReviewResponse = {
+  items: DeskYesterdayReviewItem[]
+  total_pending: number
+  fire_compressed_count?: number
+  top_prereq_gaps?: DeskPrereqGap[]
+}
+
+export type DeskWeekendDrillItem = {
+  title: string
+  subject?: DeskSubject
+  topic_tag: string
+  stuck_reason_label: string
+  problem_text: string
+  first_step_goal: string
+  self_check_clue: string
+}
+
+export type DeskRealPhotoDrillCard = {
+  mistake_id: number
+  log_id: number | null
+  subject?: DeskSubject
+  title: string
+  topic_tag: string
+  stuck_reason_label: string
+  question_text: string
+  image_url: string
+  first_step_goal: string
+  self_check_clue: string
+}
+
+export type DeskWeekendDrillResponse = {
+  subject?: string
+  focus_reason: string
+  focus_label: string
+  source_count: number
+  top_prereq_gaps?: DeskPrereqGap[]
+  real_photo_cards?: DeskRealPhotoDrillCard[]
+  drills: DeskWeekendDrillItem[]
+}
+
 export type DeskHintItem = {
   level: number
   question: string
   reason_tag: string
   region: DeskRegion | null
+  draft_region?: DeskRegion | null
+  micro_board?: DeskMicroBoard | null
   show_clean_diagram: boolean
   source: string
   ts: number
@@ -1614,8 +1764,10 @@ export type DeskProblemState = {
   hints_given: DeskHintItem[]
   hints_used: number
   max_hints: number
+  redo_mode?: '' | 'fading_1' | 'solo_0'
   misread_count: number
   pending_invite: DeskPendingInvite | null
+  slip_alert?: DeskSlipAlert | null
   last_verification?: DeskVerificationResult | null
   late_reminded: boolean
 }
@@ -1660,9 +1812,12 @@ export type DeskSessionState = {
 }
 
 export type DeskHintResponse = {
-  action: 'ask_question' | 'clarify_reading' | 'hold' | 'stale_discarded' | 'limit_reached'
+  action: 'ask_question' | 'clarify_reading' | 'hold' | 'stale_discarded' | 'limit_reached' | 'micro_check'
   question?: string
+  micro_check?: DeskMicroCheck | null
   region?: DeskRegion | null
+  draft_region?: DeskRegion | null
+  micro_board?: DeskMicroBoard | null
   show_clean_diagram?: boolean
   hint_level?: number
   hints_used?: number
@@ -1718,6 +1873,7 @@ export type DeskFinishResponse = {
 export type DeskLogItem = {
   id: number
   study_date: string
+  subject?: DeskSubject
   experiment_mode: 'A_timer' | 'B_vision'
   problem_label: string
   topic_tag: string | null
@@ -1726,6 +1882,8 @@ export type DeskLogItem = {
   misread_count: number
   parked: number
   park_note: string | null
+  stuck_reason_label?: string
+  clean_image_url?: string | null
   transfer_prompt: string | null
   transfer_status: 'pending' | 'step1_ok' | 'full_ok' | 'skipped'
   saved_mistake_id: number | null

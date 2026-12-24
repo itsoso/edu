@@ -28,13 +28,13 @@ const MATH_SIGNAL = /[√²³⁴⁵⁶⁷⁸⁹⁰^=≤≥≠±×÷△∠⊥∥]
 const CJK = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/
 
 const BARE_LATEX_CMD_SOURCE =
-  '\\\\(?:frac|dfrac|tfrac|sqrt|triangle|angle|perp|parallel|cong|sim|leq|le|geq|ge|neq|ne|pm|mp|times|div|cdot|approx|equiv|infty|alpha|beta|gamma|delta|theta|lambda|mu|pi|rho|sigma|omega|Delta|Omega|Sigma|Phi|Psi|circ|degree|text|mathrm|mathbf|overline|overrightarrow|vec|hat|bar|sin|cos|tan|cot|log|ln|lg|lim|sum|int|left|right|uparrow|downarrow|rightarrow|leftrightarrow|Rightarrow|Leftrightarrow|because|therefore)\\b'
+  '\\\\(?:ce|frac|dfrac|tfrac|sqrt|triangle|angle|perp|parallel|cong|sim|leq|le|geq|ge|neq|ne|pm|mp|times|div|cdot|approx|equiv|infty|alpha|beta|gamma|delta|theta|lambda|mu|pi|rho|sigma|omega|Delta|Omega|Sigma|Phi|Psi|circ|degree|text|mathrm|mathbf|overline|overrightarrow|vec|hat|bar|sin|cos|tan|cot|log|ln|lg|lim|sum|int|left|right|uparrow|downarrow|rightarrow|leftrightarrow|Rightarrow|Leftrightarrow|because|therefore)\\b'
 
 const BARE_LATEX_CMD = new RegExp(BARE_LATEX_CMD_SOURCE)
 const BARE_LATEX_CMD_GLOBAL = new RegExp(BARE_LATEX_CMD_SOURCE, 'g')
 
 const UNCLOSED_LATEX_CMD =
-  /\\(?:frac|dfrac|tfrac|sqrt|cdot|left|right|sum|int|times|div|leq|le|geq|ge|neq|ne|pm|mp|approx|infty|alpha|beta|gamma|theta|pi|rho|Omega|Delta|triangle|angle|perp|parallel|cong|sim|circ|text|mathrm|uparrow|downarrow|rightarrow)\b/
+  /\\(?:ce|frac|dfrac|tfrac|sqrt|cdot|left|right|sum|int|times|div|leq|le|geq|ge|neq|ne|pm|mp|approx|infty|alpha|beta|gamma|theta|pi|rho|Omega|Delta|triangle|angle|perp|parallel|cong|sim|circ|text|mathrm|uparrow|downarrow|rightarrow)\b/
 
 const URL_REGEX = /https?:\/\/[^\s\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+/g
 
@@ -202,7 +202,10 @@ function splitNonUrlChunkForMath(chunk: string): MathSegment[] {
     const start = match.index
     let end = start + match[0].length
     const cmd = match[0]
-    if ((cmd === '\\text' || cmd === '\\mathrm' || cmd === '\\mathbf') && chunk[end] === '{') {
+    if (
+      (cmd === '\\text' || cmd === '\\mathrm' || cmd === '\\mathbf' || cmd === '\\ce') &&
+      chunk[end] === '{'
+    ) {
       const close = findMatchingBrace(chunk, end)
       if (close > end) end = close + 1
     }
@@ -227,9 +230,10 @@ function splitNonUrlChunkForMath(chunk: string): MathSegment[] {
     }
     for (let j = seed.end; j < chunk.length; ) {
       if (
-        (chunk.startsWith('\\text{', j) ||
-          chunk.startsWith('\\mathrm{', j) ||
-          chunk.startsWith('\\mathbf{', j))
+        chunk.startsWith('\\text{', j) ||
+        chunk.startsWith('\\mathrm{', j) ||
+        chunk.startsWith('\\mathbf{', j) ||
+        chunk.startsWith('\\ce{', j)
       ) {
         const openBrace = chunk.indexOf('{', j)
         const close = findMatchingBrace(chunk, openBrace)
@@ -376,13 +380,118 @@ export function toLatex(expr: string): string {
   return s
 }
 
+function formatChemSpeciesToken(token: string): string {
+  if (!token) return token
+  if (token === '^' || token === '↑') return '\\uparrow'
+  if (token === 'v' || token === '↓') return '\\downarrow'
+  if (token === '+' || token === '=' || token === ',' || token === ';') return token
+
+  let t = token
+  let gasPrecip = ''
+  if (t.endsWith('↑') || t.endsWith('↓')) {
+    gasPrecip = t.endsWith('↑') ? '\\uparrow' : '\\downarrow'
+    t = t.slice(0, -1)
+  } else if (t.length > 1 && t.endsWith('^')) {
+    gasPrecip = '\\uparrow'
+    t = t.slice(0, -1)
+  }
+
+  // Split leading stoichiometric coefficient (e.g. 2H2O -> "2" + "H2O")
+  const coeffMatch = t.match(/^(\d+)(.+)$/)
+  const coeff = coeffMatch ? coeffMatch[1] : ''
+  let body = coeffMatch ? coeffMatch[2] : t
+
+  // Extract ionic charge: e.g. Fe^3+, SO4^2-, OH-, H+
+  let charge = ''
+  const caretCharge = body.match(/^(.+?)\^(\{?[0-9]*[+-]\}?)$/)
+  if (caretCharge) {
+    body = caretCharge[1]
+    charge = `^{${caretCharge[2].replace(/[{}]/g, '')}}`
+  } else {
+    const plainCharge = body.match(/^([A-Za-z][A-Za-z0-9()]*?)(\d*[+-])$/)
+    if (plainCharge && /[A-Za-z)]$/.test(plainCharge[1])) {
+      body = plainCharge[1]
+      charge = `^{${plainCharge[2]}}`
+    }
+  }
+
+  if (!body || !/[A-Za-z]/.test(body)) return token
+  if (body.includes('\\')) return token
+
+  // Format chemical formula: letters/parens in \mathrm{...}, trailing digits as _{...}
+  const formattedBody = body
+    .replace(/([A-Za-z()]+)(\d+)/g, (_, letters: string, digits: string) => `\\mathrm{${letters}}_{${digits}}`)
+    .replace(/(^|\})([A-Za-z()]+)(?=$|\\)/g, (_, pre: string, letters: string) => `${pre}\\mathrm{${letters}}`)
+  const finalBody = formattedBody.includes('\\mathrm') ? formattedBody : `\\mathrm{${body}}`
+  return `${coeff}${finalBody}${charge}${gasPrecip}`
+}
+
+/**
+ * 将简易 mhchem 语法 \ce{...} 预处理为标准 KaTeX (支持初中常见化学方程式与离子).
+ */
+export function expandChemCe(s: string): string {
+  if (!s.includes('\\ce{')) return s
+  let out = ''
+  let i = 0
+  while (i < s.length) {
+    const idx = s.indexOf('\\ce{', i)
+    if (idx < 0) {
+      out += s.slice(i)
+      break
+    }
+    out += s.slice(i, idx)
+    const openBrace = idx + 3
+    const closeBrace = findMatchingBrace(s, openBrace)
+    if (closeBrace < 0) {
+      out += s.slice(idx)
+      break
+    }
+    let inner = s.slice(openBrace + 1, closeBrace).trim()
+    const arrowPlaceholders: string[] = []
+
+    // ->[cond] -> \xrightarrow{cond}
+    inner = inner.replace(/->\[([^\]]*)\]/g, (_, rawCond: string) => {
+      const cond = rawCond.trim()
+      let texCond: string
+      if (cond === '\\Delta' || cond === 'Δ' || cond === '△') {
+        texCond = '\\Delta'
+      } else if (cond.includes('\\')) {
+        texCond = cond
+      } else {
+        texCond = `\\text{${cond}}`
+      }
+      const key = `__CHEMARROW_${arrowPlaceholders.length}__`
+      arrowPlaceholders.push(`\\xrightarrow{${texCond}}`)
+      return ` ${key} `
+    })
+    inner = inner.replace(/<=>/g, ' \\rightleftharpoons ')
+    inner = inner.replace(/->/g, ' \\rightarrow ')
+    inner = inner.replace(/([A-Za-z0-9)])\+(?=[A-Z(\d])/g, '$1 + ')
+    inner = inner.replace(/(\s+)\+(\s+)/g, ' + ')
+    inner = inner.replace(/(\s+)=(\s+)/g, ' = ')
+
+    const rawTokens = inner.split(/\s+/).filter(Boolean)
+    const converted = rawTokens.map((tok) => {
+      const phMatch = tok.match(/^__CHEMARROW_(\d+)__$/)
+      if (phMatch) return arrowPlaceholders[Number(phMatch[1])]
+      if (tok === '\\rightleftharpoons' || tok === '\\rightarrow') return tok
+      return formatChemSpeciesToken(tok)
+    })
+
+    out += converted.join(' ')
+    i = closeBrace + 1
+  }
+  return out
+}
+
 /**
  * 修复 LLM 生成 LaTeX 时常见错误:
+ *  - \ce{...} 化学方程式预处理
  *  - 缺反斜杠: sqrt{x} → \sqrt{x}, frac{a}{b} → \frac{a}{b}, text{CaCO}_3 → \text{CaCO}_3
  *  - 混入 Unicode 符号: ° / ² / ³ / × / △ / ∠ / ⊥ / ∥ / ↑ / ↓ / π / Ω 等
  */
 export function fixCommonLatex(s: string): string {
-  let out = s
+  let out = expandChemCe(s)
   out = out.replace(
     /(^|[^\\a-zA-Z])(sqrt|frac|dfrac|tfrac|cdot|times|div|leq|geq|neq|pm|approx|infty|alpha|beta|gamma|theta|pi|rho|Omega|Delta|sum|int|left|right|triangle|angle|perp|parallel|cong|uparrow|downarrow|rightarrow)\b/g,
     '$1\\$2'

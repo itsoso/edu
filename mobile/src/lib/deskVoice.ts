@@ -48,17 +48,82 @@ const rawVoiceModule: NativeVoiceModuleType | undefined =
 
 const voiceEmitter = rawVoiceModule ? new NativeEventEmitter(rawVoiceModule as any) : null
 
+function findMatchingBrace(s: string, openBrace: number): number {
+  if (s[openBrace] !== '{') return -1
+  let depth = 0
+  for (let i = openBrace; i < s.length; i++) {
+    if (s[i] === '\\' && i + 1 < s.length) {
+      i++
+      continue
+    }
+    if (s[i] === '{') depth++
+    else if (s[i] === '}') {
+      depth--
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+function expandChemForSpeech(raw: string): string {
+  if (!raw.includes('\\ce{')) return raw
+  let out = ''
+  let i = 0
+  while (i < raw.length) {
+    const idx = raw.indexOf('\\ce{', i)
+    if (idx < 0) {
+      out += raw.slice(i)
+      break
+    }
+    out += raw.slice(i, idx)
+    const openBrace = idx + 3
+    const closeBrace = findMatchingBrace(raw, openBrace)
+    if (closeBrace < 0) {
+      out += raw.slice(idx)
+      break
+    }
+    let inner = raw.slice(openBrace + 1, closeBrace).trim()
+    inner = inner.replace(/->\[([^\]]*)\]/g, (_, rawCond: string) => {
+      const cond = rawCond.trim()
+      if (!cond) return ' 生成 '
+      if (cond === '\\Delta' || cond === 'Δ' || cond === '△' || cond === '加热') return ' 加热生成 '
+      return ` 在${cond}条件下生成 `
+    })
+    inner = inner.replace(/<=>/g, ' 可逆生成 ')
+    inner = inner.replace(/->/g, ' 生成 ')
+    inner = inner
+      .split(/\s+/)
+      .map((tok) => {
+        if (tok === '^' || tok === '↑') return '气体'
+        if (tok === 'v' || tok === '↓') return '沉淀'
+        if (tok.length > 1 && tok.endsWith('^')) return `${tok.slice(0, -1)}气体`
+        if (tok.length > 1 && tok.endsWith('↑')) return `${tok.slice(0, -1)}气体`
+        if (tok.length > 1 && tok.endsWith('↓')) return `${tok.slice(0, -1)}沉淀`
+        return tok
+      })
+      .join(' ')
+    out += ` ${inner} `
+    i = closeBrace + 1
+  }
+  return out
+}
+
 /**
  * 将含 LaTeX / 常见数学符号的启发问句转为适合轻声朗读的自然中文口语.
  */
 export function mathTextToSpeech(raw: string): string {
   if (!raw) return ''
-  let s = String(raw)
+  let s = expandChemForSpeech(String(raw))
   // 去掉 LaTeX 行内/块级分隔符与常见格式命令（加非字母边界防误伤 \leftarrow / \rightarrow）
   s = s.replace(/\$\$?/g, '')
+  s = s.replace(/\\[()\[\]]/g, '')
+  // 展开 \text{...} / \mathrm{...} / \mathbf{...}（在科学化学式识别前处理）
+  s = s.replace(/\\(?:text|mathrm|mathbf)\s*\{([^{}]*)\}/g, '$1')
+  // 归一化化学式中的下标（如 CaCO_{3} -> CaCO3, CO_2 -> CO2）
+  s = s.replace(/([A-Za-z)])_\{(\d+)\}/g, '$1$2').replace(/([A-Za-z)])_(\d)(?!\d)/g, '$1$2')
   s = s.replace(/\\(?:left|right|cdot)(?![a-zA-Z])|\\,/g, ' ')
-  // 分式 \frac{a}{b} -> b分之a
-  s = s.replace(/\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}/g, '$2分之$1')
+  // 分式 \frac / \dfrac / \tfrac -> b分之a
+  s = s.replace(/\\[dt]?frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}/g, '$2分之$1')
   // 立方根与平方根
   s = s.replace(/\\sqrt\s*\[3\]\s*\{([^{}]+)\}/g, '三次根号$1')
   s = s.replace(/\\sqrt\s*\{([^{}]+)\}/g, '根号$1')
@@ -78,22 +143,24 @@ export function mathTextToSpeech(raw: string): string {
     [/\\Delta(?![a-zA-Z])|Δ/g, '变化量'],
     [/H[₂2]O[₂2](?![a-zA-Z0-9₀-₉])/g, '过氧化氢'],
     [/H[₂2]SO[₄4](?![a-zA-Z0-9₀-₉])/g, '硫酸'],
-    [/Na[₂2]CO[₃3](?![a-zA-Z0-9₀-₉])/g, '碳酸钠'],
-    [/CaCO[₃3](?![a-zA-Z0-9₀-₉])/g, '碳酸钙'],
+    [/Na[₂2]CO[₃3](?![a-zA-Z0-₉])/g, '碳酸钠'],
+    [/Na[₂2]SO[₄4](?![a-zA-Z0-₉])/g, '硫酸钠'],
+    [/CaCO[₃3](?![a-zA-Z0-₉])/g, '碳酸钙'],
     [/Ca\(OH\)[₂2](?![a-zA-Z0-9₀-₉])/g, '氢氧化钙'],
     [/Cu\(OH\)[₂2](?![a-zA-Z0-9₀-₉])/g, '氢氧化铜'],
     [/Fe\(OH\)[₃3](?![a-zA-Z0-9₀-₉])/g, '氢氧化铁'],
     [/CuSO[₄4](?![a-zA-Z0-9₀-₉])/g, '硫酸铜'],
-    [/Fe[₂2]O[₃3](?![a-zA-Z0-9₀-₉])/g, '氧化铁'],
+    [/Fe[₂2]O[₃3](?![a-zA-Z0-₉])/g, '氧化铁'],
     [/NaOH(?![a-zA-Z0-9₀-₉])/g, '氢氧化钠'],
     [/NaCl(?![a-zA-Z0-9₀-₉])/g, '氯化钠'],
     [/HCl(?![a-zA-Z0-9₀-₉])/g, '盐酸'],
+    [/CaO(?![a-zA-Z0-9₀-₉])/g, '氧化钙'],
     [/CO[₂2](?![a-zA-Z0-9₀-₉])/g, '二氧化碳'],
     [/H[₂2]O(?![a-zA-Z0-9₀-₉])/g, '水'],
     [/O[₂2](?![a-zA-Z0-9₀-₉])/g, '氧气'],
     [/H[₂2](?![a-zA-Z0-9₀-₉])/g, '氢气'],
-    [/↑/g, '气体'],
-    [/↓/g, '沉淀'],
+    [/\\uparrow(?![a-zA-Z])|↑/g, '气体'],
+    [/\\downarrow(?![a-zA-Z])|↓/g, '沉淀'],
   ]
   for (const [pat, rep] of scienceReplacements) {
     s = s.replace(pat, rep)
@@ -120,6 +187,13 @@ export function mathTextToSpeech(raw: string): string {
     [/≥/g, '大于等于'],
     [/\\neq(?![a-zA-Z])/g, '不等于'],
     [/≠/g, '不等于'],
+    [/\\approx(?![a-zA-Z])|≈/g, '约等于'],
+    [/\\because(?![a-zA-Z])|∵/g, '因为'],
+    [/\\therefore(?![a-zA-Z])|∴/g, '所以'],
+    [/\\alpha(?![a-zA-Z])|α/g, '阿尔法'],
+    [/\\beta(?![a-zA-Z])|β/g, '贝塔'],
+    [/\\gamma(?![a-zA-Z])|γ/g, '伽马'],
+    [/\\theta(?![a-zA-Z])|θ/g, '西塔'],
     [/\\times(?![a-zA-Z])/g, '乘以'],
     [/×/g, '乘以'],
     [/\\div(?![a-zA-Z])/g, '除以'],
@@ -128,12 +202,14 @@ export function mathTextToSpeech(raw: string): string {
     [/±/g, '正负'],
     [/\\pi(?![a-zA-Z])/g, '派'],
     [/π/g, '派'],
-    [/\\(?:Rightarrow|rightarrow)(?![a-zA-Z])/g, '推出'],
-    [/\\(?:Leftarrow|leftarrow)(?![a-zA-Z])/g, '反推'],
+    [/\\(?:Leftrightarrow|leftrightarrow)(?![a-zA-Z])|⇔|↔/g, '等价于'],
+    [/\\(?:Rightarrow|rightarrow)(?![a-zA-Z])|⇒|→/g, '推出'],
+    [/\\(?:Leftarrow|leftarrow)(?![a-zA-Z])|⇐|←/g, '反推'],
     [/\^\s*\{?2\}?/g, '的平方'],
     [/\^\s*\{?3\}?/g, '的立方'],
     [/²/g, '的平方'],
     [/³/g, '的立方'],
+    [/\^\s*\{?(?:\\circ(?![a-zA-Z])|°)\}?/g, '度'],
     [/°/g, '度'],
     [/\\circ(?![a-zA-Z])/g, '度'],
   ]
