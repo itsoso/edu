@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import threading
+import time
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -249,21 +250,41 @@ FALLBACK_HINTS: dict[int, list[str]] = {
     ],
 }
 
+SCIENCE_FALLBACK_HINTS: dict[int, list[str]] = {
+    1: [
+        "先核对一下题中物理量单位是否统一，或化学方程式配平了吗？",
+        "题干里哪一条关键状态词或隐含条件，你还没用进公式里？",
+        "把研究对象或关键反应圈出来，它和目标量之间靠哪条定律相连？",
+    ],
+    2: [
+        "先画一张受力分析/等效电路简图，或标出实验中的唯一变量？",
+        "从要求的最终物理量或质量倒推一步：还缺哪一个中间量？",
+        "检查刚才代入的数值、单位换算和守恒关系，哪一项最值得复核？",
+    ],
+}
 
-def pick_fallback_hint(hint_level: int, previous_hints: list[str] | None = None) -> str:
-    """选一条与已给提示不重复的预审安全问句."""
+
+def pick_fallback_hint(
+    hint_level: int,
+    previous_hints: list[str] | None = None,
+    subject: str = "数学",
+) -> str:
+    """选一条与已给提示不重复的预审安全问句（支持数学与浙江中考科学双科适配）."""
     level = 1 if hint_level <= 1 else 2
     used = set(previous_hints or [])
-    for candidate in FALLBACK_HINTS[level]:
+    is_science = any(k in (subject or "") for k in ("科学", "物理", "化学", "生物"))
+    pool = SCIENCE_FALLBACK_HINTS[level] if is_science else FALLBACK_HINTS[level]
+    for candidate in pool:
         if candidate not in used:
             return candidate
-    return FALLBACK_HINTS[level][0]
+    return pool[0]
 
 
 def pick_best_fallback_hint(
     hint_level: int,
     previous_hints: list[str] | None = None,
     blueprint: dict[str, Any] | None = None,
+    subject: str = "数学",
 ) -> tuple[str, bool]:
     """优先从 T0 预解蓝图的 socratic_checkpoints 中选一条通过确定性防泄题核验的题目专属问句."""
     prev = list(previous_hints or [])
@@ -285,7 +306,7 @@ def pick_best_fallback_hint(
                     ok, _ = deterministic_spoiler_check(cand, prev, blueprint, action="ask_question")
                     if ok:
                         return cand, True
-    return pick_fallback_hint(hint_level, prev), False
+    return pick_fallback_hint(hint_level, prev, subject=subject), False
 
 
 # ---------------------------------------------------------------------------
@@ -727,6 +748,8 @@ def build_micro_check(
 class DeskVisionClient:
     """Qwen 视觉理解客户端 (默认对接阿里百炼 compatible-mode 或自定义 Qwen 网关)."""
 
+    _retry_delay_sec: float = 0.7
+
     def __init__(self):
         self.base_url = (
             os.environ.get("DESK_VISION_BASE_URL")
@@ -740,6 +763,7 @@ class DeskVisionClient:
             or os.environ.get("EDU_LLM_API_KEY")
         )
         self.model = os.environ.get("DESK_VISION_MODEL", DEFAULT_VISION_MODEL)
+        self.draft_fast_mode = os.environ.get("DESK_VISION_DRAFT_FAST", "1") != "0"
         self._client_lock = threading.Lock()
         self._http_client: httpx.Client | None = None
 
@@ -767,17 +791,41 @@ class DeskVisionClient:
             "Authorization": f"Bearer {self.api_key}",
         }
 
+    @staticmethod
+    def _is_transient_vision_error(err: LLMError) -> bool:
+        msg = str(err or "")
+        return msg in ("vision_network_error", "vision_http_429", "vision_empty_content") or msg.startswith(
+            "vision_http_5"
+        )
+
+    def _should_send_no_think(self, requested: bool) -> bool:
+        if not requested:
+            return False
+        m = (self.model or "").lower()
+        u = (self.base_url or "").lower()
+        return "aliyuncs.com" in u or m.startswith(("qwen", "glm", "deepseek"))
+
     def _chat_vision_json(
         self,
         prompt: str,
         images: list[bytes],
         timeout: float = 20.0,
         max_tokens: int = 1600,
+        disable_thinking: bool = False,
     ) -> dict[str, Any]:
         if not self.configured():
             raise LLMError("desk_vision_not_configured")
 
-        def _invoke(max_edge: int, quality: int, force: bool, include_json_mode: bool = True) -> str:
+        send_no_think = self._should_send_no_think(disable_thinking)
+
+        def _invoke(
+            max_edge: int,
+            quality: int,
+            force: bool,
+            include_json_mode: bool = True,
+            include_no_think: bool = True,
+            req_timeout: float = timeout,
+        ) -> str:
             content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
             for raw in images:
                 content.append(
@@ -798,10 +846,12 @@ class DeskVisionClient:
             }
             if include_json_mode:
                 payload["response_format"] = {"type": "json_object"}
+            if include_no_think and send_no_think:
+                payload["enable_thinking"] = False
             url = f"{self.base_url}/chat/completions"
             try:
                 resp = self._get_http_client().post(
-                    url, json=payload, headers=self._headers(), timeout=timeout
+                    url, json=payload, headers=self._headers(), timeout=req_timeout
                 )
                 resp.raise_for_status()
                 data = resp.json()
@@ -818,15 +868,26 @@ class DeskVisionClient:
                 raise LLMError("vision_empty_content")
             return raw_content.strip()
 
+        omit_json_mode = send_no_think and (self.model or "").lower().startswith("qwen")
+        started_ts = time.monotonic()
         try:
-            raw_text = _invoke(1600, 82, False, True)
+            raw_text = _invoke(1600, 82, False, not omit_json_mode, True, req_timeout=timeout)
         except LLMError as e:
+            elapsed = time.monotonic() - started_ts
+            remaining = timeout - elapsed
             if e.args and ("vision_http_400" in str(e) or "vision_http_413" in str(e)):
-                raw_text = _invoke(1024, 60, True, False)
+                raw_text = _invoke(1024, 60, True, False, False, req_timeout=max(5.0, remaining))
+            elif self._is_transient_vision_error(e) and (remaining - self._retry_delay_sec) >= 5.0:
+                if self._retry_delay_sec > 0:
+                    time.sleep(self._retry_delay_sec)
+                retry_budget = max(5.0, timeout - (time.monotonic() - started_ts))
+                raw_text = _invoke(
+                    1600, 82, False, not omit_json_mode, True, req_timeout=retry_budget
+                )
             else:
                 raise
 
-        parsed = _parse_json_loose(raw_text)
+        parsed = _coerce_json_object(raw_text)
         if not isinstance(parsed, dict):
             raise LLMError("vision_non_object_json")
         return parsed
@@ -872,7 +933,13 @@ class DeskVisionClient:
             problem_json=json.dumps(compact_problem, ensure_ascii=False),
             focus_hint=focus_hint,
         )
-        return self._chat_vision_json(prompt, imgs, timeout=25.0, max_tokens=2400)
+        return self._chat_vision_json(
+            prompt,
+            imgs,
+            timeout=25.0,
+            max_tokens=2000 if self.draft_fast_mode else 2400,
+            disable_thinking=self.draft_fast_mode,
+        )
 
     def parse_homework_list(self, image_bytes: bytes) -> list[dict[str, Any]]:
         """纯内存识别作业清单照片，只提取任务条目与预估耗时（绝不存图、绝不解题）."""

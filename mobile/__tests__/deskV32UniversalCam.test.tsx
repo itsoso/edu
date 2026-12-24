@@ -7,6 +7,7 @@ import DeskCameraPairingPanel from '../src/components/DeskCameraPairingPanel'
 import DeskPhoneThumbBar from '../src/components/DeskPhoneThumbBar'
 import DeskHistorySection from '../src/components/DeskHistorySection'
 import DeskFinishSummaryCard from '../src/components/DeskFinishSummaryCard'
+import DeskLiveStatusStrip from '../src/components/DeskLiveStatusStrip'
 import { parseVoiceCommand } from '../src/lib/deskVoice'
 import {
   clearDeskDeviceRole,
@@ -570,6 +571,36 @@ describe('Build 32 双角色持久化、实时画面窗与硬件摄像头桥接�
     expect(wideBox.x2 - wideBox.x1).toBeGreaterThanOrEqual(0.7)
     expect(wideBox.y2 - wideBox.y1).toBeGreaterThanOrEqual(0.5)
 
+    act(() => tree.unmount())
+  })
+
+  it('Build 36: DeskLiveStatusStrip 在识题失败且有原图时支持一键原地重试识题', () => {
+    const onRetry = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskLiveStatusStrip
+          hasCleanFrame
+          blueprintStatus="failed"
+          legible
+          draftFrameCount={0}
+          draftAnalysisWarm={false}
+          hintsUsed={0}
+          maxHints={2}
+          paused={false}
+          occluded={false}
+          cameraConnected
+          showThumbnails={false}
+          onOpenImage={jest.fn()}
+          onRetryPresolve={onRetry}
+        />
+      )
+    })
+    expect(findByText(tree.root, '点此重试').length).toBeGreaterThan(0)
+    act(() => {
+      findPressableWithText(tree.root, '点此重试').props.onPress()
+    })
+    expect(onRetry).toHaveBeenCalledTimes(1)
     act(() => tree.unmount())
   })
 })

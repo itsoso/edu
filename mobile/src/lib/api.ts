@@ -1541,6 +1541,14 @@ export const api = {
         body: JSON.stringify({ crop_region: cropRegion }),
       }
     ),
+  retryDeskPresolve: (sessionId: string) =>
+    request<{ ok: boolean; state: DeskSessionState }>(
+      `/api/desk/sessions/${sessionId}/retry-presolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    ),
   getDeskStats: (days = 14) => request<DeskExperimentStats>(`/api/desk/stats?days=${days}`),
   generateDeskWeekendDrill: (payload?: {
     days?: number

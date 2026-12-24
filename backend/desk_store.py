@@ -1579,6 +1579,43 @@ class DeskSessionStore:
             self._save(conn, s, "draft_stroke" if has_new_stroke else "draft_synced")
             return p.draft_revision
 
+    def retry_presolve_snapshot(
+        self, session_id: str, owner_user_id: int
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """复用 /dev/shm 中已锁定的干净原题图原地重跑 T0 识题与蓝图预解（无需重拍）."""
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended:
+                return None, "session_not_found"
+            if s.paused:
+                return None, "session_paused"
+            p = s.problem
+            if not p:
+                return None, "no_active_problem"
+            if p.blueprint_status in ("extracting", "solving"):
+                return None, "presolve_in_progress"
+            if p.blueprint_status == "ready" and (p.problem_extract or {}).get("legible", True) is not False:
+                return None, "presolve_already_ready"
+            row = conn.execute(
+                "SELECT data FROM desk_frames WHERE session_id = ? AND problem_id = ? AND kind = 'clean' ORDER BY seq DESC LIMIT 1",
+                (session_id, p.problem_id),
+            ).fetchone()
+            if not row:
+                return None, "no_clean_frame"
+            clean_bytes = bytes(row["data"])
+            p.blueprint = None
+            p.blueprint_status = "extracting"
+            s.updated_at = now_ts
+            self._save(conn, s, "presolve_retrying")
+            return {
+                "session_id": s.session_id,
+                "problem_id": p.problem_id,
+                "label": p.label,
+                "clean_frame_bytes": clean_bytes,
+                "state": s.public_state(now_ts),
+            }, None
+
     def get_clean_frame_bytes(self, session_id: str, owner_user_id: int) -> bytes | None:
         with self._tx(write=False) as conn:
             s = self._load(conn, session_id)

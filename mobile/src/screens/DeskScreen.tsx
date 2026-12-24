@@ -164,6 +164,7 @@ export default function DeskScreen({ navigation, route }: any) {
   const [rhythmKey, setRhythmKey] = useState<DeskRhythmKey>(DEFAULT_DESK_PACING_PREFS.rhythmKey)
   const [startingProblem, setStartingProblem] = useState(false)
   const [cropBusy, setCropBusy] = useState(false)
+  const [retryPresolveBusy, setRetryPresolveBusy] = useState(false)
   const [verifyLoading, setVerifyLoading] = useState(false)
   const [activeVerification, setActiveVerification] = useState<DeskVerificationResult | null>(null)
   const [dismissedVerifyTs, setDismissedVerifyTs] = useState<number | null>(null)
@@ -221,6 +222,7 @@ export default function DeskScreen({ navigation, route }: any) {
   const parkBusyRef = useRef(false)
   const drillLoadingRef = useRef(false)
   const remoteShutterBusyRef = useRef(false)
+  const retryPresolveBusyRef = useRef(false)
   const verifyBusyRef = useRef(false)
   const exportPdfBusyRef = useRef(false)
   const consumedRedoKeyRef = useRef('')
@@ -1684,6 +1686,30 @@ export default function DeskScreen({ navigation, route }: any) {
     [handleRemoteCameraCapture]
   )
 
+  const handleRetryPresolve = useCallback(async () => {
+    const cur = sessionRef.current
+    if (!cur?.session_id || !cur.problem?.has_clean_frame || cur.paused || retryPresolveBusyRef.current) {
+      return
+    }
+    retryPresolveBusyRef.current = true
+    setRetryPresolveBusy(true)
+    setError(null)
+    try {
+      const res = await api.retryDeskPresolve(cur.session_id)
+      if (res?.state) {
+        setSession(res.state)
+      }
+      fastPollUntilRef.current = Date.now() + 8000
+      triggerPollNowRef.current?.()
+      showToastNotice('🔄 已复用当前原题图重新识题预解（无需重拍）…', 3200)
+    } catch (e: any) {
+      setError(e?.message || '重新识题失败，可稍后再试或重拍原题')
+    } finally {
+      retryPresolveBusyRef.current = false
+      setRetryPresolveBusy(false)
+    }
+  }, [showToastNotice])
+
   const handleUpdateCameraSettings = useCallback(
     async (
       patch: Partial<DeskCameraSettings>,
@@ -2810,7 +2836,30 @@ export default function DeskScreen({ navigation, route }: any) {
                     )}
                   {(problem.blueprint_status === 'failed' ||
                     problem.problem_extract?.legible === false) && (
-                    <Text style={styles.amberText}>⚠️ 原题偏糊 · 建议重拍</Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <Text style={styles.amberText}>
+                        {problem.blueprint_status === 'failed'
+                          ? '⚠️ 识题波动'
+                          : '⚠️ 原题偏糊 · 建议重拍'}
+                      </Text>
+                      {problem.blueprint_status === 'failed' &&
+                        problem.has_clean_frame &&
+                        !session?.paused && (
+                          <Pressable
+                            disabled={retryPresolveBusy}
+                            onPress={() => void handleRetryPresolve()}
+                            style={({ pressed }) => [
+                              styles.outlineChip,
+                              retryPresolveBusy && { opacity: 0.5 },
+                              pressed && styles.btnPressed,
+                            ]}
+                          >
+                            <Text style={styles.outlineChipText}>
+                              {retryPresolveBusy ? '重试中…' : '🔄 重试识题'}
+                            </Text>
+                          </Pressable>
+                        )}
+                    </View>
                   )}
                 </View>
 
@@ -2946,6 +2995,8 @@ export default function DeskScreen({ navigation, route }: any) {
               onOpenImage={openLightboxSource}
               onTriggerCaptureClean={triggerCaptureCleanFromStrip}
               onTriggerCaptureDraft={triggerCaptureDraftFromStrip}
+              onRetryPresolve={handleRetryPresolve}
+              retryPresolveBusy={retryPresolveBusy}
               remoteBusy={remoteShutterBusy}
             />
 

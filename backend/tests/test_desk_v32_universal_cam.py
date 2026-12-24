@@ -442,3 +442,117 @@ def test_v35_bridge_network_error_resilience_and_cli_flags(monkeypatch):
     )
     assert args.lan_only_live is True
     assert args.list_cameras is True
+
+
+def test_v36_vision_retry_array_coercion_fast_draft_and_science_fallback(monkeypatch):
+    """Build 36: 视觉客户端兼容单元素数组 JSON、5xx 瞬态自动重试、草稿极速无思考与科学兜底问句."""
+    import httpx
+    from desk_models import DeskVisionClient, pick_fallback_hint
+
+    # 1. 科学学科兜底问句区分于数学
+    sci_h1 = pick_fallback_hint(1, [], subject="科学")
+    math_h1 = pick_fallback_hint(1, [], subject="数学")
+    assert sci_h1 != math_h1
+    assert any(k in sci_h1 for k in ("单位", "化学", "定律", "物理"))
+
+    # 2. 视觉客户端遇 503 自动退避重试 1 次，且兼容单元素数组 [{...}] 返回
+    monkeypatch.setenv("DESK_VISION_API_KEY", "sk-test-v36")
+    monkeypatch.setenv("DESK_VISION_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+    monkeypatch.setenv("DESK_VISION_MODEL", "qwen3.6-plus")
+    monkeypatch.setenv("DESK_VISION_DRAFT_FAST", "1")
+    vc = DeskVisionClient()
+    vc._retry_delay_sec = 0.0
+
+    calls = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                req = httpx.Request("POST", "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions")
+                raise httpx.HTTPStatusError("err", request=req, response=httpx.Response(self.status_code, request=req))
+
+        def json(self):
+            return self._payload
+
+    class _FakeClient:
+        def post(self, url, json=None, headers=None, timeout=None):
+            calls.append(json)
+            if len(calls) == 1:
+                return _FakeResp(503, {})
+            return _FakeResp(
+                200,
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '[{"legible": true, "occluded": false, "confidence": 0.95, "written_steps": ["F=ma"], "latest_step": "F=ma", "progress_state": "progressing"}]'
+                            }
+                        }
+                    ]
+                },
+            )
+
+    monkeypatch.setattr(vc, "_get_http_client", lambda: _FakeClient())
+    jpg = _make_jpeg((240, 240, 240), size=(320, 240))
+    res = vc.analyze_draft(None, [jpg], {"topic_tag": "浮力与压强"})
+    assert len(calls) == 2
+    assert calls[0].get("enable_thinking") is False
+    assert "response_format" not in calls[0]
+    assert res["legible"] is True
+    assert res["latest_step"] == "F=ma"
+
+
+def test_v36_retry_presolve_reuses_shm_clean_frame_without_retake(client, helpers, monkeypatch):
+    """Build 36: POST /retry-presolve 直接复用内存干净原题图原地重跑 T0 识题，并防并发重复提交."""
+    import routes.desk as desk_routes
+
+    bg_calls = []
+    monkeypatch.setattr(desk_routes, "bg_submit", lambda fn, *a, **k: bg_calls.append((fn, a)))
+    helpers.register_student(client, username="retry_t0_kid")
+
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    cam_tok = client.post("/api/desk/pair", json={"code": sess["pair_code"], "client": "ios-app"}).get_json()["camera_token"]
+
+    # 无题目 / 无原图时返回 404
+    assert client.post(f"/api/desk/sessions/{sid}/retry-presolve").status_code == 404
+
+    jpg = _make_jpeg((235, 235, 235), size=(640, 480))
+    r_up = client.post(
+        f"/api/desk/sessions/{sid}/clean-frame",
+        data={"file": (BytesIO(jpg), "clean.jpg")},
+        content_type="multipart/form-data",
+        headers={"X-Desk-Camera-Token": cam_tok},
+    )
+    assert r_up.status_code == 202
+    pid = r_up.get_json()["problem_id"]
+    assert len(bg_calls) == 1
+
+    # 正在 extracting 中时拒绝重复并发触发 (409)
+    r_dup = client.post(f"/api/desk/sessions/{sid}/retry-presolve")
+    assert r_dup.status_code == 409
+    assert r_dup.get_json()["error"] == "presolve_in_progress"
+
+    # 模拟后台 T0 识题失败 -> 客户端一键原地重试成功 (202)
+    desk_routes.desk_store.update_blueprint(sid, pid, None, ok=False)
+    r_retry = client.post(f"/api/desk/sessions/{sid}/retry-presolve")
+    assert r_retry.status_code == 202
+    body = r_retry.get_json()
+    assert body["ok"] is True
+    assert body["state"]["problem"]["blueprint_status"] == "extracting"
+    assert len(bg_calls) == 2
+
+    # 已就绪 (ready) 时拒绝重复重跑 (409)
+    desk_routes.desk_store.update_blueprint(sid, pid, {"solvable": True}, ok=True)
+    r_ready = client.post(f"/api/desk/sessions/{sid}/retry-presolve")
+    assert r_ready.status_code == 409
+    assert r_ready.get_json()["error"] == "presolve_already_ready"
+
+    # 暂停态拒绝重试 (409)
+    desk_routes.desk_store.update_blueprint(sid, pid, None, ok=False)
+    client.post(f"/api/desk/sessions/{sid}/pause", json={"paused": True})
+    assert client.post(f"/api/desk/sessions/{sid}/retry-presolve").status_code == 409

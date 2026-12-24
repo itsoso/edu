@@ -191,33 +191,37 @@ def _read_uploaded_image_bytes(max_bytes: int = MAX_FRAME_BYTES) -> bytes | None
 # ---------------------------------------------------------------------------
 
 def _run_t0_presolve_bg(session_id: str, problem_id: str, clean_bytes: bytes, problem_label: str) -> None:
-    vision = get_desk_vision()
-    solver = get_desk_solver()
-
-    if not vision.configured():
-        desk_store.update_blueprint(session_id, problem_id, None, ok=False)
-        return
-
     try:
-        extract = vision.extract_problem(clean_bytes, problem_label=problem_label)
-    except LLMError as e:
-        logger.warning("desk T0 vision extract failed: %s", e)
-        desk_store.update_blueprint(session_id, problem_id, None, ok=False)
-        return
+        vision = get_desk_vision()
+        solver = get_desk_solver()
 
-    if not desk_store.update_problem_extract(session_id, problem_id, extract):
-        # 学生已换题、暂停或结束会话
-        return
+        if not vision.configured():
+            desk_store.update_blueprint(session_id, problem_id, None, ok=False)
+            return
 
-    if not solver.configured() or not extract.get("legible", True):
-        desk_store.update_blueprint(session_id, problem_id, None, ok=False)
-        return
+        try:
+            extract = vision.extract_problem(clean_bytes, problem_label=problem_label)
+        except LLMError as e:
+            logger.warning("desk T0 vision extract failed: %s", e)
+            desk_store.update_blueprint(session_id, problem_id, None, ok=False)
+            return
 
-    try:
-        blueprint = solver.presolve_blueprint(extract)
-        desk_store.update_blueprint(session_id, problem_id, blueprint, ok=True)
-    except LLMError as e:
-        logger.warning("desk T0 solver presolve failed: %s", e)
+        if not desk_store.update_problem_extract(session_id, problem_id, extract):
+            # 学生已换题、暂停或结束会话
+            return
+
+        if not solver.configured() or not extract.get("legible", True):
+            desk_store.update_blueprint(session_id, problem_id, None, ok=False)
+            return
+
+        try:
+            blueprint = solver.presolve_blueprint(extract)
+            desk_store.update_blueprint(session_id, problem_id, blueprint, ok=True)
+        except LLMError as e:
+            logger.warning("desk T0 solver presolve failed: %s", e)
+            desk_store.update_blueprint(session_id, problem_id, None, ok=False)
+    except Exception:
+        logger.exception("desk T0 presolve unexpected error")
         desk_store.update_blueprint(session_id, problem_id, None, ok=False)
 
 
@@ -1172,6 +1176,30 @@ def upload_clean_frame(session_id: str):
     ), 202
 
 
+@bp.post("/api/desk/sessions/<session_id>/retry-presolve")
+@student_only
+def retry_desk_presolve(session_id: str):
+    """原地复用 /dev/shm 干净原题图重跑 T0 识题与后台蓝图预解（无需重新拍照）."""
+    snap, err = desk_store.retry_presolve_snapshot(session_id, g.owner_id)
+    if err:
+        code = 409 if err in ("session_paused", "presolve_in_progress", "presolve_already_ready") else 404
+        return jsonify({"error": err}), code
+    assert snap is not None
+    try:
+        bg_submit(
+            _run_t0_presolve_bg,
+            snap["session_id"],
+            snap["problem_id"],
+            snap["clean_frame_bytes"],
+            snap["label"],
+        )
+    except Exception:
+        logger.exception("retry presolve bg_submit failed")
+        desk_store.update_blueprint(session_id, snap["problem_id"], None, ok=False)
+        return jsonify({"error": "presolve_submit_failed"}), 503
+    return jsonify({"ok": True, "state": snap["state"]}), 202
+
+
 @bp.post("/api/desk/sessions/<session_id>/clean-frame/crop")
 @student_only
 def crop_clean_frame(session_id: str):
@@ -1387,7 +1415,9 @@ def request_desk_hint():
     if not solver.configured():
         result = {
             "action": "ask_question",
-            "question": pick_fallback_hint(hint_level, previous_hints),
+            "question": pick_fallback_hint(
+                hint_level, previous_hints, subject=str(snap.get("subject") or "数学")
+            ),
             "region": None,
             "show_clean_diagram": False,
             "hint_level": hint_level,
@@ -1449,7 +1479,12 @@ def request_desk_hint():
         except LLMError as e:
             logger.warning("desk Tn vision analyze failed: %s", e)
             # 视觉读草稿失败时优先取已核验的 T0 题目专属问句，否则退回通用安全问题, 绝不瞎编
-            fb_q, used_cp = pick_best_fallback_hint(hint_level, previous_hints, snap["blueprint"])
+            fb_q, used_cp = pick_best_fallback_hint(
+                hint_level,
+                previous_hints,
+                snap["blueprint"],
+                subject=str(snap.get("subject") or "数学"),
+            )
             result = {
                 "action": "ask_question",
                 "question": fb_q,
@@ -1523,7 +1558,12 @@ def request_desk_hint():
         )
     except LLMError as e:
         logger.warning("desk Tn solver generate_hint failed: %s", e)
-        fb_q, used_cp = pick_best_fallback_hint(hint_level, previous_hints, snap["blueprint"])
+        fb_q, used_cp = pick_best_fallback_hint(
+            hint_level,
+            previous_hints,
+            snap["blueprint"],
+            subject=str(snap.get("subject") or "数学"),
+        )
         result = {
             "action": "ask_question",
             "question": fb_q,
@@ -1633,7 +1673,12 @@ def request_desk_hint():
 
         if not retried_ok:
             action = "ask_question"
-            fb_q, used_cp = pick_best_fallback_hint(hint_level, previous_hints, snap["blueprint"])
+            fb_q, used_cp = pick_best_fallback_hint(
+                hint_level,
+                previous_hints,
+                snap["blueprint"],
+                subject=str(snap.get("subject") or "数学"),
+            )
             question = fb_q
             region = None
             draft_region = None

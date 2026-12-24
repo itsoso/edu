@@ -29,6 +29,8 @@ type Props = {
   ) => void
   onTriggerCaptureClean?: () => void
   onTriggerCaptureDraft?: () => void
+  onRetryPresolve?: () => void
+  retryPresolveBusy?: boolean
   remoteBusy?: boolean
 }
 
@@ -39,21 +41,18 @@ function StepNode({
   title,
   status,
   tone,
+  onPress,
+  disabled = false,
 }: {
   stepNum: string
   title: string
   status: string
   tone: StepTone
+  onPress?: () => void
+  disabled?: boolean
 }) {
-  return (
-    <View
-      style={[
-        styles.stepCard,
-        tone === 'done' && styles.stepDone,
-        tone === 'active' && styles.stepActive,
-        tone === 'warn' && styles.stepWarn,
-      ]}
-    >
+  const inner = (
+    <>
       <View style={styles.stepTop}>
         <Text
           style={[
@@ -80,8 +79,26 @@ function StepNode({
       >
         {status}
       </Text>
-    </View>
+    </>
   )
+  const cardStyle = [
+    styles.stepCard,
+    tone === 'done' && styles.stepDone,
+    tone === 'active' && styles.stepActive,
+    tone === 'warn' && styles.stepWarn,
+  ]
+  if (onPress) {
+    return (
+      <Pressable
+        disabled={disabled}
+        onPress={onPress}
+        style={({ pressed }) => [...cardStyle, !disabled && pressed && styles.pressed]}
+      >
+        {inner}
+      </Pressable>
+    )
+  }
+  return <View style={cardStyle}>{inner}</View>
 }
 
 /**
@@ -108,6 +125,8 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
   onOpenImage,
   onTriggerCaptureClean,
   onTriggerCaptureDraft,
+  onRetryPresolve,
+  retryPresolveBusy = false,
   remoteBusy = false,
 }: Props) {
   const s1Tone: StepTone = hasCleanFrame ? 'done' : 'idle'
@@ -115,6 +134,9 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
 
   let s2Tone: StepTone = 'idle'
   let s2Text = '等待原题'
+  const canRetryPresolve = Boolean(
+    blueprintStatus === 'failed' && hasCleanFrame && !paused && onRetryPresolve
+  )
   if (blueprintStatus === 'extracting') {
     s2Tone = 'active'
     s2Text = '识题中…'
@@ -122,8 +144,12 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
     s2Tone = 'active'
     s2Text = '预解蓝图中…'
   } else if (blueprintStatus === 'failed') {
-    s2Tone = 'warn'
-    s2Text = '识题异常·可重拍'
+    s2Tone = canRetryPresolve && retryPresolveBusy ? 'active' : 'warn'
+    s2Text = canRetryPresolve
+      ? retryPresolveBusy
+        ? '重试中…'
+        : '🔄 异常·点此重试'
+      : '识题异常·可重拍'
   } else if (!legible) {
     s2Tone = 'warn'
     s2Text = '偏糊·建议重拍'
@@ -176,7 +202,14 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
       {/* 4 步实时答题管道态势条 */}
       <View style={styles.stepperRow}>
         <StepNode stepNum="①" title="原题定格" status={s1Text} tone={s1Tone} />
-        <StepNode stepNum="②" title="识题预解" status={s2Text} tone={s2Tone} />
+        <StepNode
+          stepNum="②"
+          title="识题预解"
+          status={s2Text}
+          tone={s2Tone}
+          onPress={canRetryPresolve ? onRetryPresolve : undefined}
+          disabled={retryPresolveBusy}
+        />
         <StepNode stepNum="③" title="草稿感知" status={s3Text} tone={s3Tone} />
         <StepNode stepNum="④" title="启发线索" status={s4Text} tone={s4Tone} />
       </View>
