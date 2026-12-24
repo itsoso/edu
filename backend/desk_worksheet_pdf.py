@@ -38,30 +38,142 @@ _LATEX_SYMBOL_SUBS: tuple[tuple[str, str], ...] = (
     (r"\\Omega\b", "Ω"),
     (r"\\omega\b", "ω"),
     (r"\\rho\b", "ρ"),
-    (r"\\Delta\b", "△"),
+    (r"\\Delta\b", "Δ"),
     (r"\\uparrow\b", "↑"),
     (r"\\downarrow\b", "↓"),
+    (r"\\rightleftharpoons\b", "⇌"),
+    (r"\\leftrightarrow\b|\\Leftrightarrow\b", "⇔"),
+    (r"\\Rightarrow\b", "⇒"),
     (r"\\rightarrow\b|\\to\b", "→"),
     (r"\\because\b", "∵"),
     (r"\\therefore\b", "∴"),
     (r"\^\s*\{\\circ\}|\^\\circ|\\circ\b", "°"),
+    (r"\\mathbf\{([^{}]+)\}", r"\1"),
     (r"\\mathrm\{([^{}]+)\}", r"\1"),
     (r"\\text\{([^{}]+)\}", r"\1"),
     (r"\\left|\\right", ""),
 )
 
 
+def _find_matching_brace(s: str, open_idx: int) -> int:
+    if open_idx >= len(s) or s[open_idx] != "{":
+        return -1
+    depth = 0
+    i = open_idx
+    while i < len(s):
+        if s[i] == "\\" and i + 1 < len(s):
+            i += 2
+            continue
+        if s[i] == "{":
+            depth += 1
+        elif s[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _format_chem_token_for_print(tok: str) -> str:
+    if not tok:
+        return tok
+    if tok in ("^", "↑"):
+        return "↑"
+    if tok in ("v", "↓"):
+        return "↓"
+    if tok in ("+", "=", "→", "⇌", ",", ";") or tok.startswith("→("):
+        return tok
+
+    t = tok
+    suffix = ""
+    if t.endswith(("↑", "↓")):
+        suffix = t[-1]
+        t = t[:-1]
+    elif len(t) > 1 and t.endswith("^"):
+        suffix = "↑"
+        t = t[:-1]
+
+    coeff_m = re.match(r"^(\d+)(.+)$", t)
+    coeff = coeff_m.group(1) if coeff_m else ""
+    body = coeff_m.group(2) if coeff_m else t
+
+    charge = ""
+    caret_m = re.match(r"^(.+?)\^\{?([0-9]*[+-])\}?$", body)
+    if caret_m:
+        body = caret_m.group(1)
+        charge = caret_m.group(2).translate(_SUPERSCRIPT_MAP)
+    else:
+        plain_m = re.match(r"^([A-Za-z][A-Za-z0-9()]*?)(\d*[+-])$", body)
+        if plain_m and re.search(r"[A-Za-z)]$", plain_m.group(1)):
+            body = plain_m.group(1)
+            charge = plain_m.group(2).translate(_SUPERSCRIPT_MAP)
+
+    if not body or not re.search(r"[A-Za-z]", body):
+        return tok
+
+    body = re.sub(
+        r"([A-Za-z()])(\d+)",
+        lambda m: m.group(1) + m.group(2).translate(_SUBSCRIPT_MAP),
+        body,
+    )
+    return f"{coeff}{body}{charge}{suffix}"
+
+
+def _expand_chem_ce_for_print(text: str) -> str:
+    if r"\ce{" not in text:
+        return text
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        idx = text.find(r"\ce{", i)
+        if idx < 0:
+            out.append(text[i:])
+            break
+        out.append(text[i:idx])
+        open_idx = idx + 3
+        close_idx = _find_matching_brace(text, open_idx)
+        if close_idx < 0:
+            out.append(text[idx:])
+            break
+        inner = text[open_idx + 1 : close_idx].strip()
+
+        def _repl_cond(m: re.Match[str]) -> str:
+            cond = m.group(1).strip()
+            if cond in (r"\Delta", "Δ", "△"):
+                return " →(Δ) "
+            return f" →({cond}) "
+
+        inner = re.sub(r"->\[([^\]]*)\]", _repl_cond, inner)
+        inner = inner.replace("<=>", " ⇌ ")
+        inner = inner.replace("->", " → ")
+        inner = re.sub(r"([A-Za-z0-9)])\+(?=[A-Z(\d])", r"\1 + ", inner)
+        inner = re.sub(r"(\s+)\+(\s+)", " + ", inner)
+
+        tokens = [_format_chem_token_for_print(tok) for tok in inner.split() if tok]
+        joined = " ".join(tokens)
+        joined = re.sub(r"\s+([↑↓])", r"\1", joined)
+        out.append(joined)
+        i = close_idx + 1
+    return "".join(out)
+
+
 def format_latex_for_print(text: str) -> str:
-    """将题干中的常见初三数学/科学 LaTeX 表达优雅转换为清晰可打印的 Unicode 文本."""
+    """将题干中的常见初三数学/科学 LaTeX 与 \\ce{...} 表达转换为清晰可打印的 Unicode 文本."""
     if not text:
         return ""
-    s = str(text)
+    s = _expand_chem_ce_for_print(str(text))
     # 去掉 $ / $$ / \( / \) / \[ / \] 定界符
     s = re.sub(r"\$\$?", "", s)
     s = s.replace(r"\(", "").replace(r"\)", "").replace(r"\[", "").replace(r"\]", "")
-    # 展开简单分数与根号（含 n 次根号，支持最多两层）
+    # 展开 \xrightarrow{...} 条件箭头
+    s = re.sub(
+        r"\\xrightarrow\{([^{}]*)\}",
+        lambda m: "→(Δ)" if m.group(1).strip() in (r"\Delta", "Δ") else f"→({m.group(1).strip()})",
+        s,
+    )
+    # 展开简单分数与根号（含 \dfrac / \tfrac 与 n 次根号，支持最多两层）
     for _ in range(2):
-        s = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", s)
+        s = re.sub(r"\\[dt]?frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", s)
         s = re.sub(
             r"\\sqrt\[([0-9n]{1,2})\]\{([^{}]+)\}",
             lambda m: f"{m.group(1).translate(_SUPERSCRIPT_MAP)}√({m.group(2)})",
@@ -92,6 +204,7 @@ def format_latex_for_print(text: str) -> str:
         lambda m: m.group(1).translate(_SUBSCRIPT_MAP),
         s,
     )
+    s = re.sub(r"([△Δ∠])\s+(?=[A-Z])", r"\1", s)
     s = re.sub(r"[ \t]{2,}", " ", s)
     return s.strip()
 

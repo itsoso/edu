@@ -710,7 +710,7 @@ def test_lan_server_setup_status_and_pair_routes():
             assert "<script>alert(1)</script>" not in html_body
             assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_body
 
-        # /status.json returns live status
+        # /status.json returns live status + diagnostics
         with urllib.request.urlopen(f"{base}/status.json?token=tok_setup_test", timeout=3) as resp:
             st = json.loads(resp.read().decode("utf-8"))
             assert st["connected"] is False
@@ -734,3 +734,58 @@ def test_lan_server_setup_status_and_pair_routes():
             assert paired_codes == ["AB12CD"]
     finally:
         srv.stop()
+
+
+def test_format_latex_for_print_chem_ce_and_delta_distinction():
+    """Build 41: A4 PDF 格式化支持 \\ce{...} 化学方程式、离子、\\dfrac 与 \\Delta vs \\triangle 区分."""
+    from desk_worksheet_pdf import format_latex_for_print
+
+    eq1 = format_latex_for_print(r"加热反应：$\ce{CaCO3 ->[\Delta] CaO + CO2 ^}$")
+    assert "CaCO₃" in eq1 and "→(Δ)" in eq1 and "CO₂↑" in eq1 and "\\" not in eq1
+
+    eq2 = format_latex_for_print(r"\ce{CuSO4 + 2NaOH -> Cu(OH)2 v + Na2SO4}，紧凑 \ce{H2O+CO2->H2CO3}")
+    assert "Cu(OH)₂" in eq2 and "↓" in eq2 and "Na₂SO₄" in eq2 and "H₂O + CO₂ → H₂CO₃" in eq2
+
+    ions = format_latex_for_print(r"\ce{Fe^3+ + SO4^2-}")
+    assert "Fe³⁺" in ions and "SO₄²⁻" in ions
+
+    mixed = format_latex_for_print(r"在 $\triangle ABC$ 中求 $\Delta T$ 与 $\dfrac{1}{2}mv^2$")
+    assert "△ABC" in mixed and "ΔT" in mixed and "(1)/(2)mv²" in mixed
+
+
+def test_systemd_unit_text_valid_and_omits_pair_code():
+    """Build 41: Linux / 树莓派 systemd user unit 合法、安全转义且绝不写入一次性 --code."""
+    from desk_cam_bridge import build_arg_parser, build_systemd_unit_text
+
+    args = build_arg_parser().parse_args(
+        [
+            "--server",
+            "https://edu.executor.life",
+            "--source",
+            "usb:0",
+            "--code",
+            "ONETIME8",
+            "--device-name",
+            "书房 Raspberry Pi",
+            "--lan-host",
+            "0.0.0.0",
+            "--lan-port",
+            "0",
+            "--lan-only-live",
+        ]
+    )
+    unit = build_systemd_unit_text("/usr/bin/python3", "/opt/edu/backend/desk_cam_bridge.py", args)
+    assert "ONETIME8" not in unit
+    assert "--code" not in unit
+    assert "Restart=on-failure" in unit
+    assert "WantedBy=default.target" in unit
+    assert "8765" in unit
+    assert "--lan-only-live" in unit
+    assert "'书房 Raspberry Pi'" in unit
+
+    evil_args = build_arg_parser().parse_args(
+        ["--device-name", "cam\nExecStartPre=/bin/echo 100%"]
+    )
+    evil_unit = build_systemd_unit_text("/usr/bin/python3", "/opt/edu/backend/desk_cam_bridge.py", evil_args)
+    assert "\nExecStartPre=" not in evil_unit
+    assert "100%%" in evil_unit

@@ -924,4 +924,186 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       expect(screen.getByText(/初二·配方法/)).toBeInTheDocument()
     })
   })
+
+  it('Build 41: Web 支持今晚防熬夜节奏编排与收笔 FIRe 小结 1 键直达下一题', async () => {
+    vi.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen4-max',
+      solver_configured: true,
+      solver_model: 'qwen4-max',
+      hint_model: 'qwen4-max',
+      solver_protocol: 'openai',
+    })
+    vi.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    vi.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+    })
+    const basePlan = {
+      study_date: '2026-12-24',
+      target_finish_time: '22:30',
+      items: [
+        {
+          id: 'pl_1',
+          title: '第 22 题几何综合',
+          kind: 'hard' as const,
+          subject: '数学' as const,
+          est_min: 12,
+          status: 'pending' as const,
+        },
+        {
+          id: 'pl_2',
+          title: '酸碱盐计算题',
+          kind: 'hard' as const,
+          subject: '科学' as const,
+          est_min: 10,
+          status: 'pending' as const,
+        },
+      ],
+    }
+    const basePacing = {
+      total_count: 2,
+      done_count: 0,
+      parked_count: 0,
+      remaining_count: 2,
+      remaining_est_min: 22,
+      remaining_hard_count: 2,
+      remaining_base_count: 0,
+      target_finish_time: '22:30',
+      projected_finish_time: '21:55',
+      buffer_min: 35,
+      recommended_hard_budget_min: 12,
+      needs_easy_first_sort: false,
+      tone: 'ahead' as const,
+      message: '按当前节奏预计 21:55 就能稳稳收笔。',
+    }
+    vi.spyOn(api, 'getDeskEveningPlan').mockResolvedValue({
+      study_date: '2026-12-24',
+      plan: basePlan,
+      pacing: basePacing,
+    })
+    const waitingSess = {
+      session_id: 'desk_web_41',
+      experiment_mode: 'B_vision' as const,
+      default_subject: '数学' as const,
+      sleep_guard_enabled: true,
+      sleep_guard_hour: 22,
+      sleep_guard_active: false,
+      pair_code: 'PL41AB',
+      pair_code_expires_in: 600,
+      camera_connected: true,
+      camera_client: 'usb-bridge',
+      camera_last_seen_age_sec: 1,
+      paused: false,
+      occluded: false,
+      ended: false,
+      problem: null,
+    }
+    const startedSess = {
+      ...waitingSess,
+      problem: {
+        problem_id: 'p_41_1',
+        label: '第 22 题几何综合',
+        subject: '数学' as const,
+        preset: 'challenge' as const,
+        early_min: 6,
+        late_min: 14,
+        effective_late_min: 14,
+        elapsed_sec: 180,
+        has_clean_frame: true,
+        draft_frame_count: 0,
+        draft_revision: 0,
+        blueprint_status: 'ready' as const,
+        problem_extract: null,
+        hints_given: [],
+        hints_used: 0,
+        max_hints: 2,
+        misread_count: 0,
+        pending_invite: null,
+        late_reminded: false,
+      },
+    }
+    vi.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: waitingSess })
+    vi.spyOn(api, 'getDeskSession').mockResolvedValue(waitingSess)
+    const startSpy = vi
+      .spyOn(api, 'startDeskProblem')
+      .mockResolvedValueOnce(startedSess)
+      .mockResolvedValueOnce({
+        ...waitingSess,
+        problem: { ...startedSess.problem, problem_id: 'p_41_2', label: '酸碱盐计算题', subject: '科学' as const },
+      })
+    const finishSpy = vi.spyOn(api, 'finishDeskProblem').mockResolvedValue({
+      ok: true,
+      log_id: 701,
+      saved_mistake_id: null,
+      evening_plan: {
+        ...basePlan,
+        items: [{ ...basePlan.items[0], status: 'done' as const }, basePlan.items[1]],
+      },
+      evening_pacing: { ...basePacing, done_count: 1, remaining_count: 1 },
+      knowledge_node: {
+        id: 'm9_sim',
+        name: '相似三角形综合',
+        grade: '初三',
+        category: 'geometry',
+        prereqs: [],
+      },
+      fire_outcome: {
+        node_id: 'm9_sim',
+        node_name: '相似三角形综合',
+        credited_prereqs: [
+          { id: 'm8_para', name: '平行线分线段', grade: '初二', credit: 0.6, interval_days: 7 },
+        ],
+        compressed_review_count: 2,
+      },
+      summary: {
+        problem_label: '第 22 题几何综合',
+        subject: '数学',
+        topic_tag: '相似三角形',
+        duration_sec: 180,
+        hints_count: 0,
+        misread_count: 0,
+        parked: false,
+        park_note: '',
+        transfer_prompt: '',
+      },
+    })
+
+    render(
+      <MemoryRouter>
+        <Desk />
+      </MemoryRouter>
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText(/今晚防熬夜节奏编排/)).toBeInTheDocument()
+      expect(screen.getByText('按当前节奏预计 21:55 就能稳稳收笔。')).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getAllByText('上灯杆')[0])
+    await waitFor(() => {
+      expect(startSpy).toHaveBeenCalledWith(
+        'desk_web_41',
+        expect.objectContaining({ plan_item_id: 'pl_1', label: '第 22 题几何综合' })
+      )
+    })
+
+    fireEvent.click(screen.getByText('写完了'))
+    await waitFor(() => {
+      expect(finishSpy).toHaveBeenCalled()
+      expect(screen.getByText(/收笔利落：第 22 题几何综合/)).toBeInTheDocument()
+      expect(screen.getByText(/已为复盘减负 2 道旧题/)).toBeInTheDocument()
+      expect(screen.getByText('➡️ 继续下一项：酸碱盐计算题')).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByText('➡️ 继续下一项：酸碱盐计算题'))
+    await waitFor(() => {
+      expect(startSpy).toHaveBeenLastCalledWith(
+        'desk_web_41',
+        expect.objectContaining({ plan_item_id: 'pl_2', subject: '科学' })
+      )
+    })
+  })
 })

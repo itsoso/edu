@@ -5,7 +5,11 @@ import {
   DeskCameraExposure,
   DeskCameraSettings,
   DeskConfig,
+  DeskEveningPacing,
+  DeskEveningPlan,
+  DeskEveningPlanItem,
   DeskExperimentStats,
+  DeskFinishResponse,
   DeskHintResponse,
   DeskLogItem,
   DeskSessionState,
@@ -18,6 +22,8 @@ import {
 } from '../api'
 import { useAuth } from '../auth'
 import DeskParentWeeklyCard from '../components/DeskParentWeeklyCard'
+import DeskWebEveningPlanCard from '../components/DeskWebEveningPlanCard'
+import DeskWebFinishSummaryCard from '../components/DeskWebFinishSummaryCard'
 import DeskWebLiveView, { WebCropBox } from '../components/DeskWebLiveView'
 import DeskWebMicroBoard from '../components/DeskWebMicroBoard'
 import DeskWebSheetMapModal from '../components/DeskWebSheetMapModal'
@@ -101,6 +107,11 @@ export default function Desk() {
   const [copiedHwCmd, setCopiedHwCmd] = useState(false)
   const [sheetModalOpen, setSheetModalOpen] = useState(false)
   const [sheetBusy, setSheetBusy] = useState(false)
+  const [eveningPlan, setEveningPlan] = useState<DeskEveningPlan | null>(null)
+  const [eveningPacing, setEveningPacing] = useState<DeskEveningPacing | null>(null)
+  const [planBusy, setPlanBusy] = useState(false)
+  const [lastFinishSummary, setLastFinishSummary] = useState<DeskFinishResponse | null>(null)
+  const [startingNext, setStartingNext] = useState(false)
 
   // “看错了”局部框选纠偏 & 笔迹澄清回复
   const [showCorrection, setShowCorrection] = useState(false)
@@ -154,12 +165,13 @@ export default function Desk() {
     let active = true
     void (async () => {
       try {
-        const [cfg, activeRes, recent, st, yr] = await Promise.all([
+        const [cfg, activeRes, recent, st, yr, ep] = await Promise.all([
           api.getDeskConfig(),
           api.getActiveDeskSession().catch(() => ({ session: null })),
           api.listDeskLogs(14),
           api.getDeskStats(14).catch(() => null),
           api.getDeskYesterdayReview ? api.getDeskYesterdayReview(5, 14).catch(() => null) : Promise.resolve(null),
+          api.getDeskEveningPlan ? api.getDeskEveningPlan().catch(() => null) : Promise.resolve(null),
         ])
         if (!active) return
         setConfig(cfg)
@@ -169,6 +181,10 @@ export default function Desk() {
         setLogs(recent)
         setStats(st)
         if (yr) setYesterdayReview(yr)
+        if (ep) {
+          setEveningPlan(ep.plan || null)
+          setEveningPacing(ep.pacing || null)
+        }
       } catch (e: any) {
         if (active) setError(e?.message || '初始化失败')
       }
@@ -269,6 +285,8 @@ export default function Desk() {
               .then((res) => {
                 if (seq !== sheetScanSeqRef.current) return
                 if (res?.state) setSession(res.state)
+                if (res?.plan !== undefined) setEveningPlan(res.plan)
+                if (res?.pacing) setEveningPacing(res.pacing)
                 setSheetModalOpen(true)
                 setStatusNotice(`✓ 自动切出 ${res?.sheet_items?.length || 0} 道题，点一下即可开题`)
                 window.setTimeout(() => setStatusNotice(null), 3500)
@@ -719,6 +737,8 @@ export default function Desk() {
       const res = await api.scanDeskSheet(cur.session_id, { subject })
       if (seq !== sheetScanSeqRef.current) return
       if (res?.state) setSession(res.state)
+      if (res?.plan !== undefined) setEveningPlan(res.plan)
+      if (res?.pacing) setEveningPacing(res.pacing)
       setSheetModalOpen(true)
       setStatusNotice(`✓ 自动切出 ${res?.sheet_items?.length || 0} 道题`)
       window.setTimeout(() => setStatusNotice(null), 3200)
@@ -740,6 +760,8 @@ export default function Desk() {
       const res = await api.scanDeskSheet(session.session_id, { subject })
       if (seq !== sheetScanSeqRef.current) return
       if (res?.state) setSession(res.state)
+      if (res?.plan !== undefined) setEveningPlan(res.plan)
+      if (res?.pacing) setEveningPacing(res.pacing)
       setStatusNotice(`✓ 重新切出 ${res?.sheet_items?.length || 0} 道题`)
       window.setTimeout(() => setStatusNotice(null), 2800)
     } catch (e: any) {
@@ -937,6 +959,87 @@ export default function Desk() {
     }
   }
 
+  const handleSaveEveningPlan = async (payload: {
+    target_finish_time: string
+    items: DeskEveningPlanItem[]
+    sort_easy_first?: boolean
+  }) => {
+    if (planBusy) return
+    setPlanBusy(true)
+    setError(null)
+    try {
+      const res = await api.saveDeskEveningPlan(payload)
+      setEveningPlan(res.plan || null)
+      setEveningPacing(res.pacing || null)
+    } catch (e: any) {
+      setError(e?.message || '保存今晚任务清单失败')
+    } finally {
+      setPlanBusy(false)
+    }
+  }
+
+  const handleStartPlanItem = async (
+    item: DeskEveningPlanItem,
+    opts?: { skipStartingGuard?: boolean }
+  ) => {
+    if (planBusy || (!opts?.skipStartingGuard && startingNext)) return
+    setError(null)
+    setPlanBusy(true)
+    try {
+      const cur = await handleEnsureSessionForSheet()
+      if (!cur) return
+      if (item.sheet_bbox && cur.has_sheet_frame) {
+        const res = await api.selectDeskSheetProblem(cur.session_id, {
+          item_id: item.id,
+          label: item.title.slice(0, 24),
+          subject: item.subject || subject,
+          kind: item.kind,
+          bbox: item.sheet_bbox,
+          preset: item.kind === 'hard' ? 'challenge' : 'standard',
+          plan_item_id: item.id,
+        })
+        if (res?.state) setSession(res.state)
+      } else {
+        const st = await api.startDeskProblem(cur.session_id, {
+          label: item.title.slice(0, 24),
+          preset: item.kind === 'hard' ? 'challenge' : 'standard',
+          subject: item.subject || subject,
+          plan_item_id: item.id,
+        })
+        setSession(st)
+      }
+      setLastFinishSummary(null)
+      resetProblemScopedUi()
+      setStatusNotice(`已开启：${item.title}`)
+      window.setTimeout(() => setStatusNotice(null), 2800)
+    } catch (e: any) {
+      setError(e?.message || '启动该任务失败')
+    } finally {
+      setPlanBusy(false)
+    }
+  }
+
+  const handleStartNextFromSummary = async () => {
+    if (startingNext) return
+    setStartingNext(true)
+    try {
+      const nextPlanItem = (eveningPlan?.items || []).find((it) => it.status === 'pending')
+      if (nextPlanItem) {
+        await handleStartPlanItem(nextPlanItem, { skipStartingGuard: true })
+        return
+      }
+      const nextSheetItem = (session?.sheet_items || []).find((it) => it.status === 'pending')
+      if (nextSheetItem) {
+        await handleSelectSheetItem(nextSheetItem)
+        return
+      }
+      setLastFinishSummary(null)
+      await handleStartProblem()
+    } finally {
+      setStartingNext(false)
+    }
+  }
+
   const handleFinish = async (parked: boolean) => {
     if (!session?.session_id) return
     reqSeqRef.current += 1
@@ -949,17 +1052,17 @@ export default function Desk() {
           .join('；')
       : ''
     try {
-      await api.finishDeskProblem(session.session_id, {
+      const finishRes = await api.finishDeskProblem(session.session_id, {
         parked,
         park_note: note,
         save_to_mistakes: parked && saveToMistakes,
       })
+      setLastFinishSummary(finishRes)
+      if (finishRes?.evening_plan !== undefined) setEveningPlan(finishRes.evening_plan)
+      if (finishRes?.evening_pacing) setEveningPacing(finishRes.evening_pacing)
       const st = await api.getDeskSession(session.session_id)
       setSession(st)
-      setActiveHint(null)
-      setShowCleanOverlay(false)
-      setShowCorrection(false)
-      setShowParkModal(false)
+      resetProblemScopedUi()
       setParkKnown('')
       setParkStuck('')
       setStatusNotice(parked ? '已留好记号，先做下一题吧' : '这一题完成啦，收笔很利落')
@@ -1157,9 +1260,31 @@ export default function Desk() {
           </div>
         )}
 
-        {/* 场景 A: 尚未开题 -> 实时摄像头窗（已连时）+ 极简开题与多端配对面板 */}
+        {/* 场景 A: 尚未开题 -> 收笔小结 + 实时摄像头窗 + 今晚防熬夜编排 + 极简开题与多端配对面板 */}
         {!problem && (
           <div className="space-y-5">
+            {lastFinishSummary && (
+              <DeskWebFinishSummaryCard
+                summary={lastFinishSummary}
+                formatDuration={formatDuration}
+                nextPlanTitle={
+                  (eveningPlan?.items || []).find((it) => it.status === 'pending')?.title ||
+                  (session?.sheet_items || []).find((it) => it.status === 'pending')?.label ||
+                  null
+                }
+                startingNext={startingNext}
+                onStartNextProblem={() => void handleStartNextFromSummary()}
+                onDismiss={() => setLastFinishSummary(null)}
+              />
+            )}
+            <DeskWebEveningPlanCard
+              plan={eveningPlan}
+              pacing={eveningPacing}
+              defaultSubject={subject}
+              busy={planBusy}
+              onSavePlan={(p) => void handleSaveEveningPlan(p)}
+              onStartItemInDesk={(it) => void handleStartPlanItem(it)}
+            />
             {session && !session.ended && session.camera_connected && (
               <DeskWebLiveView
                 sessionId={session.session_id}
@@ -1549,7 +1674,7 @@ export default function Desk() {
                           </button>
                         </div>
                         <p className="text-[11px] text-[#8db2a2] leading-relaxed">
-                          先用 <code className="text-[#c5e8d6]">--list-cameras</code> 查 USB 编号，在书房电脑或树莓派执行（支持 <code className="text-[#c5e8d6]">--source rtsp://...</code>）；macOS 可附加 <code className="text-[#c5e8d6]">--install-launchd</code> 设为开机自启守护，并在浏览器打开日志中的本地 <code className="text-[#c5e8d6]">/setup</code> 配置台：
+                          先用 <code className="text-[#c5e8d6]">--list-cameras</code> 查 USB 编号，在书房电脑或树莓派执行（支持 <code className="text-[#c5e8d6]">--source rtsp://...</code>）；macOS 可附加 <code className="text-[#c5e8d6]">--install-launchd</code>、Linux/树莓派可附加 <code className="text-[#c5e8d6]">--install-systemd</code> 设为开机自启，并在浏览器打开日志中的本地 <code className="text-[#c5e8d6]">/setup</code> 配置台：
                         </p>
                         <pre className="overflow-x-auto rounded-xl bg-black/50 p-2 font-mono text-[11px] text-[#daf1ce] select-all">
                           {hwBridgeCmd}

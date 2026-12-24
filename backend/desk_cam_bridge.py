@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import secrets
+import shlex
 import signal
 import socket
 import subprocess
@@ -341,6 +342,11 @@ class _LanMjpegServer:
         sess = html.escape(str(st.get("session_id") or "待机（等待观测台开题）"))
         connected_label = "已连接伴学会话" if st.get("connected") else "待机中"
         trusted_label = "已绑定固定机位" if st.get("has_trusted_device") else "尚未绑定"
+        uptime_sec = int(st.get("uptime_sec") or 0)
+        cam_cfg = st.get("camera_settings") if isinstance(st.get("camera_settings"), dict) else {}
+        diag_label = html.escape(
+            f"变焦 {cam_cfg.get('zoom', 1)}× · 旋转 {cam_cfg.get('rotation', 0)}° · 曝光 {cam_cfg.get('exposure', 'standard')} · 运行 {uptime_sec}s"
+        )
         page = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
@@ -370,6 +376,7 @@ img{{width:100%;max-height:260px;object-fit:contain;border-radius:12px;backgroun
   <div class="pill"><b>当前会话</b><span id="st-sess">{sess}</span></div>
   <div class="pill"><b>采集源</b>{src}</div>
   <div class="pill"><b>后端地址</b>{srv}</div>
+  <div class="pill" style="grid-column:span 2"><b>相机参数 / 运行时长</b><span id="st-diag">{diag_label}</span></div>
 </div>
 <form id="pair-form" class="row">
   <input id="code" maxlength="10" placeholder="6位配对码" autocomplete="off" />
@@ -394,6 +401,9 @@ async function refresh() {{
     document.getElementById('st-conn').textContent = d.connected ? '已连接伴学会话' : '待机中';
     document.getElementById('st-trust').textContent = d.has_trusted_device ? '已绑定固定机位' : '尚未绑定';
     document.getElementById('st-sess').textContent = d.session_id || '待机（等待观测台开题）';
+    const c = d.camera_settings || {{}};
+    document.getElementById('st-diag').textContent =
+      '变焦 ' + (c.zoom || 1) + '× · 旋转 ' + (c.rotation || 0) + '° · 曝光 ' + (c.exposure || 'standard') + ' · 运行 ' + (d.uptime_sec || 0) + 's';
     const img = document.getElementById('preview');
     if (d.live_active) {{ img.hidden = false; img.src = '/frame.jpg?token=' + encodeURIComponent(tok) + '&t=' + Date.now(); }}
   }} catch (e) {{}}
@@ -1157,7 +1167,118 @@ def status_launchd_agent() -> int:
     return 1
 
 
+SYSTEMD_UNIT_NAME = "edu-desk-cam-bridge.service"
+
+
+def _systemd_unit_path() -> Path:
+    return Path.home() / ".config" / "systemd" / "user" / SYSTEMD_UNIT_NAME
+
+
+def build_systemd_unit_text(python_bin: str, script_path: str, args: argparse.Namespace) -> str:
+    """生成 Linux / 树莓派 user-level systemd unit 文件（免 sudo，绝不写入一次性 --code）."""
+    lan_port = int(args.lan_port) if int(args.lan_port or 0) > 0 else 8765
+    prog_args = [
+        str(python_bin),
+        str(script_path),
+        "--server",
+        str(args.server),
+        "--source",
+        str(args.source),
+        "--device-name",
+        str(args.device_name),
+        "--state",
+        str(Path(args.state).expanduser()),
+        "--live-fps",
+        str(args.live_fps),
+        "--lan-host",
+        str(args.lan_host),
+        "--lan-port",
+        str(lan_port),
+    ]
+    if getattr(args, "lan_only_live", False):
+        prog_args.append("--lan-only-live")
+    sanitized_args = [
+        a.replace("\r", " ").replace("\n", " ").replace("%", "%%")
+        for a in prog_args
+    ]
+    exec_start = " ".join(shlex.quote(a) for a in sanitized_args)
+    return f"""[Unit]
+Description=Next-Stroke (Edu Desk) Hardware Camera Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart={exec_start}
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
+"""
+
+
+def install_systemd_service(args: argparse.Namespace) -> int:
+    if not sys.platform.startswith("linux"):
+        print("--install-systemd 仅支持 Linux / 树莓派。")
+        return 1
+    unit_path = _systemd_unit_path()
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    unit_path.write_text(
+        build_systemd_unit_text(sys.executable, str(Path(__file__).resolve()), args),
+        encoding="utf-8",
+    )
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False, capture_output=True)
+    res = subprocess.run(
+        ["systemctl", "--user", "enable", "--now", SYSTEMD_UNIT_NAME],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        print(f"systemd 服务启动失败: {res.stderr.strip() or res.stdout.strip()}", file=sys.stderr)
+        return 1
+    print(f"已安装并启动开机自启服务: {unit_path}")
+    print(f"日志查看: journalctl --user -u {SYSTEMD_UNIT_NAME} -f")
+    return 0
+
+
+def uninstall_systemd_service() -> int:
+    if not sys.platform.startswith("linux"):
+        print("--uninstall-systemd 仅支持 Linux / 树莓派。")
+        return 1
+    unit_path = _systemd_unit_path()
+    subprocess.run(
+        ["systemctl", "--user", "disable", "--now", SYSTEMD_UNIT_NAME],
+        check=False,
+        capture_output=True,
+    )
+    if unit_path.exists():
+        unit_path.unlink()
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False, capture_output=True)
+    print(f"已卸载服务: {SYSTEMD_UNIT_NAME}")
+    return 0
+
+
+def status_systemd_service() -> int:
+    if not sys.platform.startswith("linux"):
+        print("--status-systemd 仅支持 Linux / 树莓派。")
+        return 1
+    unit_path = _systemd_unit_path()
+    res = subprocess.run(
+        ["systemctl", "--user", "is-active", SYSTEMD_UNIT_NAME],
+        capture_output=True,
+        text=True,
+    )
+    print(f"unit: {unit_path} ({'存在' if unit_path.exists() else '不存在'})")
+    state_label = res.stdout.strip() or "inactive"
+    print(f"服务状态: {state_label} ({SYSTEMD_UNIT_NAME})")
+    return 0 if res.returncode == 0 else 1
+
+
 def run_bridge_loop(args: argparse.Namespace) -> int:
+    started_at = time.monotonic()
     stop_flag = False
 
     def _on_signal(_sig: int, _frame: Any) -> None:
@@ -1190,6 +1311,9 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
                     "session_id": client.session_id or "",
                     "paused": bool(client.paused),
                     "has_trusted_device": bool(client.device_token),
+                    "live_fps": float(args.live_fps),
+                    "uptime_sec": int(max(0, time.monotonic() - started_at)),
+                    "camera_settings": dict(client.camera_settings or {}),
                 }
 
         def _pair_handler(code: str) -> tuple[bool, str]:
@@ -1431,6 +1555,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="查看 macOS LaunchAgent 守护服务状态",
     )
+    p.add_argument(
+        "--install-systemd",
+        action="store_true",
+        help="安装并启动 Linux / 树莓派 user-level systemd 自启守护服务（免 sudo）",
+    )
+    p.add_argument(
+        "--uninstall-systemd",
+        action="store_true",
+        help="停止并卸载 Linux / 树莓派 systemd 守护服务",
+    )
+    p.add_argument(
+        "--status-systemd",
+        action="store_true",
+        help="查看 Linux / 树莓派 systemd 守护服务状态",
+    )
     return p
 
 
@@ -1443,6 +1582,12 @@ def main(argv: list[str] | None = None) -> int:
         return uninstall_launchd_agent()
     if args.status_launchd:
         return status_launchd_agent()
+    if args.install_systemd:
+        return install_systemd_service(args)
+    if args.uninstall_systemd:
+        return uninstall_systemd_service()
+    if args.status_systemd:
+        return status_systemd_service()
     if args.list_cameras:
         cams = list_usb_cameras()
         if not cams:

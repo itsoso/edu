@@ -1051,6 +1051,7 @@ export const api = {
       early_min?: number
       late_min?: number
       subject?: DeskSubject
+      plan_item_id?: string
     }
   ) =>
     request<DeskSessionState>(`/desk/sessions/${sessionId}/problem`, {
@@ -1158,6 +1159,17 @@ export const api = {
   },
   getDeskParentWeeklySummary: () =>
     request<DeskParentWeeklySummary>('/desk/parent-weekly-summary'),
+  getDeskEveningPlan: () =>
+    request<DeskEveningPlanResponse>('/desk/evening-plan'),
+  saveDeskEveningPlan: (payload: {
+    target_finish_time: string
+    items: DeskEveningPlanItem[]
+    sort_easy_first?: boolean
+  }) =>
+    request<DeskEveningPlanResponse>('/desk/evening-plan', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
   scanDeskSheet: (
     sessionId: string,
     payload?: { subject?: DeskSubject; image_b64?: string }
@@ -1832,7 +1844,66 @@ export type DeskSheetItem = {
 export type DeskScanSheetResponse = {
   ok: boolean
   sheet_items: DeskSheetItem[]
+  plan?: DeskEveningPlan | null
+  pacing?: DeskEveningPacing | null
   state: DeskSessionState
+}
+
+export type DeskFireOutcome = {
+  node_id: string
+  node_name: string
+  grade?: string
+  prereqs?: DeskPrereqNode[]
+  credited_prereqs: Array<{
+    id: string
+    name: string
+    grade: string
+    credit: number
+    interval_days: number
+  }>
+  compressed_review_count: number
+}
+
+export type DeskEveningPlanItem = {
+  id: string
+  title: string
+  kind: 'base' | 'hard' | 'redo'
+  subject?: DeskSubject
+  est_min: number
+  status: 'pending' | 'done' | 'parked'
+  actual_sec?: number | null
+  source_mistake_id?: number | null
+  sheet_bbox?: [number, number, number, number] | null
+  topic_tag?: string
+}
+
+export type DeskEveningPlan = {
+  study_date: string
+  target_finish_time: string
+  items: DeskEveningPlanItem[]
+}
+
+export type DeskEveningPacing = {
+  total_count: number
+  done_count: number
+  parked_count: number
+  remaining_count: number
+  remaining_est_min: number
+  remaining_hard_count: number
+  remaining_base_count: number
+  target_finish_time: string
+  projected_finish_time: string
+  buffer_min: number
+  recommended_hard_budget_min: number
+  needs_easy_first_sort: boolean
+  tone: 'empty' | 'done' | 'ahead' | 'on_track' | 'tight'
+  message: string
+}
+
+export type DeskEveningPlanResponse = {
+  study_date: string
+  plan: DeskEveningPlan | null
+  pacing: DeskEveningPacing
 }
 
 export type DeskParentNightItem = {
@@ -1933,14 +2004,26 @@ export type DeskFinishResponse = {
   ok: boolean
   log_id: number
   saved_mistake_id: number | null
+  evening_plan?: DeskEveningPlan | null
+  evening_pacing?: DeskEveningPacing | null
+  knowledge_node?: {
+    id: string
+    name: string
+    grade: string
+    category: string
+    prereqs: DeskPrereqNode[]
+  } | null
+  fire_outcome?: DeskFireOutcome | null
   summary: {
     problem_label: string
+    subject?: DeskSubject
     topic_tag: string
     duration_sec: number
     hints_count: number
     misread_count: number
     parked: boolean
     park_note: string
+    stuck_reason_label?: string
     transfer_prompt: string
   }
 }
