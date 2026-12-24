@@ -8,10 +8,92 @@
 from __future__ import annotations
 
 import io
+import re
 from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+_SUBSCRIPT_MAP = str.maketrans("0123456789+-", "₀₁₂₃₄₅₆₇₈₉₊₋")
+_SUPERSCRIPT_MAP = str.maketrans("0123456789+-n", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻ⁿ")
+_LATEX_SYMBOL_SUBS: tuple[tuple[str, str], ...] = (
+    (r"\\triangle\b", "△"),
+    (r"\\angle\b", "∠"),
+    (r"\\perp\b", "⊥"),
+    (r"\\parallel\b", "∥"),
+    (r"\\cong\b", "≌"),
+    (r"\\sim\b", "∽"),
+    (r"\\leq?\b", "≤"),
+    (r"\\geq?\b", "≥"),
+    (r"\\neq?\b", "≠"),
+    (r"\\approx\b", "≈"),
+    (r"\\pm\b", "±"),
+    (r"\\times\b", "×"),
+    (r"\\div\b", "÷"),
+    (r"\\cdot\b", "·"),
+    (r"\\pi\b", "π"),
+    (r"\\alpha\b", "α"),
+    (r"\\beta\b", "β"),
+    (r"\\theta\b", "θ"),
+    (r"\\Omega\b", "Ω"),
+    (r"\\omega\b", "ω"),
+    (r"\\rho\b", "ρ"),
+    (r"\\Delta\b", "△"),
+    (r"\\uparrow\b", "↑"),
+    (r"\\downarrow\b", "↓"),
+    (r"\\rightarrow\b|\\to\b", "→"),
+    (r"\\because\b", "∵"),
+    (r"\\therefore\b", "∴"),
+    (r"\^\s*\{\\circ\}|\^\\circ|\\circ\b", "°"),
+    (r"\\mathrm\{([^{}]+)\}", r"\1"),
+    (r"\\text\{([^{}]+)\}", r"\1"),
+    (r"\\left|\\right", ""),
+)
+
+
+def format_latex_for_print(text: str) -> str:
+    """将题干中的常见初三数学/科学 LaTeX 表达优雅转换为清晰可打印的 Unicode 文本."""
+    if not text:
+        return ""
+    s = str(text)
+    # 去掉 $ / $$ / \( / \) / \[ / \] 定界符
+    s = re.sub(r"\$\$?", "", s)
+    s = s.replace(r"\(", "").replace(r"\)", "").replace(r"\[", "").replace(r"\]", "")
+    # 展开简单分数与根号（含 n 次根号，支持最多两层）
+    for _ in range(2):
+        s = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", s)
+        s = re.sub(
+            r"\\sqrt\[([0-9n]{1,2})\]\{([^{}]+)\}",
+            lambda m: f"{m.group(1).translate(_SUPERSCRIPT_MAP)}√({m.group(2)})",
+            s,
+        )
+        s = re.sub(r"\\sqrt\{([^{}]+)\}", r"√(\1)", s)
+    for pat, repl in _LATEX_SYMBOL_SUBS:
+        s = re.sub(pat, repl, s)
+    # 转换简单数字/正负号上标（如 x^2, m^3, 10^6, SO_4^{2-}）
+    s = re.sub(
+        r"\^\{([0-9+\-n]{1,4})\}",
+        lambda m: m.group(1).translate(_SUPERSCRIPT_MAP),
+        s,
+    )
+    s = re.sub(
+        r"\^([0-9n])",
+        lambda m: m.group(1).translate(_SUPERSCRIPT_MAP),
+        s,
+    )
+    # 转换常见化学脚标与数列下标（如 H_2O, CO_2, CaCO_3, a_1）
+    s = re.sub(
+        r"_\{([0-9+\-]{1,4})\}",
+        lambda m: m.group(1).translate(_SUBSCRIPT_MAP),
+        s,
+    )
+    s = re.sub(
+        r"_([0-9])",
+        lambda m: m.group(1).translate(_SUBSCRIPT_MAP),
+        s,
+    )
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    return s.strip()
 
 A4_W = 1240
 A4_H = 1754
@@ -181,7 +263,8 @@ def build_printable_worksheet_pdf(
                     embedded_img = False
 
             if not embedded_img:
-                q_text = str(item.get("question_text") or "（原题待补录）").strip()[:420]
+                raw_q = str(item.get("question_text") or "（原题待补录）").strip()
+                q_text = format_latex_for_print(raw_q)[:420] or "（原题待补录）"
                 wrapped = _wrap_text(draw, q_text, f_body, content_w - 16)
                 for line in wrapped[:10]:
                     draw.text((MARGIN_X + 8, cur_y), line, fill=(25, 32, 40), font=f_body)

@@ -2,6 +2,7 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import Desk from '../Desk'
+import DeskCamera from '../DeskCamera'
 import { api } from '../../api'
 
 const mockUseAuth = vi.fn()
@@ -506,5 +507,41 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       expect(verifySpy).toHaveBeenCalledWith('desk_web_37')
       expect(screen.getByText(/第 2 行单位换算/)).toBeInTheDocument()
     })
+  })
+
+  it('Build 38: 零安装浏览器摄像头 DeskCamera 支持配对、抗反光曝光循环与远程设置同步', async () => {
+    const pairSpy = vi.spyOn(api, 'pairDeskCamera').mockResolvedValue({
+      session_id: 'desk_webcam_38',
+      camera_token: 'tok_web_38',
+      experiment_mode: 'B_vision',
+      problem: null,
+    })
+    vi.spyOn(api, 'getDeskCameraStatus').mockResolvedValue({
+      session_id: 'desk_webcam_38',
+      paused: false,
+      ended: false,
+      experiment_mode: 'B_vision',
+      problem: null,
+      camera_settings: { zoom: 1, rotation: 0, dim_screen: false, exposure: 'standard', live_view: false },
+      pending_command: null,
+    })
+
+    render(
+      <MemoryRouter initialEntries={['/desk/camera']}>
+        <DeskCamera />
+      </MemoryRouter>
+    )
+
+    expect(screen.getByText('下一笔 · 摄像头观察眼')).toBeInTheDocument()
+    fireEvent.change(screen.getByPlaceholderText('输入 6 位配对码'), { target: { value: 'AB78CD' } })
+    fireEvent.click(screen.getByText('配对并开启俯拍'))
+
+    await waitFor(() => {
+      expect(pairSpy).toHaveBeenCalledWith('AB78CD', expect.stringMatching(/^web-/))
+      expect(screen.getByText('☀️ 标准')).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByText('☀️ 标准'))
+    expect(screen.getByText('🌑 抗反光')).toBeInTheDocument()
   })
 })

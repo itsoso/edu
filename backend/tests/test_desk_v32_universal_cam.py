@@ -556,3 +556,32 @@ def test_v36_retry_presolve_reuses_shm_clean_frame_without_retake(client, helper
     desk_routes.desk_store.update_blueprint(sid, pid, None, ok=False)
     client.post(f"/api/desk/sessions/{sid}/pause", json={"paused": True})
     assert client.post(f"/api/desk/sessions/{sid}/retry-presolve").status_code == 409
+
+
+def test_v38_printable_worksheet_latex_formatting_and_pdf():
+    """Build 38: A4 错题重做卷将初三数学与科学 LaTeX 转为清晰 Unicode 印刷体，并生成合法 PDF."""
+    from desk_worksheet_pdf import build_printable_worksheet_pdf, format_latex_for_print
+
+    math_out = format_latex_for_print(
+        r"在 $\triangle ABC$ 中，$\angle C = 90^\circ$，求 $x^2 - \frac{1}{2}x \le \sqrt{3}$。"
+    )
+    assert "△" in math_out and "∠" in math_out and "90°" in math_out
+    assert "x²" in math_out and "(1)/(2)" in math_out and "≤" in math_out and "√(3)" in math_out
+    assert "$" not in math_out and "\\" not in math_out
+
+    sci_out = format_latex_for_print(
+        r"$\text{CaCO}_3 + 2\text{HCl} \rightarrow \text{CaCl}_2 + \text{H}_2\text{O} + \text{CO}_2\uparrow$，电阻 $R=10\Omega$。"
+    )
+    assert "CaCO₃" in sci_out and "H₂O" in sci_out and "CO₂↑" in sci_out and "→" in sci_out and "10Ω" in sci_out
+    assert "$" not in sci_out and "\\" not in sci_out
+
+    pdf_bytes = build_printable_worksheet_pdf(
+        [
+            {
+                "subject": "科学",
+                "knowledge_point": "酸碱盐反应",
+                "question_text": r"写出 $\text{CaCO}_3$ 与稀盐酸反应的化学方程式并求 $\text{CO}_2\uparrow$ 质量。",
+            }
+        ]
+    )
+    assert pdf_bytes.startswith(b"%PDF-") and len(pdf_bytes) > 1000

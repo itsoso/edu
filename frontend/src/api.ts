@@ -1173,6 +1173,51 @@ export const api = {
       headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
       body: JSON.stringify({ image_b64: imageB64, has_new_stroke: hasNewStroke }),
     }),
+  uploadDeskSheetFrame: (sessionId: string, imageB64: string, cameraToken?: string) =>
+    request<{ ok: boolean; sheet_revision: number }>(`/desk/sessions/${sessionId}/sheet-frame`, {
+      method: 'POST',
+      headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+      body: JSON.stringify({ image_b64: imageB64 }),
+    }),
+  uploadDeskLiveFrameBlob: async (sessionId: string, blob: Blob, cameraToken: string) => {
+    const res = await fetch(`${BASE}/desk/sessions/${sessionId}/live-frame`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'image/jpeg',
+        'X-Desk-Camera-Token': cameraToken,
+      },
+      body: blob,
+    })
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`
+      try {
+        const text = await res.text()
+        if (text) {
+          try {
+            const j = JSON.parse(text)
+            msg = j.error || j.message || text
+          } catch {
+            msg = text
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+      throw new ApiError(res.status, msg)
+    }
+    return res.json() as Promise<{ ok: boolean; live_revision: number }>
+  },
+  postDeskCameraTelemetry: (
+    sessionId: string,
+    payload: { battery_pct: number | null; charging: boolean; thermal: string },
+    cameraToken?: string
+  ) =>
+    request<{ ok: boolean }>(`/desk/sessions/${sessionId}/camera-telemetry`, {
+      method: 'POST',
+      headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+      body: JSON.stringify(payload),
+    }),
 }
 
 // ---------- Coach (P6) types ----------
