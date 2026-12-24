@@ -1,5 +1,6 @@
 import React, { useState } from 'react'
 import { Image, ImageSourcePropType, Pressable, StyleSheet, Text, View } from 'react-native'
+import Share from 'react-native-share'
 import type {
   DeskCameraSettings,
   DeskConfig,
@@ -209,9 +210,25 @@ const DeskCameraPairingPanel = React.memo(function DeskCameraPairingPanel({
           </View>
           {showHwGuide && (
             <View style={styles.hwBox}>
-              <Text style={styles.hwTitle}>独立硬件摄像头（USB 4K AF / RTSP）接入命令</Text>
+              <View style={styles.calibHeader}>
+                <Text style={styles.hwTitle}>独立硬件摄像头（USB 4K AF / RTSP）接入</Text>
+                <Pressable
+                  onPress={() => {
+                    void Promise.resolve(
+                      Share.open({
+                        title: '下一笔 硬件摄像头接入命令',
+                        message: hwCmd,
+                        failOnCancel: false,
+                      })
+                    ).catch(() => {})
+                  }}
+                  style={styles.outlineChip}
+                >
+                  <Text style={styles.outlineChipText}>📤 分享命令</Text>
+                </Pressable>
+              </View>
               <Text style={styles.hwDesc}>
-                在书房电脑 / 树莓派运行下方命令（支持 --source rtsp://...），配对后自动记住机位，以后每晚免扫码：
+                先用 --list-cameras 查看 USB 编号，再在书房电脑 / 树莓派运行下方命令（支持 --source rtsp://...），首次配对后自动记住机位：
               </Text>
               <Text selectable style={styles.hwCode}>
                 {hwCmd}

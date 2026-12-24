@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
 import logging
 import os
@@ -441,6 +442,9 @@ class DeskCameraBridgeClient:
         except urllib.error.HTTPError as e:
             resp_headers = {k.lower(): v for k, v in (e.headers.items() if e.headers else [])}
             return e.code, resp_headers, e.read()
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
+            logger.warning("HTTP %s %s 网络异常（自动重试）: %s", method, url, e)
+            return 0, {}, b""
 
     def _load_state(self) -> None:
         if not self.state_path.is_file():
@@ -559,7 +563,10 @@ class DeskCameraBridgeClient:
             return None
         if rh.get("etag"):
             self._status_etag = rh["etag"]
-        data = json.loads(body.decode("utf-8")) if body else {}
+        try:
+            data = json.loads(body.decode("utf-8")) if body else {}
+        except Exception:
+            return None
         self.paused = bool(data.get("paused", False))
         self.ended = bool(data.get("ended", False))
         self.has_active_problem = bool(data.get("problem"))
@@ -612,10 +619,7 @@ class DeskCameraBridgeClient:
     def execute_command(self, cmd: dict[str, Any], raw_image: Image.Image) -> bool:
         action = str(cmd.get("action") or "")
         cmd_id = str(cmd.get("id") or "")
-        cfg = self.camera_settings
-        zoom = float(cfg.get("zoom") or 1.0)
-        rot = int(cfg.get("rotation") or 0)
-        exp = str(cfg.get("exposure") or "standard")
+        zoom, rot, exp = self._safe_cam_params()
 
         if action == "capture_clean":
             img = self.processor.apply_camera_settings(
@@ -778,8 +782,36 @@ class LatestFrameGrabber:
                 cap.release()
 
 
+def _configure_rtsp_capture_options() -> str:
+    """为 RTSP 摄像头强制启用 TCP 传输与低延迟无缓冲参数，避免家庭 Wi-Fi 下 UDP 丢包花屏."""
+    default_opts = "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|stimeout;5000000"
+    return os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", default_opts)
+
+
+def list_usb_cameras(max_index: int = 6) -> list[dict[str, Any]]:
+    """探测本机可用的 USB 摄像头索引与默认分辨率，方便快速定位 4K 高拍仪."""
+    try:
+        import cv2  # type: ignore
+    except ImportError as e:
+        raise RuntimeError(
+            "缺少 opencv-python 依赖，请先执行: pip install opencv-python-headless pillow"
+        ) from e
+    found: list[dict[str, Any]] = []
+    for idx in range(max(1, int(max_index))):
+        cap = cv2.VideoCapture(idx)
+        try:
+            if cap.isOpened():
+                w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+                h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+                fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+                found.append({"source": f"usb:{idx}", "width": w, "height": h, "fps": round(fps, 1)})
+        finally:
+            cap.release()
+    return found
+
+
 def _open_video_source(source: str) -> Any:
-    """打开 USB (usb:0 / 0) 或 RTSP (rtsp://...) 摄像头流（启用低延迟单帧缓冲）."""
+    """打开 USB (usb:0 / 0) 或 RTSP (rtsp://...) 摄像头流（启用低延迟单帧缓冲与 RTSP TCP 抗花屏）."""
     try:
         import cv2  # type: ignore
     except ImportError as e:
@@ -788,11 +820,19 @@ def _open_video_source(source: str) -> Any:
         ) from e
 
     src: Any = source
+    is_rtsp = isinstance(source, str) and source.lower().startswith("rtsp://")
     if source.startswith("usb:"):
         src = int(source.split(":", 1)[1])
     elif source.isdigit():
         src = int(source)
-    cap = cv2.VideoCapture(src)
+    if is_rtsp:
+        _configure_rtsp_capture_options()
+        cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG)
+        if not cap.isOpened():
+            cap.release()
+            cap = cv2.VideoCapture(src)
+    else:
+        cap = cv2.VideoCapture(src)
     if not cap.isOpened():
         raise RuntimeError(f"无法打开摄像头采集源: {source}")
     try:
@@ -875,11 +915,13 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
 
     grabber: LatestFrameGrabber | None = None
     live_interval = 1.0 / max(0.5, min(3.0, float(args.live_fps)))
+    lan_only_live = bool(getattr(args, "lan_only_live", False) and lan_srv and lan_advertised_url)
     last_status_ts = 0.0
     last_live_ts = 0.0
     last_lan_ts = 0.0
     last_motion_ts = 0.0
     last_idle_ts = 0.0
+    last_telemetry_ts = time.monotonic()
 
     try:
         while not stop_flag:
@@ -895,6 +937,7 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
                 if client.auto_connect():
                     logger.info("检测到观测台已开启伴学会话 %s，自动唤醒摄像头！", client.session_id)
                     client.send_telemetry(lan_preview_url=lan_advertised_url)
+                    last_telemetry_ts = time.monotonic()
                 else:
                     time.sleep(3.0)
                     continue
@@ -904,9 +947,21 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
                 grabber.start()
 
             now = time.monotonic()
+            if (now - last_telemetry_ts) >= 60.0:
+                try:
+                    ok_tel = client.send_telemetry(lan_preview_url=lan_advertised_url)
+                    last_telemetry_ts = now if ok_tel else (now - 50.0)
+                except Exception as e:
+                    last_telemetry_ts = now - 50.0
+                    logger.warning("定时上报遥测失败（10s 后重试）: %s", e)
+
             if (now - last_status_ts) >= 0.65:
                 last_status_ts = now
-                cmd = client.poll_status()
+                try:
+                    cmd = client.poll_status()
+                except Exception as e:
+                    logger.warning("状态轮询异常（自动重试）: %s", e)
+                    cmd = None
                 if not client.session_id:
                     logger.info("伴学会话已结束，进入静默待机（摄像头已关闭）。")
                     continue
@@ -918,8 +973,11 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
                         else grabber.get_latest(wait_timeout=1.0)
                     )
                     if img is not None:
-                        ok = client.execute_command(cmd, img)
-                        logger.info("执行远程快门指令 %s -> %s", action, "成功" if ok else "失败")
+                        try:
+                            ok = client.execute_command(cmd, img)
+                            logger.info("执行远程快门指令 %s -> %s", action, "成功" if ok else "失败")
+                        except Exception as e:
+                            logger.warning("执行远程快门 %s 异常: %s", action, e)
                         continue
                     logger.warning("远程快门 %s 暂未取到摄像头画面，等待下次轮询重试", action)
                     continue
@@ -955,7 +1013,7 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
                         lan_srv.set_frame(client.processor.encode_jpeg(lan_img, quality=68), active=True)
                     except Exception as e:
                         logger.warning("局域网预览帧编码失败，已跳过本帧: %s", e)
-                if (now - last_live_ts) >= live_interval:
+                if not lan_only_live and (now - last_live_ts) >= live_interval:
                     last_live_ts = now
                     try:
                         client.push_live_frame_if_enabled(img)
@@ -967,30 +1025,33 @@ def run_bridge_loop(args: argparse.Namespace) -> int:
             # 2. 本地 1fps 停笔 / 遮挡 / 反复擦改检测
             if client.has_active_problem and (now - last_motion_ts) >= 1.0:
                 last_motion_ts = now
-                mres = client.processor.analyze_motion(img, now_ts=now)
-                for ev in mres.events:
-                    client.send_observation(ev)
-                if mres.settled_stroke:
-                    cfg = client.camera_settings
-                    sharp_img = grabber.sample_sharpest(samples=2, interval_sec=0.1) or img
-                    draft_img = client.processor.apply_camera_settings(
-                        sharp_img,
-                        zoom=float(cfg.get("zoom") or 1.0),
-                        rotation=int(cfg.get("rotation") or 0),
-                        exposure=str(cfg.get("exposure") or "standard"),
-                        deskew=False,
-                        pencil_boost=True,
-                        max_edge=1600,
-                    )
-                    client.upload_frame(
-                        "draft-frame",
-                        client.processor.encode_jpeg(draft_img, quality=84),
-                        extra={"has_new_stroke": True},
-                    )
-                    logger.info("检测到停笔 2 秒，已自动上传高清草稿帧")
-                elif (now - last_idle_ts) >= 12.0:
-                    last_idle_ts = now
-                    client.send_observation("idle_tick")
+                try:
+                    mres = client.processor.analyze_motion(img, now_ts=now)
+                    for ev in mres.events:
+                        client.send_observation(ev)
+                    if mres.settled_stroke:
+                        z, rot, exp = client._safe_cam_params()
+                        sharp_img = grabber.sample_sharpest(samples=2, interval_sec=0.1) or img
+                        draft_img = client.processor.apply_camera_settings(
+                            sharp_img,
+                            zoom=z,
+                            rotation=rot,
+                            exposure=exp,
+                            deskew=False,
+                            pencil_boost=True,
+                            max_edge=1600,
+                        )
+                        client.upload_frame(
+                            "draft-frame",
+                            client.processor.encode_jpeg(draft_img, quality=84),
+                            extra={"has_new_stroke": True},
+                        )
+                        logger.info("检测到停笔 2 秒，已自动上传高清草稿帧")
+                    elif (now - last_idle_ts) >= 12.0:
+                        last_idle_ts = now
+                        client.send_observation("idle_tick")
+                except Exception as e:
+                    logger.warning("运动检测或草稿上报异常（自动恢复）: %s", e)
 
             time.sleep(0.06)
     finally:
@@ -1011,12 +1072,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--live-fps", type=float, default=1.5, help="实时预览推送帧率 (0.5~3.0)")
     p.add_argument("--lan-host", default="127.0.0.1", help="局域网 MJPEG 服务监听地址 (0.0.0.0 供同网手机访问)")
     p.add_argument("--lan-port", type=int, default=0, help="局域网 MJPEG 预览端口 (默认 0 关闭)")
+    p.add_argument(
+        "--lan-only-live",
+        action="store_true",
+        help="开启局域网预览后仅走局域网 5fps 直连，省去云端实时预览帧上行带宽",
+    )
+    p.add_argument(
+        "--list-cameras",
+        action="store_true",
+        help="探测本机可用 USB 摄像头索引与分辨率并退出",
+    )
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s %(message)s")
     args = build_arg_parser().parse_args(argv)
+    if args.list_cameras:
+        cams = list_usb_cameras()
+        if not cams:
+            print("未检测到可用的 USB 摄像头（请检查连接或系统摄像头权限）。")
+        else:
+            for c in cams:
+                print(f"{c['source']}  ({c['width']}x{c['height']} @ {c['fps']}fps)")
+        return 0
     return run_bridge_loop(args)
 
 

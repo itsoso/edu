@@ -82,6 +82,8 @@ export default function DeskCameraScreen({ navigation }: any) {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [netDegraded, setNetDegraded] = useState(false)
+  const [lastLiveRttMs, setLastLiveRttMs] = useState<number | null>(null)
+  const [lowBatteryWarn, setLowBatteryWarn] = useState(false)
 
   const camClientKind = Platform.OS === 'android' ? 'android-app' : 'ios-app'
   const defaultCamDeviceName = Platform.OS === 'android' ? 'Android 观察眼' : '灯杆观察眼'
@@ -199,6 +201,9 @@ export default function DeskCameraScreen({ navigation }: any) {
       const batteryPct = tel ? tel.batteryPct : null
       const charging = tel ? Boolean(tel.charging) : false
       const thermal = overrideThermal || tel?.thermal || 'nominal'
+      if (mountedRef.current) {
+        setLowBatteryWarn(batteryPct !== null && batteryPct <= 20 && !charging)
+      }
       const prev = lastReportedTelemetryRef.current
       const batChanged =
         prev === null ||
@@ -512,7 +517,7 @@ export default function DeskCameraScreen({ navigation }: any) {
       }
       if (mountedRef.current) {
         setError(null)
-        setStatusText('✓ 高清整页试卷已回传 iPad，可直接点图切题')
+        setStatusText('✓ 高清整页试卷已回传观测台，可直接点图切题')
       }
     } catch (e: any) {
       if (!mountedRef.current) return
@@ -554,7 +559,7 @@ export default function DeskCameraScreen({ navigation }: any) {
       }
       if (mountedRef.current) {
         setError(null)
-        setStatusText('✓ 实时取景校准图已回传 iPad')
+        setStatusText('✓ 实时取景校准图已回传观测台')
       }
     } catch (e: any) {
       if (!mountedRef.current) return
@@ -615,7 +620,7 @@ export default function DeskCameraScreen({ navigation }: any) {
                 saved,
                 st.problem,
                 st.camera_settings,
-                '已自动续接 iPad 会话 · 原生观察中'
+                '已自动续接观测台会话 · 原生观察中'
               )
               setRemotePaused(st.paused)
               return
@@ -644,7 +649,7 @@ export default function DeskCameraScreen({ navigation }: any) {
               },
               autoRes.problem,
               autoRes.camera_settings,
-              '✓ 固定灯杆机位已免扫码自动连入 iPad'
+              '✓ 固定灯杆机位已免扫码自动连入观测台'
             )
             return
           }
@@ -652,7 +657,7 @@ export default function DeskCameraScreen({ navigation }: any) {
           deskCameraNative.setIdleTimerDisabled(true)
           setStandbyMode(true)
           setStandbyDimmed(false)
-          setStatusText('灯杆机位已就绪（摄像头已关闭）· 等待 iPad 开启今晚伴学')
+          setStatusText('灯杆机位已就绪（摄像头已关闭）· 等待观测台开启今晚伴学')
           return
         } catch (err: any) {
           if (err?.status === 401) {
@@ -744,16 +749,16 @@ export default function DeskCameraScreen({ navigation }: any) {
             },
             res.problem,
             res.camera_settings,
-            '✓ 已感应到 iPad 开启伴学 · 免扫码自动连入'
+            '✓ 已感应到观测台开启伴学 · 免扫码自动连入'
           )
         }
       } catch (err: any) {
         if (!mountedRef.current || trustedRef.current?.deviceToken !== tokenSnapshot) return
         if (err?.status === 401) {
-          setError('固定机位已在 iPad 端解绑，请重新扫码配对')
+          setError('固定机位已在观测台解绑，请重新扫码配对')
           void clearTrustedCameraAndScan()
         } else {
-          setStatusText('等待网络恢复后自动连入 iPad…')
+          setStatusText('等待网络恢复后自动连入观测台…')
         }
       } finally {
         inFlight = false
@@ -772,7 +777,7 @@ export default function DeskCameraScreen({ navigation }: any) {
       if (ev.type === 'qr_detected') {
         if (!pairedRef.current && ev.code) {
           setCodeInput(ev.code)
-          setStatusText(`已扫到配对码 ${ev.code}，正在连接 iPad…`)
+          setStatusText(`已扫到配对码 ${ev.code}，正在连接观测台…`)
           void doPair(ev.code)
         }
         return
@@ -813,16 +818,17 @@ export default function DeskCameraScreen({ navigation }: any) {
     return unsub
   }, [doPair, handleCaptureDraft, reportDeviceTelemetry])
 
-  // App 切后台暂停原生采集并通知冻结；切回前台恢复采集与防息屏常亮
+  // 仅真正切入 background 时暂停原生采集并通知冻结（忽略 iOS 通知栏/控制中心触发的短暂 inactive）；切回前台恢复常亮
   useEffect(() => {
     const sub = AppState.addEventListener('change', (next: AppStateStatus) => {
-      appActiveRef.current = next === 'active'
+      const isBg = next === 'background'
+      appActiveRef.current = !isBg
       const info = pairedRef.current
       if (!info || remoteEndedRef.current) return
-      if (next !== 'active') {
+      if (isBg) {
         deskCameraNative.setPaused(true)
         void api.postDeskObservation(info.sessionId, 'paper_moved', info.cameraToken).catch(() => {})
-      } else {
+      } else if (next === 'active') {
         deskCameraNative.setPaused(remotePausedRef.current)
         deskCameraNative.setIdleTimerDisabled(true)
       }
@@ -832,7 +838,10 @@ export default function DeskCameraScreen({ navigation }: any) {
 
   // 按需实时推流：优先走零快门原生预览帧直出 + 温控/弱网 RTT 自适应节流（绝不积压上传、过热自动降频）
   useEffect(() => {
-    if (!paired || remoteEnded || remotePaused || !remoteLiveView || !cameraReady) return
+    if (!paired || remoteEnded || remotePaused || !remoteLiveView || !cameraReady) {
+      setLastLiveRttMs(null)
+      return
+    }
     if (!deskCameraNative.isSupported) return
     let cancelled = false
     let timerId: ReturnType<typeof setTimeout> | null = null
@@ -898,6 +907,9 @@ export default function DeskCameraScreen({ navigation }: any) {
             }
           }
           const rttMs = Date.now() - startedAt
+          if (!cancelled && mountedRef.current) {
+            setLastLiveRttMs(rttMs)
+          }
           nextDelayMs = Math.max(baseIntervalMs, Math.min(4000, Math.round(rttMs * 1.4)))
         } catch (err: any) {
           if (err?.status === 401 && !cancelled) {
@@ -996,7 +1008,7 @@ export default function DeskCameraScreen({ navigation }: any) {
           setCleanLocked(Boolean(st.problem?.has_clean_frame))
           setDraftCount(st.problem?.draft_frame_count || 0)
           deskCameraNative.resetDiffState()
-          setStatusText(`已切换到 ${st.problem?.label || '新题'} · 可在 iPad 远程拍原题`)
+          setStatusText(`已切换到 ${st.problem?.label || '新题'} · 可在观测台远程拍原题`)
         }
         const cmd = st.pending_command
         if (!st.paused && cmd && !handledCmdIdsRef.current.has(cmd.id) && !captureInFlightRef.current) {
@@ -1086,7 +1098,7 @@ export default function DeskCameraScreen({ navigation }: any) {
           >
             <Text style={styles.dimTitle}>🌙 灯杆固定机位 · 纯黑省电待机中</Text>
             <Text style={styles.dimSub}>
-              摄像头已关闭 · 等 iPad 开启今晚伴学将自动连入（轻触任意处显示操作）
+              摄像头已关闭 · 等观测台开启今晚伴学将自动连入（轻触任意处显示操作）
             </Text>
           </Pressable>
         ) : (
@@ -1094,7 +1106,7 @@ export default function DeskCameraScreen({ navigation }: any) {
           <Text style={{ fontSize: 44 }}>📌</Text>
           <Text style={styles.endedTitle}>灯杆固定机位 · 静默待机中</Text>
           <Text style={styles.endedSub}>
-            已绑定「{trustedCamera.deviceName}」。当前后置摄像头已完全关闭，女儿在 iPad 点「开始伴学」后本机将免扫码自动连入（15 秒后自动熄黑 OLED 屏省电）。
+            已绑定「{trustedCamera.deviceName}」。当前后置摄像头已完全关闭，在观测台点「开始伴学」后本机将免扫码自动连入（15 秒后自动熄黑 OLED 屏省电）。
           </Text>
           {error && <Text style={styles.errText}>{error}</Text>}
           <View style={styles.endedBtns}>
@@ -1144,14 +1156,14 @@ export default function DeskCameraScreen({ navigation }: any) {
                   pointerEvents="none"
                   style={[styles.scanFrame, { width: scanFrameSize, height: scanFrameSize }]}
                 >
-                  <Text style={styles.scanHint}>对准 iPad 上的配对二维码</Text>
+                  <Text style={styles.scanHint}>对准观测台上的配对二维码</Text>
                 </View>
               </View>
             ) : (
               <View style={styles.noCamBanner}>
                 <Text style={styles.noCamText}>
                   {deskCameraNative.isSupported
-                    ? '输入 iPad 上的 6 位配对码即可连接'
+                    ? '输入观测台上的 6 位配对码即可连接'
                     : '当前环境无原生相机预览，支持手动输入配对码'}
                 </Text>
               </View>
@@ -1267,7 +1279,7 @@ export default function DeskCameraScreen({ navigation }: any) {
             <View style={styles.statusRow}>
               <Text style={styles.statusText} numberOfLines={2}>
                 {remotePaused
-                  ? '⏸ iPad 已暂停，停止采集'
+                  ? '⏸ 观测台已暂停，停止采集'
                   : netDegraded
                     ? '📡 网络波动，正在自动重连…'
                     : statusText}
@@ -1276,7 +1288,9 @@ export default function DeskCameraScreen({ navigation }: any) {
                 onPress={() => setDimScreen(true)}
                 style={({ pressed }) => [styles.smallChip, pressed && { opacity: 0.72 }]}
               >
-                <Text style={styles.smallChipText}>🌙 低亮省电</Text>
+                <Text style={styles.smallChipText}>
+                  {lowBatteryWarn ? '🔋 熄屏省电' : '🌙 低亮省电'}
+                </Text>
               </Pressable>
             </View>
 
@@ -1303,7 +1317,9 @@ export default function DeskCameraScreen({ navigation }: any) {
               </Pressable>
               {remoteLiveView && (
                 <View style={styles.smallChip}>
-                  <Text style={styles.smallChipText}>● 实时流推送中</Text>
+                  <Text style={styles.smallChipText}>
+                    ● 实时流{lastLiveRttMs !== null ? ` · ${lastLiveRttMs}ms` : '推送中'}
+                  </Text>
                 </View>
               )}
               {!trustedCamera && (

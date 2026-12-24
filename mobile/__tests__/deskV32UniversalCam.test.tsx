@@ -456,4 +456,120 @@ describe('Build 32 双角色持久化、实时画面窗与硬件摄像头桥接�
     })
     expect(isDeskSessionVisuallyEqual(s1, s2)).toBe(false)
   })
+
+  it('Build 35: DeskCameraPairingPanel 支持一键分享硬件摄像头接入命令并提示 --list-cameras', () => {
+    const Share = require('react-native-share')
+    Share.open.mockClear()
+    const sess = makeSession({ camera_connected: false, pair_code: 'MN56PQ' })
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskCameraPairingPanel
+          isTablet={false}
+          session={sess}
+          config={null}
+          pairUrl="https://edu.executor.life/desk?code=MN56PQ"
+          trustedCameras={[]}
+          remoteShutterBusy={false}
+          onOpenSession={jest.fn()}
+          onCapturePreview={jest.fn()}
+          onUpdateCameraSettings={jest.fn()}
+          onRefreshPairCode={jest.fn()}
+          onRevokeTrustedCamera={jest.fn()}
+        />
+      )
+    })
+
+    act(() => {
+      findPressableWithText(tree.root, 'USB/RTSP').props.onPress()
+    })
+    expect(findByText(tree.root, '--list-cameras').length).toBeGreaterThan(0)
+    act(() => {
+      findPressableWithText(tree.root, '分享命令').props.onPress()
+    })
+    expect(Share.open).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining('--lan-port 8765'),
+      })
+    )
+    act(() => tree.unmount())
+  })
+
+  it('Build 35: DeskLiveCameraView 支持三档单题选框速调与 LAN 失败回退后一键重试直连', async () => {
+    jest.spyOn(api, 'getDeskLiveFrameMeta').mockResolvedValue({
+      has_live_frame: true,
+      live_revision: 1,
+      live_view: true,
+      camera_connected: true,
+      paused: false,
+      ended: false,
+    })
+    const onCrop = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    await act(async () => {
+      tree = renderer.create(
+        <DeskLiveCameraView
+          sessionId="s_v35"
+          authToken="tok"
+          cameraConnected
+          paused={false}
+          lanPreviewUrl="http://192.168.1.88:8765/frame.jpg?token=tok123"
+          cameraSettings={{ zoom: 1, rotation: 0, dim_screen: false, exposure: 'standard', live_view: true }}
+          onToggleLiveView={jest.fn()}
+          onUpdateCameraSettings={jest.fn()}
+          onCaptureCleanCropped={onCrop}
+        />
+      )
+      await Promise.resolve()
+    })
+
+    // 模拟局域网连续 2 次错误后自动回退云中继，并出现「⚡ 试直连」
+    const imgs = tree.root.findAllByType(require('react-native').Image)
+    // 先等一帧渲染出 Image 或先触发 cloud fallback 测试：给 slot0 onLoad 前点图需先 liveReady
+    // 构造一个已触发 slot0/1 的场景（用 fake timers 或推进 250ms）
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 260))
+    })
+    const liveImgs = tree.root.findAllByType(require('react-native').Image)
+    expect(liveImgs.length).toBeGreaterThan(0)
+
+    await act(async () => {
+      liveImgs[0].props.onError()
+      liveImgs[0].props.onError()
+    })
+    expect(findByText(tree.root, '试直连').length).toBeGreaterThan(0)
+
+    // 点击重试直连，徽章恢复尝试状态
+    await act(async () => {
+      findPressableWithText(tree.root, '试直连').props.onPress()
+    })
+    expect(findByText(tree.root, '试直连').length).toBe(0)
+
+    // 模拟加载出图后轻点画面 -> 切换「大题含图」-> 点击「只定格框中这题」
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 260))
+    })
+    const loadedImgs = tree.root.findAllByType(require('react-native').Image)
+    const viewport = tree.root.find((n) => typeof n.props?.onLayout === 'function' && typeof n.props?.onPress === 'function')
+    await act(async () => {
+      viewport.props.onLayout({ nativeEvent: { layout: { width: 400, height: 220 } } })
+      loadedImgs[0].props.onLoad({ nativeEvent: { source: { width: 800, height: 440 } } })
+    })
+    await act(async () => {
+      viewport.props.onPress({ nativeEvent: { locationX: 200, locationY: 110 } })
+    })
+    expect(findByText(tree.root, '大题含图').length).toBeGreaterThan(0)
+    await act(async () => {
+      findPressableWithText(tree.root, '大题含图').props.onPress()
+    })
+    await act(async () => {
+      findPressableWithText(tree.root, '只定格框中这题').props.onPress()
+    })
+    expect(onCrop).toHaveBeenCalledTimes(1)
+    const wideBox = onCrop.mock.calls[0][0] as { x1: number; x2: number; y1: number; y2: number }
+    expect(wideBox.x2 - wideBox.x1).toBeGreaterThanOrEqual(0.7)
+    expect(wideBox.y2 - wideBox.y1).toBeGreaterThanOrEqual(0.5)
+
+    act(() => tree.unmount())
+  })
 })

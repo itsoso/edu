@@ -45,11 +45,32 @@ type Props = {
   onOpenLightbox?: (source: ImageSourcePropType, title: string, subtitle?: string) => void
 }
 
+const CROP_PRESETS = [
+  { key: 'compact' as const, label: '紧凑', hw: 0.17, hh: 0.11, minW: 0.36, minH: 0.24 },
+  { key: 'standard' as const, label: '标准', hw: 0.22, hh: 0.16, minW: 0.48, minH: 0.34 },
+  { key: 'wide' as const, label: '大题含图', hw: 0.35, hh: 0.25, minW: 0.72, minH: 0.52 },
+]
+type CropPresetKey = (typeof CROP_PRESETS)[number]['key']
+
+function buildTapCropBox(cx: number, cy: number, presetKey: CropPresetKey): NormalizedBox {
+  const preset = CROP_PRESETS.find((p) => p.key === presetKey) ?? CROP_PRESETS[1]
+  return expandBoxToProblemCrop(
+    {
+      x1: Math.max(0, cx - preset.hw),
+      y1: Math.max(0, cy - preset.hh),
+      x2: Math.min(1, cx + preset.hw),
+      y2: Math.min(1, cy + preset.hh),
+    },
+    preset.minW,
+    preset.minH
+  )
+}
+
 /**
  * 手机观测台 / 大屏侧栏通用「实时摄像头画面窗」：
  * - 双缓冲零闪烁：后台离屏槽加载完再原子切槽；
- * - 局域网 5fps 直连优先：硬件摄像头同 Wi-Fi 下自动直连 (~220ms 刷新、零公网流量)，不通时无缝回退云中继 (~2fps)；
- * - 点图框单题：轻点实时画面任意一道题即可出现选框，一键「✂️ 只定格框中这题」让后端直接高分裁出单题做 T0 识题；
+ * - 局域网 5fps 直连优先：硬件摄像头同 Wi-Fi 下自动直连 (~220ms 刷新、零公网流量)，不通时无缝回退云中继 (~2fps)，支持一键重试直连；
+ * - 点图框单题：轻点实时画面任意一道题即可出现选框，支持紧凑/标准/大题含图三档速调，一键「✂️ 只定格框中这题」让后端直接高分裁出单题做 T0 识题；
  * - 专注隐屏 & 切后台 3 秒自动省电关流。
  */
 const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
@@ -81,9 +102,15 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   const [shownRev, setShownRev] = useState(0)
   const [useLanDirect, setUseLanDirect] = useState<boolean>(Boolean(lanPreviewUrl))
   const [lanConfirmed, setLanConfirmed] = useState(false)
-  const [tapBox, setTapBox] = useState<NormalizedBox | null>(null)
+  const [tapCenter, setTapCenter] = useState<{ cx: number; cy: number } | null>(null)
+  const [cropPreset, setCropPreset] = useState<CropPresetKey>('standard')
   const [vpSize, setVpSize] = useState({ width: 0, height: 0 })
   const [natSize, setNatSize] = useState({ width: 0, height: 0 })
+
+  const tapBox = useMemo(
+    () => (tapCenter ? buildTapCropBox(tapCenter.cx, tapCenter.cy, cropPreset) : null),
+    [tapCenter, cropPreset]
+  )
 
   const latestRevRef = useRef(0)
   const slotsRef = useRef<[number, number]>([0, 0])
@@ -144,7 +171,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
     setShownRev(0)
     setLiveReady(false)
     setLiveError(null)
-    setTapBox(null)
+    setTapCenter(null)
   }, [sessionId])
 
   // 关闭实时画面、断开相机或暂停时清理缓冲槽与选框
@@ -156,7 +183,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
       setShownRev(0)
       setLiveReady(false)
       setLiveError(null)
-      setTapBox(null)
+      setTapCenter(null)
     }
   }, [liveViewOn, cameraConnected, paused])
 
@@ -289,20 +316,20 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
       if (!renderW || !renderH) return
       const nx = Math.max(0, Math.min(1, (e.nativeEvent.locationX - offX) / renderW))
       const ny = Math.max(0, Math.min(1, (e.nativeEvent.locationY - offY) / renderH))
-      const box = expandBoxToProblemCrop(
-        {
-          x1: Math.max(0, nx - 0.22),
-          y1: Math.max(0, ny - 0.16),
-          x2: Math.min(1, nx + 0.22),
-          y2: Math.min(1, ny + 0.16),
-        },
-        0.48,
-        0.34
-      )
-      setTapBox(box)
+      setTapCenter({ cx: nx, cy: ny })
     },
     [onCaptureCleanCropped, paused, liveReady, renderRect]
   )
+
+  const handleRetryLanDirect = useCallback(() => {
+    if (!lanPreviewUrl) return
+    // 手动重试直连时若当前仍不在家庭 Wi-Fi，首次加载失败即秒回云中继，避免黑屏空等
+    lanFailCountRef.current = 1
+    latestRevRef.current = 0
+    setLanConfirmed(false)
+    setLiveError(null)
+    setUseLanDirect(true)
+  }, [lanPreviewUrl])
 
   const handleSlotImageError = useCallback(() => {
     if (lanPreviewUrl && useLanDirect) {
@@ -362,6 +389,14 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
           </Text>
         </View>
         <View style={styles.headerActions}>
+          {lanPreviewUrl && !useLanDirect && !paused && (
+            <Pressable
+              onPress={handleRetryLanDirect}
+              style={({ pressed }) => [styles.miniChip, pressed && styles.pressed]}
+            >
+              <Text style={styles.miniChipText}>⚡ 试直连</Text>
+            </Pressable>
+          )}
           {activeSource && onOpenLightbox && (
             <Pressable
               onPress={() =>
@@ -476,7 +511,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
             disabled={remoteShutterBusy || paused}
             onPress={() => {
               const chosen = tapBox
-              setTapBox(null)
+              setTapCenter(null)
               onCaptureCleanCropped(chosen)
             }}
             style={({ pressed }) => [
@@ -487,11 +522,25 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
           >
             <Text style={styles.captureBtnText}>✂️ 只定格框中这题</Text>
           </Pressable>
+          {CROP_PRESETS.map((p) => {
+            const active = cropPreset === p.key
+            return (
+              <Pressable
+                key={p.key}
+                onPress={() => setCropPreset(p.key)}
+                style={[styles.zoomChip, active && styles.zoomChipActive]}
+              >
+                <Text style={[styles.zoomChipText, active && styles.zoomChipTextActive]}>
+                  {p.label}
+                </Text>
+              </Pressable>
+            )
+          })}
           <Pressable
-            onPress={() => setTapBox(null)}
+            onPress={() => setTapCenter(null)}
             style={({ pressed }) => [styles.miniChip, pressed && styles.pressed]}
           >
-            <Text style={styles.miniChipText}>✕ 取消选框</Text>
+            <Text style={styles.miniChipText}>✕ 取消</Text>
           </Pressable>
         </View>
       ) : onCaptureCleanCropped && liveReady ? (
@@ -658,8 +707,9 @@ const styles = StyleSheet.create({
   },
   cropConfirmRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
   },
   tapHint: {
     color: '#7da898',

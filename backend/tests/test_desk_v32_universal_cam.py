@@ -382,3 +382,63 @@ def test_capture_clean_with_crop_region_and_lan_url_validation(client, helpers, 
     full_bytes = client.get(f"/api/desk/sessions/{sid}/clean-frame").data
     with Image.open(BytesIO(full_bytes)) as full_img:
         assert full_img.width == 1000 and full_img.height == 1000
+
+
+def test_v35_clean_frame_auto_problem_inherits_default_subject(client, helpers, monkeypatch):
+    """Build 35: 科学模式下直接从实时画面定格原题，自动建出的题目应继承 default_subject='科学'."""
+    import routes.desk as desk_routes
+
+    monkeypatch.setattr(desk_routes, "_run_t0_presolve_bg", lambda *a, **k: None)
+    helpers.register_student(client, username="sci_live_kid")
+
+    r_sess = client.post(
+        "/api/desk/sessions",
+        json={"experiment_mode": "B_vision", "default_subject": "科学"},
+    )
+    assert r_sess.status_code == 201
+    sess = r_sess.get_json()
+    sid = sess["session_id"]
+    pair_code = sess["pair_code"]
+
+    r_pair = client.post("/api/desk/pair", json={"code": pair_code, "client": "usb-bridge"})
+    cam_token = r_pair.get_json()["camera_token"]
+
+    jpg = _make_jpeg((240, 240, 240), size=(640, 480))
+    r_up = client.post(
+        f"/api/desk/sessions/{sid}/clean-frame",
+        data={"file": (BytesIO(jpg), "clean.jpg")},
+        content_type="multipart/form-data",
+        headers={"X-Desk-Camera-Token": cam_token},
+    )
+    assert r_up.status_code == 202
+    st = client.get(f"/api/desk/sessions/{sid}").get_json()
+    assert st["problem"] is not None
+    assert st["problem"]["subject"] == "科学"
+
+
+def test_v35_bridge_network_error_resilience_and_cli_flags(monkeypatch):
+    """Build 35: 桥接器 _default_http_request 遇到网络抖动/超时优雅返回 0 不崩，支持 RTSP TCP 与新参数."""
+    import os
+    import urllib.error
+    import urllib.request
+    import desk_cam_bridge as dcb
+
+    def _boom(*_a, **_k):
+        raise urllib.error.URLError("wifi hiccup")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _boom)
+    status, hdrs, body = dcb.DeskCameraBridgeClient._default_http_request(
+        "GET", "https://edu.executor.life/api/health"
+    )
+    assert status == 0 and hdrs == {} and body == b""
+
+    monkeypatch.delenv("OPENCV_FFMPEG_CAPTURE_OPTIONS", raising=False)
+    opts = dcb._configure_rtsp_capture_options()
+    assert "rtsp_transport;tcp" in opts
+    assert os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS") == opts
+
+    args = dcb.build_arg_parser().parse_args(
+        ["--lan-port", "8765", "--lan-only-live", "--list-cameras"]
+    )
+    assert args.lan_only_live is True
+    assert args.list_cameras is True

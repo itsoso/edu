@@ -223,7 +223,7 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
             ) : (
               <View style={styles.thumbEmpty}>
                 <Text style={styles.thumbEmptyText}>
-                  {cameraConnected ? '轻点让头顶 iPhone 拍原题' : '暂未定格原题图'}
+                  {cameraConnected ? '轻点让摄像头拍原题' : '暂未定格原题图'}
                 </Text>
               </View>
             )}
@@ -241,7 +241,7 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
                       : draftAnalysisWarm
                         ? '草稿预分析已热缓存，求助可 3 秒内响应'
                         : '最新同步的草稿画面（暂停即清空）'
-                    : '头顶 iPhone 当前取景构图',
+                    : '摄像头当前取景构图',
                   draftImgSource ? draftHighlightRegion : null,
                   'draft'
                 )

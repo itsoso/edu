@@ -1470,6 +1470,7 @@ class DeskSessionStore:
                 s.problem = ProblemState(
                     problem_id=f"p_{s.problem_seq}_{secrets.token_hex(4)}",
                     label=f"第 {s.problem_seq} 题",
+                    subject=s.default_subject,
                     started_at=now_ts,
                     last_tick_at=now_ts,
                     last_progress_at=now_ts,

@@ -678,7 +678,7 @@ export default function DeskScreen({ navigation, route }: any) {
             !prev.problem.has_clean_frame &&
             next.problem.has_clean_frame
           ) {
-            showToastNotice('✓ 头顶 iPhone 已定格干净原题，正在后台识题预解', 3000)
+            showToastNotice('✓ 摄像头已定格干净原题，正在后台识题预解', 3000)
           }
           if (isDeskSessionVisuallyEqual(prev, next, showClockRef.current)) {
             return prev
@@ -1038,7 +1038,7 @@ export default function DeskScreen({ navigation, route }: any) {
       setShowCleanOverlay(false)
       setShowExtractPreview(false)
       setShowCorrection(false)
-      showToastNotice('今晚伴学已结束，内存图片已清空，iPhone 相机将自动停止', 4000)
+      showToastNotice('今晚伴学已结束，内存图片已清空，摄像头将自动停止', 4000)
     } catch (e: any) {
       setError(e?.message || '结束会话失败')
     }
@@ -1412,12 +1412,26 @@ export default function DeskScreen({ navigation, route }: any) {
         setClarifyReply('')
         setSubQuestionFocus('')
         setShowParkModal(false)
+        const shouldAutoCapture = Boolean(
+          !(item.sheet_bbox && current.has_sheet_frame) &&
+            !st.problem?.has_clean_frame &&
+            st.camera_connected &&
+            !st.paused &&
+            (st.camera_last_seen_age_sec ?? 0) <= 45
+        )
+        if (shouldAutoCapture) {
+          void api.sendDeskCameraCommand(st.session_id, 'capture_clean').catch(() => {})
+          fastPollUntilRef.current = Date.now() + 6000
+          triggerPollNowRef.current?.()
+        }
         showToastNotice(
           item.sheet_bbox && current.has_sheet_frame
             ? `✂️ 已从整页自动裁出「${item.title}」原题并后台预解`
-            : pacingNow?.tone === 'tight'
-              ? `已开启「${item.title}」（已温柔收紧止损为 ${lateMin} 分钟，守住今晚收笔时间）`
-              : `已开启「${item.title}」，写完后会自动帮你勾选进度`,
+            : shouldAutoCapture
+              ? `已开启「${item.title}」，正自动定格原题（请移开手约 2 秒）…`
+              : pacingNow?.tone === 'tight'
+                ? `已开启「${item.title}」（已温柔收紧止损为 ${lateMin} 分钟，守住今晚收笔时间）`
+                : `已开启「${item.title}」，写完后会自动帮你勾选进度`,
           3500
         )
       } catch (e: any) {
@@ -1470,13 +1484,24 @@ export default function DeskScreen({ navigation, route }: any) {
       setClarifyReply('')
       setSubQuestionFocus('')
       setShowParkModal(false)
+      if (
+        !st.problem?.has_clean_frame &&
+        st.camera_connected &&
+        !st.paused &&
+        (st.camera_last_seen_age_sec ?? 0) <= 45
+      ) {
+        void api.sendDeskCameraCommand(st.session_id, 'capture_clean').catch(() => {})
+        fastPollUntilRef.current = Date.now() + 6000
+        triggerPollNowRef.current?.()
+        showToastNotice('已开题，正自动让摄像头定格原题（请移开手约 2 秒）…', 3200)
+      }
     } catch (e: any) {
       setError(e?.message || '开题失败')
     } finally {
       startingProblemRef.current = false
       setStartingProblem(false)
     }
-  }, [])
+  }, [showToastNotice])
 
   const runStartRedoProblem = useCallback(
     async (opts: {
