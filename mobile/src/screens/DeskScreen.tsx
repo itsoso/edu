@@ -3186,15 +3186,36 @@ export default function DeskScreen({ navigation, route }: any) {
                 </View>
               ) : activeHint ? (
                 <View style={styles.hintWrap}>
-                  <Text style={styles.eyebrow}>
-                    {activeHint.action === 'micro_check'
-                      ? '真苏格拉底 · 先花 5 秒选一个方向（不占提示次数）'
-                      : activeHint.action === 'clarify_reading'
-                        ? '先确认一下笔迹（不计入提示次数）'
-                        : activeHint.action === 'hold'
-                          ? '快做出来啦'
-                          : `线索 ${activeHint.hint_level || hintsUsed} / ${maxHints}`}
-                  </Text>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 8,
+                    }}
+                  >
+                    <Text style={styles.eyebrow}>
+                      {activeHint.action === 'micro_check'
+                        ? '真苏格拉底 · 先花 5 秒选一个方向（不占提示次数）'
+                        : activeHint.action === 'clarify_reading'
+                          ? '先确认一下笔迹（不计入提示次数）'
+                          : activeHint.action === 'hold'
+                            ? '快做出来啦'
+                            : `线索 ${activeHint.hint_level || hintsUsed} / ${maxHints}`}
+                    </Text>
+                    {deskVoiceNative.isSupported &&
+                      (activeHint.action === 'ask_question' ||
+                        activeHint.action === 'clarify_reading') &&
+                      Boolean(activeHint.question) && (
+                        <Pressable
+                          onPress={() => deskVoiceNative.speak(activeHint.question || '')}
+                          style={({ pressed }) => [styles.outlineChip, pressed && styles.btnPressed]}
+                        >
+                          <Text style={styles.outlineChipText}>🔊 听这句</Text>
+                        </Pressable>
+                      )}
+                  </View>
                   {activeHint.action === 'micro_check' ? (
                     <View style={styles.microCheckWrap}>
                       <MathText

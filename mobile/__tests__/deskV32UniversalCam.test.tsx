@@ -487,6 +487,7 @@ describe('Build 32 双角色持久化、实时画面窗与硬件摄像头桥接�
       findPressableWithText(tree.root, 'USB/RTSP').props.onPress()
     })
     expect(findByText(tree.root, '--list-cameras').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '--install-systemd').length).toBeGreaterThan(0)
     act(() => {
       findPressableWithText(tree.root, '分享命令').props.onPress()
     })
