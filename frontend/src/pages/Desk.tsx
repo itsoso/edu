@@ -15,6 +15,7 @@ import {
   DeskSessionState,
   DeskSheetItem,
   DeskSubject,
+  DeskTrustedCameraItem,
   DeskVerificationResult,
   DeskWeekendDrillResponse,
   DeskYesterdayReviewItem,
@@ -110,6 +111,9 @@ export default function Desk() {
   const [eveningPlan, setEveningPlan] = useState<DeskEveningPlan | null>(null)
   const [eveningPacing, setEveningPacing] = useState<DeskEveningPacing | null>(null)
   const [planBusy, setPlanBusy] = useState(false)
+  const [photoPlanBusy, setPhotoPlanBusy] = useState(false)
+  const [trustedCameras, setTrustedCameras] = useState<DeskTrustedCameraItem[]>([])
+  const [revokingCamId, setRevokingCamId] = useState<number | null>(null)
   const [lastFinishSummary, setLastFinishSummary] = useState<DeskFinishResponse | null>(null)
   const [startingNext, setStartingNext] = useState(false)
 
@@ -165,13 +169,14 @@ export default function Desk() {
     let active = true
     void (async () => {
       try {
-        const [cfg, activeRes, recent, st, yr, ep] = await Promise.all([
+        const [cfg, activeRes, recent, st, yr, ep, tc] = await Promise.all([
           api.getDeskConfig(),
           api.getActiveDeskSession().catch(() => ({ session: null })),
           api.listDeskLogs(14),
           api.getDeskStats(14).catch(() => null),
           api.getDeskYesterdayReview ? api.getDeskYesterdayReview(5, 14).catch(() => null) : Promise.resolve(null),
           api.getDeskEveningPlan ? api.getDeskEveningPlan().catch(() => null) : Promise.resolve(null),
+          api.listDeskTrustedCameras ? api.listDeskTrustedCameras().catch(() => []) : Promise.resolve([]),
         ])
         if (!active) return
         setConfig(cfg)
@@ -185,6 +190,7 @@ export default function Desk() {
           setEveningPlan(ep.plan || null)
           setEveningPacing(ep.pacing || null)
         }
+        if (Array.isArray(tc)) setTrustedCameras(tc)
       } catch (e: any) {
         if (active) setError(e?.message || '初始化失败')
       }
@@ -271,6 +277,14 @@ export default function Desk() {
           if (payload.type === 'camera_paired') {
             setStatusNotice('iPhone 观察端已连接')
             window.setTimeout(() => setStatusNotice(null), 3000)
+            if (api.listDeskTrustedCameras) {
+              void api
+                .listDeskTrustedCameras()
+                .then((list) => {
+                  if (Array.isArray(list)) setTrustedCameras(list)
+                })
+                .catch(() => {})
+            }
           }
           if (payload.type === 'clean_frame_locked') {
             setStatusNotice('✓ 头顶 iPhone 已定格干净原题，正在后台识题预解')
@@ -978,6 +992,89 @@ export default function Desk() {
     }
   }
 
+  const handleParseHomeworkListPhoto = async (file: File) => {
+    if (photoPlanBusy || planBusy) return
+    if (file.size > 12 * 1024 * 1024) {
+      setError('作业清单图片超过 12MB，请压缩或重拍后再试')
+      return
+    }
+    setPhotoPlanBusy(true)
+    setError(null)
+    try {
+      const b64 = await fileToBase64(file)
+      const parsed = await api.parseDeskEveningPlanPhoto(b64)
+      const incoming = Array.isArray(parsed?.items) ? parsed.items : []
+      if (incoming.length === 0) {
+        setStatusNotice('未识别到清晰作业条目，请靠近拍清晰一点或手动添加')
+        window.setTimeout(() => setStatusNotice(null), 3500)
+        return
+      }
+      const existing = eveningPlan?.items || []
+      const seen = new Set(
+        existing.map((it) => `${it.title.trim()}::${it.subject || '数学'}`)
+      )
+      const stampedNew: DeskEveningPlanItem[] = []
+      const nowMs = Date.now()
+      for (let i = 0; i < incoming.length; i += 1) {
+        const it = incoming[i]
+        const title = String(it?.title || '').trim()
+        if (!title) continue
+        const sub = it.subject === '科学' ? '科学' : '数学'
+        const key = `${title}::${sub}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        stampedNew.push({
+          ...it,
+          id: it.id || `photo_${nowMs}_${i}`,
+          title: title.slice(0, 48),
+          subject: sub,
+          status: it.status || 'pending',
+        })
+      }
+      if (stampedNew.length === 0) {
+        setStatusNotice('这些作业条目已经在今晚清单里啦')
+        window.setTimeout(() => setStatusNotice(null), 3000)
+        return
+      }
+      const merged = [...existing, ...stampedNew].slice(0, 12)
+      const addedCount = Math.max(0, merged.length - existing.length)
+      const targetTime =
+        eveningPlan?.target_finish_time || eveningPacing?.target_finish_time || '22:30'
+      const saved = await api.saveDeskEveningPlan({
+        target_finish_time: targetTime,
+        items: merged,
+      })
+      setEveningPlan(saved.plan || null)
+      setEveningPacing(saved.pacing || null)
+      setStatusNotice(`✓ 已从作业清单导入 ${addedCount} 条任务`)
+      window.setTimeout(() => setStatusNotice(null), 3500)
+    } catch (e: any) {
+      setError(e?.message || '识别作业清单失败，请重试或手动添加')
+    } finally {
+      setPhotoPlanBusy(false)
+    }
+  }
+
+  const handleRevokeTrustedCamera = async (deviceId: number) => {
+    if (revokingCamId !== null) return
+    setRevokingCamId(deviceId)
+    setError(null)
+    try {
+      await api.revokeDeskTrustedCamera(deviceId)
+      setTrustedCameras((prev) => prev.filter((cam) => cam.id !== deviceId))
+      if (session?.session_id && !session.ended) {
+        const refreshed = await api.getDeskSession(session.session_id).catch(() => null)
+        if (refreshed) setSession(refreshed)
+      }
+      setStatusNotice('已解绑固定书桌机位')
+      window.setTimeout(() => setStatusNotice(null), 3000)
+    } catch (e: any) {
+      setError(e?.message || '解绑固定书桌机位失败')
+    } finally {
+      setRevokingCamId(null)
+    }
+  }
+
   const handleStartPlanItem = async (
     item: DeskEveningPlanItem,
     opts?: { skipStartingGuard?: boolean }
@@ -1282,8 +1379,10 @@ export default function Desk() {
               pacing={eveningPacing}
               defaultSubject={subject}
               busy={planBusy}
+              photoBusy={photoPlanBusy}
               onSavePlan={(p) => void handleSaveEveningPlan(p)}
               onStartItemInDesk={(it) => void handleStartPlanItem(it)}
+              onParsePhoto={(f) => void handleParseHomeworkListPhoto(f)}
             />
             {session && !session.ended && session.camera_connected && (
               <DeskWebLiveView
@@ -1685,6 +1784,34 @@ export default function Desk() {
                 )}
               </div>
 
+              {trustedCameras.length > 0 && (
+                <div className="space-y-2 border-t border-[#1d3e37] pt-3.5 text-xs">
+                  <div className="text-[11px] font-medium tracking-wide text-[#9ec2b2]">
+                    已绑定固定书桌机位
+                  </div>
+                  <div className="space-y-1.5">
+                    {trustedCameras.map((cam) => (
+                      <div
+                        key={cam.id}
+                        className="flex items-center justify-between gap-2 rounded-xl border border-[#224c42] bg-[#0c201c] px-3 py-2"
+                      >
+                        <div className="min-w-0 truncate text-[#d7eee2]">
+                          {cam.device_name || cam.client_type || '固定观察眼'}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={revokingCamId !== null}
+                          onClick={() => void handleRevokeTrustedCamera(cam.id)}
+                          className="shrink-0 rounded-lg border border-rose-500/35 px-2 py-0.5 text-[11px] text-rose-200 hover:bg-rose-950/50 disabled:opacity-50"
+                        >
+                          解绑
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div className="border-t border-[#1d3e37] pt-4 text-xs leading-relaxed text-[#7fa395]">
                 只拍桌面纸笔，不拍人脸，不录视频文件，不向家长端推送实时画面。按暂停或换题立刻清空内存原图。
               </div>
@@ -2023,14 +2150,28 @@ export default function Desk() {
                 </div>
               ) : activeHint ? (
                 <div className="max-w-xl space-y-4">
-                  <div className="text-xs tracking-[0.16em] text-[#bfe0cc]">
-                    {activeHint.action === 'clarify_reading'
-                      ? '先确认一下笔迹（不计入提示次数）'
-                      : activeHint.action === 'micro_check'
-                        ? '先做个 1 秒微判断（答完给更准线索）'
-                        : activeHint.action === 'hold'
-                          ? '快做出来啦'
-                          : `线索 ${activeHint.hint_level || hintsUsed} / ${maxHints}`}
+                  <div className="flex flex-wrap items-center justify-center gap-2 text-xs tracking-[0.16em] text-[#bfe0cc]">
+                    <span>
+                      {activeHint.action === 'clarify_reading'
+                        ? '先确认一下笔迹（不计入提示次数）'
+                        : activeHint.action === 'micro_check'
+                          ? '先做个 1 秒微判断（答完给更准线索）'
+                          : activeHint.action === 'hold'
+                            ? '快做出来啦'
+                            : `线索 ${activeHint.hint_level || hintsUsed} / ${maxHints}`}
+                    </span>
+                    {speechAvailable &&
+                      (activeHint.action === 'ask_question' ||
+                        activeHint.action === 'clarify_reading') &&
+                      activeHint.question && (
+                        <button
+                          type="button"
+                          onClick={() => speakDeskText(activeHint.question || '')}
+                          className="rounded-full border border-[#3a7566] bg-[#163f35] px-2.5 py-0.5 text-[11px] tracking-normal text-[#dcf7e7] hover:bg-[#1f5547]"
+                        >
+                          🔊 听这句
+                        </button>
+                      )}
                   </div>
                   {activeHint.action === 'micro_check' ? (
                     <div className="space-y-4">

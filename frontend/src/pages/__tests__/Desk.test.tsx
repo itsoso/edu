@@ -1106,4 +1106,241 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       )
     })
   })
+
+  it('Build 42: 支持拍作业清单导入、固定书桌机位解绑与活跃提示单句一键朗读', async () => {
+    const speakMock = vi.fn()
+    const cancelMock = vi.fn()
+    const origSynth = window.speechSynthesis
+    const origUtterance = (window as any).SpeechSynthesisUtterance
+    Object.defineProperty(window, 'speechSynthesis', {
+      configurable: true,
+      value: { speak: speakMock, cancel: cancelMock },
+    })
+    ;(window as any).SpeechSynthesisUtterance = function (this: any, text: string) {
+      this.text = text
+      this.lang = ''
+      this.rate = 1
+      this.pitch = 1
+    }
+
+    try {
+      vi.spyOn(api, 'getDeskConfig').mockResolvedValue({
+        vision_configured: true,
+        vision_model: 'qwen4-max',
+        solver_configured: true,
+        solver_model: 'qwen4-max',
+        hint_model: 'qwen4-max',
+        solver_protocol: 'openai',
+      })
+      vi.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+      vi.spyOn(api, 'getDeskStats').mockResolvedValue({
+        days: 14,
+        overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+        A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+        B_vision: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      })
+      vi.spyOn(api, 'getDeskYesterdayReview').mockResolvedValue({
+        total_pending: 0,
+        fire_compressed_count: 0,
+        items: [],
+      })
+
+      const existingPlan = {
+        study_date: '2026-12-24',
+        target_finish_time: '22:15',
+        items: [
+          {
+            id: 'ex_1',
+            title: '数学基础卷第1-10题',
+            kind: 'base' as const,
+            subject: '数学' as const,
+            est_min: 15,
+            status: 'pending' as const,
+          },
+        ],
+      }
+      const basePacing = {
+        total_count: 1,
+        done_count: 0,
+        parked_count: 0,
+        remaining_count: 1,
+        remaining_est_min: 15,
+        remaining_hard_count: 0,
+        remaining_base_count: 1,
+        target_finish_time: '22:15',
+        projected_finish_time: '21:30',
+        buffer_min: 45,
+        recommended_hard_budget_min: 12,
+        needs_easy_first_sort: false,
+        tone: 'on_track' as const,
+        message: '节奏正好',
+      }
+      vi.spyOn(api, 'getDeskEveningPlan').mockResolvedValue({
+        study_date: '2026-12-24',
+        plan: existingPlan,
+        pacing: basePacing,
+      })
+
+      const parsePhotoSpy = vi.spyOn(api, 'parseDeskEveningPlanPhoto').mockResolvedValue({
+        items: [
+          {
+            id: '',
+            title: '数学基础卷第1-10题',
+            kind: 'base',
+            subject: '数学',
+            est_min: 15,
+            status: 'pending',
+          },
+          {
+            id: '',
+            title: '科学浮力压轴第28题',
+            kind: 'hard',
+            subject: '科学',
+            est_min: 12,
+            status: 'pending',
+          },
+        ],
+      })
+      const savePlanSpy = vi.spyOn(api, 'saveDeskEveningPlan').mockResolvedValue({
+        study_date: '2026-12-24',
+        plan: {
+          ...existingPlan,
+          items: [
+            existingPlan.items[0],
+            {
+              id: 'photo_new_1',
+              title: '科学浮力压轴第28题',
+              kind: 'hard',
+              subject: '科学',
+              est_min: 12,
+              status: 'pending',
+            },
+          ],
+        },
+        pacing: { ...basePacing, total_count: 2, remaining_count: 2 },
+      })
+
+      const listCamSpy = vi.spyOn(api, 'listDeskTrustedCameras').mockResolvedValue([
+        {
+          id: 42,
+          device_name: '书房树莓派俯拍眼',
+          client_type: 'usb-bridge',
+          created_at: '2026-12-24T12:00:00Z',
+          last_seen_at: '2026-12-24T13:00:00Z',
+        },
+      ])
+      const revokeCamSpy = vi.spyOn(api, 'revokeDeskTrustedCamera').mockResolvedValue({
+        ok: true,
+        id: 42,
+      })
+
+      const waitingSess = {
+        session_id: 'desk_web_42',
+        experiment_mode: 'B_vision' as const,
+        default_subject: '数学' as const,
+        sleep_guard_enabled: true,
+        sleep_guard_hour: 22,
+        sleep_guard_active: false,
+        pair_code: 'XY42ZT',
+        pair_code_expires_in: 600,
+        camera_connected: false,
+        camera_client: '',
+        paused: false,
+        occluded: false,
+        ended: false,
+        problem: null,
+      }
+      const activeSess = {
+        ...waitingSess,
+        problem: {
+          problem_id: 'p_42_1',
+          label: '第 28 题',
+          subject: '科学' as const,
+          preset: 'challenge' as const,
+          early_min: 6,
+          late_min: 14,
+          effective_late_min: 14,
+          elapsed_sec: 90,
+          has_clean_frame: true,
+          draft_frame_count: 1,
+          draft_revision: 1,
+          blueprint_status: 'ready' as const,
+          problem_extract: null,
+          hints_given: [],
+          hints_used: 0,
+          max_hints: 2,
+          misread_count: 0,
+          pending_invite: null,
+          late_reminded: false,
+        },
+      }
+      vi.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: waitingSess })
+      vi.spyOn(api, 'getDeskSession').mockResolvedValueOnce(waitingSess).mockResolvedValue(activeSess)
+      vi.spyOn(api, 'startDeskProblem').mockResolvedValue(activeSess)
+      vi.spyOn(api, 'requestDeskHint').mockResolvedValue({
+        action: 'ask_question',
+        question: '先比较排开水的重力，单位统一了吗？',
+        hint_level: 1,
+        hints_used: 1,
+        max_hints: 2,
+        revision: 1,
+      })
+
+      render(
+        <MemoryRouter>
+          <Desk />
+        </MemoryRouter>
+      )
+
+      await waitFor(() => {
+        expect(listCamSpy).toHaveBeenCalled()
+        expect(screen.getByText('书房树莓派俯拍眼')).toBeInTheDocument()
+        expect(screen.getByText('📸 拍作业清单')).toBeInTheDocument()
+      })
+
+      // 1) 上传作业清单照片 -> 去重合并 -> 保存
+      const input = screen.getByTestId('evening-plan-photo-input') as HTMLInputElement
+      const imgFile = new File(['fake-jpg'], 'homework.jpg', { type: 'image/jpeg' })
+      fireEvent.change(input, { target: { files: [imgFile] } })
+      await waitFor(() => {
+        expect(parsePhotoSpy).toHaveBeenCalled()
+        expect(savePlanSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            target_finish_time: '22:15',
+            items: expect.arrayContaining([
+              expect.objectContaining({ title: '数学基础卷第1-10题' }),
+              expect.objectContaining({ title: '科学浮力压轴第28题', subject: '科学' }),
+            ]),
+          })
+        )
+        expect(screen.getByText('科学浮力压轴第28题')).toBeInTheDocument()
+      })
+
+      // 2) 解绑固定书桌机位
+      fireEvent.click(screen.getByText('解绑'))
+      await waitFor(() => {
+        expect(revokeCamSpy).toHaveBeenCalledWith(42)
+        expect(screen.queryByText('书房树莓派俯拍眼')).not.toBeInTheDocument()
+      })
+
+      // 3) 开题拿到提示 -> 点击单句一键朗读
+      fireEvent.click(screen.getByText('开始这一题'))
+      await waitFor(() => {
+        expect(screen.getByText('我需要提示')).toBeInTheDocument()
+      })
+      fireEvent.click(screen.getByText('我需要提示'))
+      await waitFor(() => {
+        expect(screen.getByText('🔊 听这句')).toBeInTheDocument()
+      })
+      fireEvent.click(screen.getByText('🔊 听这句'))
+      expect(speakMock).toHaveBeenCalled()
+      expect(speakMock.mock.calls[0][0].text).toContain('先比较排开水的重力')
+    } finally {
+      Object.defineProperty(window, 'speechSynthesis', {
+        configurable: true,
+        value: origSynth,
+      })
+      ;(window as any).SpeechSynthesisUtterance = origUtterance
+    }
+  })
 })

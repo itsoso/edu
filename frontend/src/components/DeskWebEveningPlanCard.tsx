@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type {
   DeskEveningPacing,
   DeskEveningPlan,
@@ -26,12 +26,14 @@ type Props = {
   pacing: DeskEveningPacing | null
   defaultSubject?: DeskSubject
   busy?: boolean
+  photoBusy?: boolean
   onSavePlan: (payload: {
     target_finish_time: string
     items: DeskEveningPlanItem[]
     sort_easy_first?: boolean
   }) => void
   onStartItemInDesk: (item: DeskEveningPlanItem) => void
+  onParsePhoto?: (file: File) => void
 }
 
 /**
@@ -42,14 +44,17 @@ export default function DeskWebEveningPlanCard({
   pacing,
   defaultSubject = '数学',
   busy = false,
+  photoBusy = false,
   onSavePlan,
   onStartItemInDesk,
+  onParsePhoto,
 }: Props) {
   const [collapsed, setCollapsed] = useState(false)
   const [draftTitle, setDraftTitle] = useState('')
   const [draftKind, setDraftKind] = useState<'base' | 'hard'>('hard')
   const [draftSubject, setDraftSubject] = useState<DeskSubject>(defaultSubject)
   const [draftMin, setDraftMin] = useState<number>(15)
+  const photoInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     setDraftSubject(defaultSubject)
@@ -132,13 +137,40 @@ export default function DeskWebEveningPlanCard({
             先扫基础题，压轴题按预算止损，稳稳守住 {targetTime} 收笔睡觉。
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setCollapsed((v) => !v)}
-          className="rounded-xl border border-[#2c584d] px-3 py-1 text-xs text-[#b7d8c9] hover:bg-[#173c33]"
-        >
-          {collapsed ? '展开编排' : '收起'}
-        </button>
+        <div className="flex items-center gap-2">
+          {onParsePhoto && (
+            <>
+              <input
+                ref={photoInputRef}
+                type="file"
+                accept="image/*"
+                capture="environment"
+                className="hidden"
+                data-testid="evening-plan-photo-input"
+                onChange={(e) => {
+                  const file = e.target.files?.[0]
+                  e.target.value = ''
+                  if (file) onParsePhoto(file)
+                }}
+              />
+              <button
+                type="button"
+                disabled={busy || photoBusy}
+                onClick={() => photoInputRef.current?.click()}
+                className="rounded-xl border border-[#34695c] bg-[#163930] px-3 py-1 text-xs font-medium text-[#d9f3e3] hover:bg-[#1e4c40] disabled:opacity-50"
+              >
+                {photoBusy ? '识别作业清单中…' : '📸 拍作业清单'}
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => setCollapsed((v) => !v)}
+            className="rounded-xl border border-[#2c584d] px-3 py-1 text-xs text-[#b7d8c9] hover:bg-[#173c33]"
+          >
+            {collapsed ? '展开编排' : '收起'}
+          </button>
+        </div>
       </div>
 
       {!collapsed && (

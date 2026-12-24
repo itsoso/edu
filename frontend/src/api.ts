@@ -1170,6 +1170,17 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
+  parseDeskEveningPlanPhoto: (imageB64: string) =>
+    request<{ items: DeskEveningPlanItem[] }>('/desk/evening-plan/parse-photo', {
+      method: 'POST',
+      body: JSON.stringify({ image_b64: imageB64 }),
+    }),
+  listDeskTrustedCameras: () =>
+    request<DeskTrustedCameraItem[]>('/desk/trusted-cameras'),
+  revokeDeskTrustedCamera: (deviceId: number) =>
+    request<{ ok: boolean; id: number }>(`/desk/trusted-cameras/${deviceId}`, {
+      method: 'DELETE',
+    }),
   scanDeskSheet: (
     sessionId: string,
     payload?: { subject?: DeskSubject; image_b64?: string }
@@ -1904,6 +1915,14 @@ export type DeskEveningPlanResponse = {
   study_date: string
   plan: DeskEveningPlan | null
   pacing: DeskEveningPacing
+}
+
+export type DeskTrustedCameraItem = {
+  id: number
+  device_name: string
+  client_type: string
+  created_at: string
+  last_seen_at: string | null
 }
 
 export type DeskParentNightItem = {

@@ -789,3 +789,44 @@ def test_systemd_unit_text_valid_and_omits_pair_code():
     evil_unit = build_systemd_unit_text("/usr/bin/python3", "/opt/edu/backend/desk_cam_bridge.py", evil_args)
     assert "\nExecStartPre=" not in evil_unit
     assert "100%%" in evil_unit
+
+
+def test_v42_prompts_have_latex_guidance_and_valid_format_placeholders():
+    """Build 42: 4 个核心 Prompt 含 LaTeX 格式规范且所有 .format() 占位符合法."""
+    from desk_models import (
+        SOLVER_GENERATE_HINT_PROMPT,
+        SOLVER_PRESOLVE_PROMPT,
+        SOLVER_VERIFY_SOLUTION_PROMPT,
+        VISION_EXTRACT_PROBLEM_PROMPT,
+    )
+
+    for p in (
+        VISION_EXTRACT_PROBLEM_PROMPT,
+        SOLVER_PRESOLVE_PROMPT,
+        SOLVER_GENERATE_HINT_PROMPT,
+        SOLVER_VERIFY_SOLUTION_PROMPT,
+    ):
+        assert "LaTeX" in p
+        assert "\\ce{" in p
+
+    presolve = SOLVER_PRESOLVE_PROMPT.format(problem_json="{}")
+    assert "$\\ce{...}$" in presolve
+
+    hint = SOLVER_GENERATE_HINT_PROMPT.format(
+        problem_json="{}",
+        blueprint_json="{}",
+        draft_json="{}",
+        hint_level=1,
+        previous_hints_json="[]",
+        student_note="",
+        micro_check_choice="",
+    )
+    assert "$\\frac{1}{2}$" in hint
+    assert "$\\ce{H2O}$" in hint
+
+    verify = SOLVER_VERIFY_SOLUTION_PROMPT.format(
+        problem_json="{}",
+        blueprint_json="{}",
+        draft_json="{}",
+    )
+    assert "$\\ce{...}$" in verify
