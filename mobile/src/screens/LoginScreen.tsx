@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   View,
   Text,
@@ -18,14 +18,23 @@ import {
   loadDeskDeviceRole,
   saveDeskDeviceRole,
 } from '../lib/deskDeviceRole'
+import {
+  clearRememberedCredentials,
+  loadRememberedCredentials,
+  saveRememberedCredentials,
+} from '../lib/savedCredentials'
 
 export default function LoginScreen({ navigation, route }: any) {
   const { login } = useAuth()
   const { hPadding, maxContent } = useResponsive()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
+  const [rememberCredentials, setRememberCredentials] = useState(true)
+  const [hasSavedCredentials, setHasSavedCredentials] = useState(false)
+  const [showPassword, setShowPassword] = useState(false)
   const [busy, setBusy] = useState(false)
   const [savedRole, setSavedRole] = useState<'observatory' | 'camera' | null>(null)
+  const userEditedRef = useRef(false)
 
   const skipAutoCam = Boolean(route?.params?.switchRole)
 
@@ -43,21 +52,61 @@ export default function LoginScreen({ navigation, route }: any) {
     }
   }, [navigation, skipAutoCam])
 
+  useEffect(() => {
+    let active = true
+    void loadRememberedCredentials().then((loaded) => {
+      if (!active || userEditedRef.current) return
+      setRememberCredentials(loaded.remember)
+      if (loaded.credentials) {
+        setUsername(loaded.credentials.username)
+        setPassword(loaded.credentials.password)
+        setHasSavedCredentials(true)
+      }
+    })
+    return () => {
+      active = false
+    }
+  }, [])
+
   async function enterCameraRole() {
     await saveDeskDeviceRole('camera')
     setSavedRole('camera')
     navigation.navigate('DeskCamera')
   }
 
+  function handleToggleRemember() {
+    const next = !rememberCredentials
+    setRememberCredentials(next)
+    if (!next) {
+      setHasSavedCredentials(false)
+      void clearRememberedCredentials()
+    }
+  }
+
+  function handleClearSaved() {
+    userEditedRef.current = true
+    setUsername('')
+    setPassword('')
+    setHasSavedCredentials(false)
+    setRememberCredentials(false)
+    void clearRememberedCredentials()
+  }
+
   async function submit() {
-    if (!username.trim() || !password) {
+    const normalizedUsername = username.trim().toLowerCase()
+    if (!normalizedUsername || !password) {
       Alert.alert('请填写用户名和密码')
       return
     }
     setBusy(true)
     try {
       await saveDeskDeviceRole('observatory')
-      await login(username.trim().toLowerCase(), password)
+      await login(normalizedUsername, password)
+      if (rememberCredentials) {
+        await saveRememberedCredentials(normalizedUsername, password)
+      } else {
+        await clearRememberedCredentials()
+      }
     } catch (e: any) {
       const msg = String(e.message || e)
       let friendly = msg
@@ -116,28 +165,83 @@ export default function LoginScreen({ navigation, route }: any) {
             <View style={styles.field}>
               <Text style={styles.label}>用户名</Text>
               <TextInput
+                testID="login-username-input"
                 style={styles.input}
                 value={username}
-                onChangeText={setUsername}
+                onChangeText={(text) => {
+                  userEditedRef.current = true
+                  setUsername(text)
+                }}
                 placeholder="例如 demo"
                 placeholderTextColor="#94a3b8"
                 autoCapitalize="none"
                 autoCorrect={false}
                 autoComplete="username"
+                textContentType="username"
               />
             </View>
 
             <View style={styles.field}>
               <Text style={styles.label}>密码</Text>
-              <TextInput
-                style={styles.input}
-                value={password}
-                onChangeText={setPassword}
-                placeholder="≥ 6 位"
-                placeholderTextColor="#94a3b8"
-                secureTextEntry
-                autoComplete="password"
-              />
+              <View style={styles.passwordRow}>
+                <TextInput
+                  testID="login-password-input"
+                  style={styles.passwordInput}
+                  value={password}
+                  onChangeText={(text) => {
+                    userEditedRef.current = true
+                    setPassword(text)
+                  }}
+                  placeholder="≥ 6 位"
+                  placeholderTextColor="#94a3b8"
+                  secureTextEntry={!showPassword}
+                  autoComplete="password"
+                  textContentType="password"
+                />
+                <Pressable
+                  testID="toggle-password-visibility"
+                  onPress={() => setShowPassword((prev) => !prev)}
+                  hitSlop={8}
+                  style={styles.visibilityBtn}
+                >
+                  <Text style={styles.visibilityBtnText}>
+                    {showPassword ? '隐藏' : '显示'}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+
+            <View style={styles.rememberRow}>
+              <Pressable
+                testID="remember-credentials-toggle"
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: rememberCredentials }}
+                onPress={handleToggleRemember}
+                hitSlop={6}
+                style={styles.rememberToggle}
+              >
+                <View
+                  style={[
+                    styles.checkbox,
+                    rememberCredentials && styles.checkboxChecked,
+                  ]}
+                >
+                  {rememberCredentials ? (
+                    <Text style={styles.checkboxTick}>✓</Text>
+                  ) : null}
+                </View>
+                <Text style={styles.rememberLabel}>记住用户名和密码</Text>
+              </Pressable>
+
+              {hasSavedCredentials ? (
+                <Pressable
+                  testID="clear-saved-credentials-btn"
+                  onPress={handleClearSaved}
+                  hitSlop={6}
+                >
+                  <Text style={styles.clearSavedText}>清除已保存</Text>
+                </Pressable>
+              ) : null}
             </View>
 
             <Pressable
@@ -255,6 +359,69 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     fontSize: 16,
     color: colors.slate900,
+  },
+  passwordRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 8,
+  },
+  passwordInput: {
+    flex: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 12,
+    fontSize: 16,
+    color: colors.slate900,
+  },
+  visibilityBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  visibilityBtnText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.brand,
+  },
+  rememberRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 14,
+  },
+  rememberToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  checkbox: {
+    width: 18,
+    height: 18,
+    borderRadius: 4,
+    borderWidth: 1.5,
+    borderColor: '#94a3b8',
+    backgroundColor: '#fff',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  checkboxChecked: {
+    borderColor: colors.brand,
+    backgroundColor: colors.brand,
+  },
+  checkboxTick: {
+    color: '#fff',
+    fontSize: 12,
+    fontWeight: '700',
+    lineHeight: 14,
+  },
+  rememberLabel: {
+    fontSize: 13,
+    color: colors.slate700,
+  },
+  clearSavedText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#dc2626',
   },
   primaryButton: {
     backgroundColor: colors.brand,
