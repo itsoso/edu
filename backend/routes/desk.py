@@ -133,6 +133,19 @@ def _safe_int(val: Any, default: int) -> int:
 # 鉴权辅助: 相机端点支持临时 camera_token 或学生本人登录态
 # ---------------------------------------------------------------------------
 
+# 所有允许携带 X-Desk-Camera-Token 进行写操作的 desk 端点（由 app.py SSO CSRF 守卫统一引用）
+DESK_CAMERA_TOKEN_WRITE_ENDPOINTS = frozenset({
+    "desk.upload_clean_frame",
+    "desk.upload_draft_frame",
+    "desk.upload_preview_frame",
+    "desk.upload_live_frame",
+    "desk.upload_sheet_frame",
+    "desk.post_observation",
+    "desk.post_camera_telemetry",
+    "desk.bind_trusted_camera",
+})
+
+
 def _resolve_camera_or_student_session(session_id: str) -> tuple[DeskSession | None, tuple[Any, int] | None]:
     cam_token = request.headers.get("X-Desk-Camera-Token", "").strip()
     if cam_token:
@@ -191,6 +204,7 @@ def _read_uploaded_image_bytes(max_bytes: int = MAX_FRAME_BYTES) -> bytes | None
 # ---------------------------------------------------------------------------
 
 def _run_t0_presolve_bg(session_id: str, problem_id: str, clean_bytes: bytes, problem_label: str) -> None:
+    t0 = time.perf_counter()
     try:
         vision = get_desk_vision()
         solver = get_desk_solver()
@@ -206,17 +220,32 @@ def _run_t0_presolve_bg(session_id: str, problem_id: str, clean_bytes: bytes, pr
             desk_store.update_blueprint(session_id, problem_id, None, ok=False)
             return
 
+        legible = bool(extract.get("legible", True))
+        conf = extract.get("confidence")
         if not desk_store.update_problem_extract(session_id, problem_id, extract):
             # 学生已换题、暂停或结束会话
+            logger.info(
+                "desk T0 extract discarded (problem changed) sid=%s pid=%s legible=%s conf=%s ms=%d",
+                session_id, problem_id, legible, conf, int((time.perf_counter() - t0) * 1000),
+            )
             return
 
-        if not solver.configured() or not extract.get("legible", True):
+        if not solver.configured() or not legible:
+            logger.info(
+                "desk T0 presolve stopped sid=%s pid=%s solver_ok=%s legible=%s conf=%s ms=%d",
+                session_id, problem_id, solver.configured(), legible, conf,
+                int((time.perf_counter() - t0) * 1000),
+            )
             desk_store.update_blueprint(session_id, problem_id, None, ok=False)
             return
 
         try:
             blueprint = solver.presolve_blueprint(extract)
             desk_store.update_blueprint(session_id, problem_id, blueprint, ok=True)
+            logger.info(
+                "desk T0 presolve ready sid=%s pid=%s legible=%s conf=%s ms=%d",
+                session_id, problem_id, legible, conf, int((time.perf_counter() - t0) * 1000),
+            )
         except LLMError as e:
             logger.warning("desk T0 solver presolve failed: %s", e)
             desk_store.update_blueprint(session_id, problem_id, None, ok=False)
@@ -1527,6 +1556,12 @@ def request_desk_hint():
         fresh, committed = desk_store.commit_hint_if_fresh(
             session_id, g.owner_id, snap["problem_id"], snap["draft_revision"], result
         )
+        logger.info(
+            "desk hint sid=%s pid=%s action=%s reason=%s source=%s fresh=%s cache_hit=%s ms=%d",
+            session_id, snap["problem_id"], committed.get("action"),
+            result.get("reason_tag"), result.get("source"), fresh,
+            vision_cache_hit, result.get("latency_ms", 0),
+        )
         return jsonify(committed), (200 if fresh else 409)
 
     # Step 2: 若已接近完成只剩最后算术, 直接 hold 把最后一步留给她
@@ -1539,9 +1574,17 @@ def request_desk_hint():
             "hint_level": hint_level,
             "reason_tag": "near_done",
             "source": "rule_hold",
+            "vision_cache_hit": vision_cache_hit,
+            "latency_ms": int((time.perf_counter() - t_req_start) * 1000),
         }
         fresh, committed = desk_store.commit_hint_if_fresh(
             session_id, g.owner_id, snap["problem_id"], snap["draft_revision"], result
+        )
+        logger.info(
+            "desk hint sid=%s pid=%s action=%s reason=%s source=%s fresh=%s cache_hit=%s ms=%d",
+            session_id, snap["problem_id"], committed.get("action"),
+            result.get("reason_tag"), result.get("source"), fresh,
+            vision_cache_hit, result.get("latency_ms", 0),
         )
         return jsonify(committed), (200 if fresh else 409)
 
@@ -1703,6 +1746,12 @@ def request_desk_hint():
     fresh, committed = desk_store.commit_hint_if_fresh(
         session_id, g.owner_id, snap["problem_id"], snap["draft_revision"], result
     )
+    logger.info(
+        "desk hint sid=%s pid=%s action=%s reason=%s source=%s fresh=%s cache_hit=%s ms=%d",
+        session_id, snap["problem_id"], committed.get("action"),
+        result.get("reason_tag"), result.get("source"), fresh,
+        vision_cache_hit, result.get("latency_ms", 0),
+    )
     return jsonify(committed), (200 if fresh else 409)
 
 
@@ -1710,6 +1759,7 @@ def request_desk_hint():
 @student_only
 def verify_desk_solution(session_id: str):
     """写完后秒核对解答（绝不消耗提示次数，错时只指第一个偏差点、严禁剧透答案）."""
+    t_verify_start = time.perf_counter()
     payload = request.get_json(silent=True) or {}
     inline_draft_b64 = payload.get("draft_image_b64")
     inline_draft_bytes: bytes | None = None
@@ -1863,6 +1913,11 @@ def verify_desk_solution(session_id: str):
         "ts": int(time.time() * 1000),
     }
     desk_store.store_verification(session_id, g.owner_id, problem_id, out)
+    logger.info(
+        "desk verify sid=%s pid=%s verdict=%s has_region=%s ms=%d",
+        session_id, problem_id, verdict, draft_region is not None,
+        int((time.perf_counter() - t_verify_start) * 1000),
+    )
     return jsonify(out)
 
 

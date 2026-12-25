@@ -23,6 +23,8 @@ type Props = {
   previewImgSource?: ImageSourcePropType
   trustedCameras: DeskTrustedCameraItem[]
   remoteShutterBusy: boolean
+  openingSession?: boolean
+  refreshingPair?: boolean
   onOpenSession: () => void
   onCapturePreview: () => void
   onUpdateCameraSettings: (
@@ -44,6 +46,8 @@ const DeskCameraPairingPanel = React.memo(function DeskCameraPairingPanel({
   previewImgSource,
   trustedCameras,
   remoteShutterBusy,
+  openingSession = false,
+  refreshingPair = false,
   onOpenSession,
   onCapturePreview,
   onUpdateCameraSettings,
@@ -73,8 +77,14 @@ const DeskCameraPairingPanel = React.memo(function DeskCameraPairingPanel({
           <Text style={styles.heroDesc}>
             开启会话后生成一次性配对码。另一台 Android / iPhone 打开本 App 选「📷 设为摄像头」免登录一扫即连，或直接接入 USB / RTSP 硬件摄像头。
           </Text>
-          <Pressable onPress={onOpenSession} style={styles.secondaryBtn}>
-            <Text style={styles.secondaryBtnText}>生成摄像头配对码</Text>
+          <Pressable
+            disabled={openingSession}
+            onPress={onOpenSession}
+            style={[styles.secondaryBtn, openingSession && { opacity: 0.5 }]}
+          >
+            <Text style={styles.secondaryBtnText}>
+              {openingSession ? '正在生成配对码…' : '生成摄像头配对码'}
+            </Text>
           </Pressable>
         </View>
       ) : session.camera_connected ? (
@@ -182,8 +192,14 @@ const DeskCameraPairingPanel = React.memo(function DeskCameraPairingPanel({
             </View>
           </View>
 
-          <Pressable onPress={onRefreshPairCode}>
-            <Text style={styles.linkText}>重新生成配对码</Text>
+          <Pressable
+            disabled={refreshingPair}
+            onPress={onRefreshPairCode}
+            style={refreshingPair ? { opacity: 0.5 } : undefined}
+          >
+            <Text style={styles.linkText}>
+              {refreshingPair ? '正在刷新配对码…' : '重新生成配对码'}
+            </Text>
           </Pressable>
         </View>
       ) : (
@@ -196,8 +212,14 @@ const DeskCameraPairingPanel = React.memo(function DeskCameraPairingPanel({
             <Text style={styles.bigPairCode}>{session.pair_code || '------'}</Text>
           </View>
           <View style={styles.zoomRow}>
-            <Pressable onPress={onRefreshPairCode} style={styles.outlineChip}>
-              <Text style={styles.outlineChipText}>刷新配对码</Text>
+            <Pressable
+              disabled={refreshingPair}
+              onPress={onRefreshPairCode}
+              style={[styles.outlineChip, refreshingPair && { opacity: 0.5 }]}
+            >
+              <Text style={styles.outlineChipText}>
+                {refreshingPair ? '刷新中…' : '刷新配对码'}
+              </Text>
             </Pressable>
             <Pressable
               onPress={() => setShowHwGuide((v) => !v)}

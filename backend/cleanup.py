@@ -9,11 +9,18 @@
 - 也暴露成模块函数, 方便手动触发或写测试
 """
 import logging
+import os
 import threading
 import time
+from pathlib import Path
 
 from db import db
-from constants import UPLOAD_DIR
+from constants import BACKEND_DIR, UPLOAD_DIR
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 
@@ -260,9 +267,52 @@ def maybe_run_curator():
         logger.exception("daily curator run failed")
 
 
+CLEANUP_LOCK_PATH = BACKEND_DIR / "data" / ".cleanup.lock"
+_leader_lock_fp = None
+
+
+def try_acquire_cleanup_leader_lock(lock_path: Path | None = None):
+    """尝试以非阻塞方式获取跨 Gunicorn worker 唯一领导者文件锁.
+
+    获取成功返回保持打开的文件句柄（进程存活期间由 OS 维持排他锁，进程退出自动释放）；
+    已被其他 worker 持有则返回 None。
+    """
+    if fcntl is None:
+        return True
+    target = lock_path or CLEANUP_LOCK_PATH
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fp = open(target, "a+")
+        try:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fp.seek(0)
+                fp.truncate()
+                fp.write(f"{os.getpid()}\n")
+                fp.flush()
+            except OSError:
+                pass
+            return fp
+        except BlockingIOError:
+            fp.close()
+            return None
+        except OSError:
+            fp.close()
+            return None
+    except OSError:
+        return None
+
+
 def _cleanup_loop():
-    """后台 daemon 主循环."""
+    """后台 daemon 主循环（多 worker 下仅 leader 进程执行，leader 退出后其他 worker 自动接管）."""
+    global _leader_lock_fp
     while True:
+        if _leader_lock_fp is None:
+            _leader_lock_fp = try_acquire_cleanup_leader_lock()
+            if _leader_lock_fp is None:
+                time.sleep(60)
+                continue
+            logger.info("cleanup daemon elected leader pid=%d", os.getpid())
         try:
             cleanup_old_upload_files()
             cleanup_old_journal_media()

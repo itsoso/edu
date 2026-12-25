@@ -213,28 +213,44 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
     let cancelled = false
     let inFlight = false
     let failCount = 0
+    let emptyTicks = 0
     let timerId: ReturnType<typeof setTimeout> | null = null
 
     const tick = async () => {
       if (cancelled) return
-      let nextDelayMs = 500
+      let nextDelayMs = emptyTicks >= 16 ? 2000 : 500
       if (!inFlight && appActiveRef.current) {
         inFlight = true
         try {
           const meta = await api.getDeskLiveFrameMeta(sessionId)
           if (cancelled) return
           failCount = 0
-          setLiveError(null)
           if (meta?.ended || meta?.paused) {
             setLiveReady(false)
+            setLiveError(null)
             return
           }
           if (meta?.has_live_frame && meta.live_revision > latestRevRef.current) {
+            emptyTicks = 0
+            setLiveError(null)
             latestRevRef.current = meta.live_revision
             const backSlot: 0 | 1 = frontSlotRef.current === 0 ? 1 : 0
             setSlots((prev) =>
               backSlot === 0 ? [meta.live_revision, prev[1]] : [prev[0], meta.live_revision]
             )
+            nextDelayMs = 500
+          } else if (meta?.has_live_frame) {
+            emptyTicks = 0
+            setLiveError(null)
+            nextDelayMs = 500
+          } else {
+            emptyTicks += 1
+            if (emptyTicks >= 16) {
+              nextDelayMs = 2000
+              setLiveError('等待灯杆摄像头画面推流…可点「🔭 看一眼取景」或检查摄像头端提示')
+            } else {
+              setLiveError(null)
+            }
           }
         } catch (err: any) {
           if (cancelled) return

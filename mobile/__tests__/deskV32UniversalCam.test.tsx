@@ -704,4 +704,95 @@ describe('Build 32 双角色持久化、实时画面窗与硬件摄像头桥接�
     expect(findByText(tree.root, '初二·配方法').length).toBeGreaterThan(0)
     act(() => tree.unmount())
   })
+
+  it('Build 43: DeskCameraPairingPanel 支持 openingSession/refreshingPair 按钮防连点禁用', () => {
+    const onOpen = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskCameraPairingPanel
+          isTablet={false}
+          session={null}
+          config={null}
+          pairUrl=""
+          trustedCameras={[]}
+          remoteShutterBusy={false}
+          openingSession
+          onOpenSession={onOpen}
+          onCapturePreview={jest.fn()}
+          onUpdateCameraSettings={jest.fn()}
+          onRefreshPairCode={jest.fn()}
+          onRevokeTrustedCamera={jest.fn()}
+        />
+      )
+    })
+    const openBtn = findPressableWithText(tree.root, '正在生成配对码')
+    expect(openBtn.props.disabled).toBe(true)
+    act(() => tree.unmount())
+
+    const sess = makeSession({ camera_connected: false, pair_code: 'AB12CD' })
+    act(() => {
+      tree = renderer.create(
+        <DeskCameraPairingPanel
+          isTablet={false}
+          session={sess}
+          config={null}
+          pairUrl="https://edu.executor.life/desk?code=AB12CD"
+          trustedCameras={[]}
+          remoteShutterBusy={false}
+          refreshingPair
+          onOpenSession={onOpen}
+          onCapturePreview={jest.fn()}
+          onUpdateCameraSettings={jest.fn()}
+          onRefreshPairCode={jest.fn()}
+          onRevokeTrustedCamera={jest.fn()}
+        />
+      )
+    })
+    const refreshBtn = findPressableWithText(tree.root, '刷新中')
+    expect(refreshBtn.props.disabled).toBe(true)
+    act(() => tree.unmount())
+  })
+
+  it('Build 43: DeskLiveCameraView 长时间无实时帧时降频并提示排查指引', async () => {
+    jest.useFakeTimers()
+    try {
+      jest.spyOn(api, 'getDeskLiveFrameMeta').mockResolvedValue({
+        has_live_frame: false,
+        live_revision: 0,
+        live_view: true,
+        camera_connected: true,
+        paused: false,
+        ended: false,
+      })
+      let tree!: renderer.ReactTestRenderer
+      await act(async () => {
+        tree = renderer.create(
+          <DeskLiveCameraView
+            sessionId="s_stall_43"
+            authToken="tok"
+            cameraConnected
+            paused={false}
+            cameraSettings={{ zoom: 1, rotation: 0, dim_screen: false, exposure: 'standard', live_view: true }}
+            onToggleLiveView={jest.fn()}
+            onUpdateCameraSettings={jest.fn()}
+          />
+        )
+        await Promise.resolve()
+      })
+
+      for (let i = 0; i < 16; i += 1) {
+        await act(async () => {
+          jest.advanceTimersByTime(500)
+          await Promise.resolve()
+          await Promise.resolve()
+        })
+      }
+
+      expect(findByText(tree.root, '等待灯杆摄像头画面推流').length).toBeGreaterThan(0)
+      act(() => tree.unmount())
+    } finally {
+      jest.useRealTimers()
+    }
+  })
 })

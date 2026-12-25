@@ -93,19 +93,15 @@ def create_app() -> Flask:
                                 'auth.register', 'auth.token_register', 'auth.delete_me',
                                 'desk.pair_camera'}:
             return None
-        # Ephemeral desk camera token is only accepted on the 5 camera upload/observe/bind endpoints.
+        # Ephemeral desk camera token is only accepted on registered camera write endpoints.
         cam_token = request.headers.get('X-Desk-Camera-Token', '').strip()
-        if cam_token and request.endpoint in {
-            'desk.upload_clean_frame',
-            'desk.upload_draft_frame',
-            'desk.upload_preview_frame',
-            'desk.post_observation',
-            'desk.bind_trusted_camera',
-        }:
-            from desk_store import desk_store
-            sid = (request.view_args or {}).get('session_id', '')
-            if sid and desk_store.verify_camera_token(sid, cam_token) is not None:
-                return None
+        if cam_token:
+            from routes.desk import DESK_CAMERA_TOKEN_WRITE_ENDPOINTS
+            if request.endpoint in DESK_CAMERA_TOKEN_WRITE_ENDPOINTS:
+                from desk_store import desk_store
+                sid = (request.view_args or {}).get('session_id', '')
+                if sid and desk_store.verify_camera_token(sid, cam_token) is not None:
+                    return None
         # Trusted overhead lamp camera device token is only accepted on auto-connect.
         dev_token = request.headers.get('X-Desk-Device-Token', '').strip()
         if dev_token and request.endpoint == 'desk.auto_connect_camera':

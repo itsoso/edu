@@ -830,3 +830,23 @@ def test_v42_prompts_have_latex_guidance_and_valid_format_placeholders():
         draft_json="{}",
     )
     assert "$\\ce{...}$" in verify
+
+
+def test_cleanup_leader_lock_is_mutually_exclusive(tmp_path):
+    """Build 43: cleanup 多 worker 进程领导者锁互斥，防止 5 worker 并发跑 profile_builder 冲突."""
+    from cleanup import try_acquire_cleanup_leader_lock
+
+    lock_file = tmp_path / ".cleanup.lock"
+    first = try_acquire_cleanup_leader_lock(lock_file)
+    assert first is not None and first is not True
+    try:
+        second = try_acquire_cleanup_leader_lock(lock_file)
+        assert second is None
+    finally:
+        first.close()
+
+    # 释放后新 worker 可立即接管
+    third = try_acquire_cleanup_leader_lock(lock_file)
+    assert third is not None
+    if hasattr(third, "close"):
+        third.close()

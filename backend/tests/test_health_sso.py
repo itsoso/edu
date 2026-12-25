@@ -197,3 +197,121 @@ def test_sso_app_does_not_allow_cross_origin_credentials(configured):
     app = create_app()
     response = app.test_client().get('/api/auth/provider',base_url=EDU,headers={'Origin':'https://sibling.example.test'})
     assert 'Access-Control-Allow-Origin' not in response.headers
+
+
+def test_sso_allows_all_desk_camera_write_endpoints_with_valid_camera_token_and_rejects_invalid(configured, monkeypatch):
+    """回归保护: 生产 SSO 模式下所有相机写端点 (live-frame / camera-telemetry / sheet-frame 等) 均须允许合法 X-Desk-Camera-Token，同时对伪造令牌严格 403."""
+    import inspect
+    from io import BytesIO
+    from PIL import Image
+    import routes.desk as desk_routes
+
+    monkeypatch.setattr(desk_routes, '_run_t0_presolve_bg', lambda *a, **k: None)
+    monkeypatch.setattr(desk_routes, '_run_draft_analyze_bg', lambda *a, **k: None)
+
+    client, _ = configured
+    assert complete(client, ticket(begin(client))).status_code == 303
+
+    # 1. 反射校验: desk blueprint 下所有使用 _resolve_camera_or_student_session 的写端点都必须登记在白名单中
+    app = client.application
+    discovered_cam_write_endpoints = set()
+    for rule in app.url_map.iter_rules():
+        if not rule.endpoint.startswith('desk.'):
+            continue
+        if not (rule.methods & {'POST', 'PUT', 'PATCH', 'DELETE'}):
+            continue
+        fn = app.view_functions.get(rule.endpoint)
+        if fn and '_resolve_camera_or_student_session' in inspect.getsource(fn):
+            discovered_cam_write_endpoints.add(rule.endpoint)
+    assert discovered_cam_write_endpoints == set(desk_routes.DESK_CAMERA_TOKEN_WRITE_ENDPOINTS)
+
+    # 2. 实际开会话并配对相机
+    s_resp = client.post(
+        '/api/desk/sessions',
+        json={'experiment_mode': 'B_vision'},
+        base_url=EDU,
+        headers={'Origin': EDU},
+    )
+    assert s_resp.status_code == 201
+    sess = s_resp.get_json()
+    sid = sess['session_id']
+    pair_resp = client.post('/api/desk/pair', json={'code': sess['pair_code']}, base_url=EDU)
+    assert pair_resp.status_code == 200
+    cam_token = pair_resp.get_json()['camera_token']
+
+    buf = BytesIO()
+    Image.new('RGB', (64, 64), color=(240, 240, 240)).save(buf, format='JPEG')
+    jpg = buf.getvalue()
+
+    # 3. 合法 X-Desk-Camera-Token 且无 Origin 时，所有新增/既有相机写端点均不得返回 403
+    cam_client = app.test_client()
+    cam_headers = {'X-Desk-Camera-Token': cam_token}
+    assert cam_client.post(
+        f'/api/desk/sessions/{sid}/live-frame',
+        data={'file': (BytesIO(jpg), 'live.jpg')},
+        content_type='multipart/form-data',
+        base_url=EDU,
+        headers=cam_headers,
+    ).status_code == 200
+    assert cam_client.post(
+        f'/api/desk/sessions/{sid}/camera-telemetry',
+        json={'battery_pct': 88, 'charging': True, 'thermal': 'nominal'},
+        base_url=EDU,
+        headers=cam_headers,
+    ).status_code == 200
+    assert cam_client.post(
+        f'/api/desk/sessions/{sid}/sheet-frame',
+        data={'file': (BytesIO(jpg), 'sheet.jpg')},
+        content_type='multipart/form-data',
+        base_url=EDU,
+        headers=cam_headers,
+    ).status_code == 200
+    assert cam_client.post(
+        f'/api/desk/sessions/{sid}/preview-frame',
+        data={'file': (BytesIO(jpg), 'preview.jpg')},
+        content_type='multipart/form-data',
+        base_url=EDU,
+        headers=cam_headers,
+    ).status_code == 200
+    assert cam_client.post(
+        f'/api/desk/sessions/{sid}/clean-frame',
+        data={'file': (BytesIO(jpg), 'clean.jpg')},
+        content_type='multipart/form-data',
+        base_url=EDU,
+        headers=cam_headers,
+    ).status_code == 202
+    assert cam_client.post(
+        f'/api/desk/sessions/{sid}/draft-frame',
+        data={'file': (BytesIO(jpg), 'draft.jpg')},
+        content_type='multipart/form-data',
+        base_url=EDU,
+        headers=cam_headers,
+    ).status_code == 200
+    assert cam_client.post(
+        f'/api/desk/sessions/{sid}/observe',
+        json={'event': 'visible'},
+        base_url=EDU,
+        headers=cam_headers,
+    ).status_code == 200
+    assert cam_client.post(
+        f'/api/desk/sessions/{sid}/camera/bind',
+        json={'device_name': '测试机位', 'client_type': 'ios-app'},
+        base_url=EDU,
+        headers=cam_headers,
+    ).status_code == 201
+
+    # 4. 伪造或缺失相机令牌且无 Origin 时，依然 fail-closed 返回 403
+    for bad_headers in ({}, {'X-Desk-Camera-Token': 'forged-token'}):
+        assert cam_client.post(
+            f'/api/desk/sessions/{sid}/live-frame',
+            data={'file': (BytesIO(jpg), 'live.jpg')},
+            content_type='multipart/form-data',
+            base_url=EDU,
+            headers=bad_headers,
+        ).status_code == 403
+        assert cam_client.post(
+            f'/api/desk/sessions/{sid}/camera-telemetry',
+            json={'battery_pct': 50},
+            base_url=EDU,
+            headers=bad_headers,
+        ).status_code == 403

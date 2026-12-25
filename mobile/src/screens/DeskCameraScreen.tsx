@@ -406,16 +406,16 @@ export default function DeskCameraScreen({ navigation }: any) {
       if (deskCameraNative.supportsFileCapture()) {
         const captured = await deskCameraNative.captureStillFile({
           deskew: true,
-          maxEdge: 1600,
-          quality: 0.84,
+          maxEdge: 1440,
+          quality: 0.78,
         })
         tempUri = captured.uri
         res = await api.uploadDeskCleanFrameFile(info.sessionId, captured.uri, info.cameraToken)
       } else {
         const b64 = await deskCameraNative.captureStillJpeg({
           deskew: true,
-          maxEdge: 1600,
-          quality: 0.84,
+          maxEdge: 1440,
+          quality: 0.78,
         })
         res = await api.uploadDeskCleanFrame(info.sessionId, b64, info.cameraToken)
       }
@@ -451,8 +451,8 @@ export default function DeskCameraScreen({ navigation }: any) {
         if (deskCameraNative.supportsFileCapture()) {
           const captured = await deskCameraNative.captureStillFile({
             deskew: true,
-            maxEdge: 1280,
-            quality: 0.78,
+            maxEdge: 1200,
+            quality: 0.74,
           })
           tempUri = captured.uri
           await api.uploadDeskDraftFrameFile(
@@ -464,8 +464,8 @@ export default function DeskCameraScreen({ navigation }: any) {
         } else {
           const b64 = await deskCameraNative.captureStillJpeg({
             deskew: true,
-            maxEdge: 1280,
-            quality: 0.78,
+            maxEdge: 1200,
+            quality: 0.74,
           })
           await api.uploadDeskDraftFrame(info.sessionId, b64, hasNewStroke, info.cameraToken)
         }
@@ -844,6 +844,7 @@ export default function DeskCameraScreen({ navigation }: any) {
     }
     if (!deskCameraNative.isSupported) return
     let cancelled = false
+    let consecForbidden = 0
     let timerId: ReturnType<typeof setTimeout> | null = null
     const useZeroShutter = deskCameraNative.supportsLiveFrameGrab()
 
@@ -907,6 +908,7 @@ export default function DeskCameraScreen({ navigation }: any) {
             }
           }
           const rttMs = Date.now() - startedAt
+          consecForbidden = 0
           if (!cancelled && mountedRef.current) {
             setLastLiveRttMs(rttMs)
           }
@@ -916,6 +918,17 @@ export default function DeskCameraScreen({ navigation }: any) {
             cancelled = true
             stopAndEndSession('伴学会话已结束，摄像头已自动关闭')
             return
+          }
+          if (err?.status === 403 && !cancelled) {
+            consecForbidden += 1
+            if (consecForbidden >= 3) {
+              cancelled = true
+              if (mountedRef.current) {
+                setError('实时画面推流权限受限 (403)，请重新配对或稍后重试')
+                setStatusText('实时画面推流受阻 (403)，请重新配对')
+              }
+              return
+            }
           }
           nextDelayMs = Math.min(4000, baseIntervalMs * 2)
         } finally {

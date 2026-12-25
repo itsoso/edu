@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react'
 import { StyleProp, StyleSheet, Text, TextStyle, View } from 'react-native'
 import { WebView } from 'react-native-webview'
+import { API_BASE_URL } from '../lib/config'
 import { colors } from '../lib/theme'
 import { buildMathHtml, formatSimpleNativeMath, splitMathSegments } from './mathHtml'
 
@@ -46,6 +47,7 @@ const MathText = React.memo(
                 fontWeight,
                 lineHeight,
               }),
+              baseUrl: API_BASE_URL,
             }
           : null,
       [needsWebView, text, fontSize, color, markdown, textAlign, fontWeight, lineHeight],

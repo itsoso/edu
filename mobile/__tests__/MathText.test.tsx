@@ -59,7 +59,9 @@ it('uses WebView KaTeX for complex LaTeX, display math, and chemistry reaction a
         style={[{ fontSize: 16 }, { textAlign: 'center', fontWeight: '700' }]}
       />
     )
-    const html = tree.root.findByType(WebView).props.source.html as string
+    const src = tree.root.findByType(WebView).props.source
+    const html = src.html as string
+    expect(src.baseUrl).toBeTruthy()
     expect(html).toContain('text-align: center;')
     expect(html).toContain('font-weight: 700;')
     act(() => tree.unmount())

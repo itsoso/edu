@@ -266,6 +266,10 @@ export default function DeskScreen({ navigation, route }: any) {
   })
   const experimentModeRef = useRef<'A_timer' | 'B_vision'>('B_vision')
   experimentModeRef.current = experimentMode
+  const [openingSession, setOpeningSession] = useState(false)
+  const openingSessionRef = useRef(false)
+  const [refreshingPair, setRefreshingPair] = useState(false)
+  const refreshingPairRef = useRef(false)
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const inviteAutoHideRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -648,6 +652,7 @@ export default function DeskScreen({ navigation, route }: any) {
           showClockRef.current ? null : lastPollEtagRef.current
         )
         if (cancelled) return
+        if (sessionRef.current && sessionRef.current.session_id !== sid) return
         pollFailCountRef.current = 0
         setNetDegraded((prev) => (prev ? false : prev))
         if (res.notModified) {
@@ -656,6 +661,7 @@ export default function DeskScreen({ navigation, route }: any) {
         lastPollEtagRef.current = res.etag
         const next = res.data
         if (optimisticInFlightRef.current > 0) return
+        if (sessionRef.current && sessionRef.current.session_id !== sid) return
         confirmedSettingsRef.current = next.camera_settings ?? confirmedSettingsRef.current
         confirmedPausedRef.current = next.paused
         latestElapsedSecRef.current = next.problem?.elapsed_sec ?? 0
@@ -1002,6 +1008,9 @@ export default function DeskScreen({ navigation, route }: any) {
   }, [])
 
   const handleOpenSession = useCallback(async () => {
+    if (openingSessionRef.current) return
+    openingSessionRef.current = true
+    setOpeningSession(true)
     setError(null)
     try {
       const st = await api.createDeskSession({
@@ -1011,6 +1020,7 @@ export default function DeskScreen({ navigation, route }: any) {
         slip_sentinel_enabled: pacingPrefsRef.current.slipSentinelEnabled,
         default_subject: pacingPrefsRef.current.defaultSubject,
       })
+      sessionRef.current = st
       setSession(st)
       latestElapsedSecRef.current = st.problem?.elapsed_sec ?? 0
       latestCameraAgeRef.current = st.camera_last_seen_age_sec ?? 0
@@ -1021,6 +1031,9 @@ export default function DeskScreen({ navigation, route }: any) {
       setShowCorrection(false)
     } catch (e: any) {
       setError(e?.message || '无法开启伴学会话')
+    } finally {
+      openingSessionRef.current = false
+      setOpeningSession(false)
     }
   }, [])
 
@@ -1790,10 +1803,23 @@ export default function DeskScreen({ navigation, route }: any) {
 
   const handleRefreshPairCode = useCallback(() => {
     const sid = sessionRef.current?.session_id
-    if (!sid) return
-    void api.refreshDeskPairCode(sid).then(setSession).catch((e: any) => {
-      setError(e?.message || '刷新配对码失败')
-    })
+    if (!sid || refreshingPairRef.current) return
+    refreshingPairRef.current = true
+    setRefreshingPair(true)
+    void api
+      .refreshDeskPairCode(sid)
+      .then((next) => {
+        if (sessionRef.current?.session_id === sid) {
+          setSession(next)
+        }
+      })
+      .catch((e: any) => {
+        setError(e?.message || '刷新配对码失败')
+      })
+      .finally(() => {
+        refreshingPairRef.current = false
+        setRefreshingPair(false)
+      })
   }, [])
 
   const handleCapturePreviewFromPanel = useCallback(() => {
@@ -2788,6 +2814,8 @@ export default function DeskScreen({ navigation, route }: any) {
                 previewImgSource={previewImgSource}
                 trustedCameras={trustedCameras}
                 remoteShutterBusy={remoteShutterBusy}
+                openingSession={openingSession}
+                refreshingPair={refreshingPair}
                 onOpenSession={handleOpenSessionVoid}
                 onCapturePreview={handleCapturePreviewFromPanel}
                 onUpdateCameraSettings={handleUpdateCameraSettingsVoid}
