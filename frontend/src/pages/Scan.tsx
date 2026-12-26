@@ -4,6 +4,7 @@ import { compressImage, stitchImagesVertical, formatBytes } from '../utils/compr
 import { usePolling } from '../hooks/usePolling'
 import { useToast } from '../components/Toast'
 import EmptyState from '../components/EmptyState'
+import MathText from '../components/MathText'
 
 export default function Scan() {
   const toast = useToast()
@@ -377,7 +378,13 @@ function MistakeCard({
       onClick={onToggle}
     >
       <div className="flex items-start gap-2">
-        <input type="checkbox" checked={checked} onChange={onToggle} className="mt-1" />
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={onToggle}
+          onClick={(e) => e.stopPropagation()}
+          className="mt-1"
+        />
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap text-xs">
             <span className="font-semibold">{m.question_number || '题'}</span>
@@ -391,13 +398,15 @@ function MistakeCard({
               <span className="text-slate-400 ml-auto">置信度 {(m.confidence * 100).toFixed(0)}%</span>
             )}
           </div>
-          <div className="mt-1">{m.question_text}</div>
+          {m.question_text && (
+            <div className="mt-1 whitespace-pre-wrap"><MathText text={m.question_text} /></div>
+          )}
           <div className="mt-1 text-xs space-y-0.5 text-slate-600">
             {m.wrong_answer && (
-              <div>错: <span className="text-red-500">{m.wrong_answer}</span></div>
+              <div>错: <span className="text-red-500"><MathText text={m.wrong_answer} /></span></div>
             )}
             {m.correct_answer && (
-              <div>对: <span className="text-green-600">{m.correct_answer}</span></div>
+              <div>对: <span className="text-green-600"><MathText text={m.correct_answer} /></span></div>
             )}
           </div>
         </div>
@@ -412,14 +421,14 @@ function AnalysisView({ a }: { a: any }) {
       {a.estimated_score && <div>估分: <b>{a.estimated_score}</b></div>}
       {a.priority_focus && (
         <div>
-          <b>最该专攻:</b> {a.priority_focus}
+          <b>最该专攻:</b> <MathText text={a.priority_focus} />
         </div>
       )}
       {a.strengths?.length > 0 && (
         <div>
           <b>亮点:</b>
           <ul className="list-disc pl-5 text-slate-700 mt-1">
-            {a.strengths.map((s: string, i: number) => <li key={i}>{s}</li>)}
+            {a.strengths.map((s: string, i: number) => <li key={i}><MathText text={s} /></li>)}
           </ul>
         </div>
       )}
@@ -427,7 +436,7 @@ function AnalysisView({ a }: { a: any }) {
         <div>
           <b>薄弱点:</b>
           <ul className="list-disc pl-5 text-slate-700 mt-1">
-            {a.weaknesses.map((s: string, i: number) => <li key={i}>{s}</li>)}
+            {a.weaknesses.map((s: string, i: number) => <li key={i}><MathText text={s} /></li>)}
           </ul>
         </div>
       )}
@@ -435,14 +444,14 @@ function AnalysisView({ a }: { a: any }) {
         <div>
           <b>需要补的知识点:</b>
           <ul className="list-disc pl-5 text-slate-700 mt-1">
-            {a.knowledge_gaps.map((s: string, i: number) => <li key={i}>{s}</li>)}
+            {a.knowledge_gaps.map((s: string, i: number) => <li key={i}><MathText text={s} /></li>)}
           </ul>
         </div>
       )}
       {a.advice && (
         <div>
           <b>建议:</b>
-          <p className="text-slate-700 mt-1 leading-relaxed">{a.advice}</p>
+          <p className="text-slate-700 mt-1 leading-relaxed whitespace-pre-wrap"><MathText text={a.advice} /></p>
         </div>
       )}
     </div>

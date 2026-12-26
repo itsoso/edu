@@ -661,7 +661,7 @@ function ItemCard({
           item.is_correct ? 'bg-green-50 border border-green-200' : 'bg-amber-50 border border-amber-200'
         }`}>
           <div className="font-medium mb-1">点评</div>
-          <div className="text-slate-700">{item.feedback}</div>
+          <div className="text-slate-700 whitespace-pre-wrap"><MathText text={item.feedback} /></div>
         </div>
       )}
 
@@ -675,7 +675,7 @@ function ItemCard({
           </div>
           {item.expected_answer && (
             <div className="mt-1 text-xs text-slate-600">
-              标准答案: <span className="font-mono">{item.expected_answer}</span>
+              标准答案: <MathText text={item.expected_answer} />
             </div>
           )}
         </details>

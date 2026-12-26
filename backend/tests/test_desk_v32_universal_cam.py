@@ -850,3 +850,34 @@ def test_cleanup_leader_lock_is_mutually_exclusive(tmp_path):
     assert third is not None
     if hasattr(third, "close"):
         third.close()
+
+
+def test_live_frame_supports_etag_and_304_not_modified(client, helpers):
+    """live-frame 返回 ETag 且支持 If-None-Match 304，未更新帧零字节重传."""
+    helpers.register_student(client, username="etag_kid")
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    cam_token = client.post("/api/desk/pair", json={"code": sess["pair_code"]}).get_json()["camera_token"]
+
+    jpg = _make_jpeg((230, 230, 230), size=(320, 240))
+    up = client.post(
+        f"/api/desk/sessions/{sid}/live-frame",
+        data=jpg,
+        content_type="image/jpeg",
+        headers={"X-Desk-Camera-Token": cam_token},
+    )
+    assert up.status_code == 200
+    rev = up.get_json()["live_revision"]
+
+    first = client.get(f"/api/desk/sessions/{sid}/live-frame")
+    assert first.status_code == 200
+    assert first.headers.get("ETag") == f'"live-{rev}"'
+    assert first.headers.get("X-Desk-Live-Revision") == str(rev)
+
+    cached = client.get(
+        f"/api/desk/sessions/{sid}/live-frame",
+        headers={"If-None-Match": f'"live-{rev}"'},
+    )
+    assert cached.status_code == 304
+    assert cached.data == b""
+    assert cached.headers.get("ETag") == f'"live-{rev}"'

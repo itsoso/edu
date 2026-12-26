@@ -688,7 +688,15 @@ def get_live_frame(session_id: str):
     rev, raw, _live_on = desk_store.get_live_frame_with_revision(session_id, g.owner_id)
     if not raw:
         return jsonify({"error": "no_live_frame"}), 404
-    return _jpeg_frame_response(raw, extra_headers={"X-Desk-Live-Revision": str(rev)})
+    etag = f'"live-{rev}"'
+    inm = (request.headers.get("If-None-Match") or "").strip()
+    if inm == etag or inm == f"W/{etag}":
+        resp = Response(status=304)
+        resp.headers["Cache-Control"] = "private, no-store"
+        resp.headers["ETag"] = etag
+        resp.headers["X-Desk-Live-Revision"] = str(rev)
+        return resp
+    return _jpeg_frame_response(raw, extra_headers={"ETag": etag, "X-Desk-Live-Revision": str(rev)})
 
 
 @bp.get("/api/desk/sessions/<session_id>/live-stream")

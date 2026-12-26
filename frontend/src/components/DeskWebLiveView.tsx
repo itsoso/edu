@@ -240,8 +240,16 @@ export default function DeskWebLiveView({
           }
         } catch (err: any) {
           if (cancelled) return
+          const status = Number(err?.status || 0)
           const msg = String(err?.message || '')
-          if (msg.includes('401') || msg.includes('403') || msg.includes('404')) {
+          if (
+            status === 401 ||
+            status === 403 ||
+            status === 404 ||
+            msg.includes('401') ||
+            msg.includes('403') ||
+            msg.includes('404')
+          ) {
             setLiveReady(false)
             setLiveError('会话已结束或权限失效')
             stopPolling = true
