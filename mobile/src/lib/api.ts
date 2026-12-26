@@ -54,6 +54,42 @@ export class ApiError extends Error {
   }
 }
 
+type UnauthorizedListener = () => void
+const unauthorizedListeners = new Set<UnauthorizedListener>()
+
+export function onUnauthorized(listener: UnauthorizedListener): () => void {
+  unauthorizedListeners.add(listener)
+  return () => {
+    unauthorizedListeners.delete(listener)
+  }
+}
+
+function hasCameraHeader(headers?: Record<string, string>): boolean {
+  if (!headers) return false
+  return Object.keys(headers).some((k) => {
+    const lower = k.toLowerCase()
+    return lower === 'x-desk-camera-token' || lower === 'x-desk-device-token'
+  })
+}
+
+function maybeNotifyUnauthorized(
+  status: number,
+  path: string,
+  headers?: Record<string, string>,
+  skipAuth?: boolean
+): void {
+  if (status !== 401 || skipAuth) return
+  if (path.startsWith('/api/auth/') || path.startsWith('/auth/')) return
+  if (hasCameraHeader(headers)) return
+  for (const listener of unauthorizedListeners) {
+    try {
+      listener()
+    } catch {
+      /* ignore listener errors */
+    }
+  }
+}
+
 /**
  * 手写 query string — RN 的 URLSearchParams polyfill 没实现 .set(),
  * 用 native URL 会报 "URL.searchParams.set is not implemented".
@@ -163,6 +199,7 @@ async function request<T>(
     effectiveRetries
   )
   if (!res.ok) {
+    maybeNotifyUnauthorized(res.status, path, headers, opts.skipAuth)
     // RN 的 fetch 不允许 body 被读两次, 先 text() 再尝试解析 JSON.
     let text = ''
     try {
@@ -222,6 +259,7 @@ async function requestConditional<T>(
     return { notModified: true, etag: nextEtag }
   }
   if (!res.ok) {
+    maybeNotifyUnauthorized(res.status, path, headers, opts.skipAuth)
     let text = ''
     try {
       text = await res.text()
@@ -272,6 +310,7 @@ async function requestForm<T>(
     buildBody
   )
   if (!res.ok) {
+    maybeNotifyUnauthorized(res.status, path, headers, opts.skipAuth)
     let text = ''
     try {
       text = await res.text()
@@ -578,6 +617,12 @@ export type DailyTip = {
 // -------- API --------
 export const api = {
   // Auth
+  authProvider: () =>
+    request<{ provider: 'local' | 'health' }>('/api/auth/provider', {
+      skipAuth: true,
+      timeoutMs: 5000,
+      retries: 0,
+    }),
   tokenLogin: async (username: string, password: string) => {
     const data = await request<{ user: User; token: string }>(
       '/api/auth/token-login',
@@ -704,7 +749,10 @@ export const api = {
     const headers: Record<string, string> = {}
     if (token) headers['Authorization'] = `Bearer ${token}`
     const res = await fetch(`${API_BASE_URL}/api/mistakes${qs}`, { headers })
-    if (!res.ok) throw new ApiError(res.status, await res.text())
+    if (!res.ok) {
+      maybeNotifyUnauthorized(res.status, '/api/mistakes', headers, false)
+      throw new ApiError(res.status, await res.text())
+    }
     const items: Mistake[] = await res.json()
     const total = parseInt(res.headers.get('X-Total-Count') || '0', 10)
     return { items, total }
@@ -831,7 +879,10 @@ export const api = {
     const headers: Record<string, string> = {}
     if (token) headers['Authorization'] = `Bearer ${token}`
     const res = await fetch(`${API_BASE_URL}/api/essays${qs}`, { headers })
-    if (!res.ok) throw new ApiError(res.status, await res.text())
+    if (!res.ok) {
+      maybeNotifyUnauthorized(res.status, '/api/essays', headers, false)
+      throw new ApiError(res.status, await res.text())
+    }
     const items: Essay[] = await res.json()
     const total = parseInt(res.headers.get('X-Total-Count') || '0', 10)
     return { items, total }

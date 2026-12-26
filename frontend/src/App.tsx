@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
 import { NavLink, Route, Routes, Navigate, useLocation } from 'react-router-dom'
 import clsx from 'clsx'
 import { useAuth } from './auth'
+import { sanitizeNextPath } from './healthAuth'
 import { useIsDesktop } from './hooks/useMediaQuery'
 import { useInstallPrompt } from './hooks/useInstallPrompt'
 import signals from './lib/signals'
@@ -126,15 +127,22 @@ export default function App() {
 }
 
 function Protected({ children }: { children: JSX.Element }) {
-  const { user } = useAuth()
+  const { user, sessionExpired } = useAuth()
   const location = useLocation()
-  if (!user) return <Navigate to="/login" replace state={{ from: location }} />
+  if (!user) return <Navigate to="/login" replace state={{ from: location, sessionExpired }} />
   return children
 }
 
 function PublicOnly({ children }: { children: JSX.Element }) {
   const { user } = useAuth()
-  if (user) return <Navigate to="/" replace />
+  const location = useLocation()
+  if (user) {
+    const state = location.state as { from?: { pathname?: string; search?: string } } | null
+    const target = state?.from?.pathname
+      ? sanitizeNextPath(`${state.from.pathname}${state.from.search || ''}`)
+      : '/'
+    return <Navigate to={target} replace />
+  }
   return children
 }
 

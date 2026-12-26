@@ -11,6 +11,7 @@ import {
   ScrollView,
 } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
+import { api } from '../lib/api'
 import { useAuth } from '../lib/auth'
 import { colors } from '../lib/theme'
 import { useResponsive } from '../lib/responsive'
@@ -25,18 +26,38 @@ import {
 } from '../lib/savedCredentials'
 
 export default function LoginScreen({ navigation, route }: any) {
-  const { login } = useAuth()
+  const { login, sessionExpired = false } = useAuth()
   const { hPadding, maxContent } = useResponsive()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [rememberCredentials, setRememberCredentials] = useState(true)
   const [hasSavedCredentials, setHasSavedCredentials] = useState(false)
   const [showPassword, setShowPassword] = useState(false)
+  const [authProvider, setAuthProvider] = useState<'local' | 'health' | null>(null)
   const [busy, setBusy] = useState(false)
   const [savedRole, setSavedRole] = useState<'observatory' | 'camera' | null>(null)
   const userEditedRef = useRef(false)
 
   const skipAutoCam = Boolean(route?.params?.switchRole)
+
+  useEffect(() => {
+    let active = true
+    if (typeof api?.authProvider === 'function') {
+      void api
+        .authProvider()
+        .then((res) => {
+          if (active && (res?.provider === 'health' || res?.provider === 'local')) {
+            setAuthProvider(res.provider)
+          }
+        })
+        .catch(() => {
+          /* 离线/测试环境静默回退默认文案 */
+        })
+    }
+    return () => {
+      active = false
+    }
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -119,6 +140,8 @@ export default function LoginScreen({ navigation, route }: any) {
         friendly = '网络请求失败或超时：请检查系统设置中是否允许 EduMobile 使用无线局域网，或稍后重试'
       } else if (msg.includes('health_login_unavailable')) {
         friendly = '统一登录服务暂时不可用，请稍后重试'
+      } else if (msg.includes('health_sso_not_configured')) {
+        friendly = '统一登录尚未配置完成，请联系管理员'
       } else if (
         msg.includes('health_account_not_linked') ||
         msg.includes('health_account_not_allowed')
@@ -162,8 +185,28 @@ export default function LoginScreen({ navigation, route }: any) {
               </Pressable>
             </View>
 
+            {authProvider === 'health' ? (
+              <View testID="health-sso-badge" style={styles.ssoBadge}>
+                <Text style={styles.ssoBadgeText}>
+                  已接入小气候 (Health) 统一登录 · 直接使用小气候账号密码
+                </Text>
+              </View>
+            ) : null}
+
+            {sessionExpired ? (
+              <View testID="session-expired-banner" style={styles.expiredBanner}>
+                <Text style={styles.expiredBannerText}>
+                  {hasSavedCredentials
+                    ? '登录已满 8 小时过期，账号密码已自动填入，直接点击下方「登录」即可续登。'
+                    : '上次登录已过期，请重新登录以继续使用。'}
+                </Text>
+              </View>
+            ) : null}
+
             <View style={styles.field}>
-              <Text style={styles.label}>用户名</Text>
+              <Text style={styles.label}>
+                {authProvider === 'health' ? '小气候账号' : '用户名'}
+              </Text>
               <TextInput
                 testID="login-username-input"
                 style={styles.input}
@@ -172,7 +215,7 @@ export default function LoginScreen({ navigation, route }: any) {
                   userEditedRef.current = true
                   setUsername(text)
                 }}
-                placeholder="例如 demo"
+                placeholder={authProvider === 'health' ? '手机号 / 邮箱 / 用户名' : '例如 demo'}
                 placeholderTextColor="#94a3b8"
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -258,9 +301,15 @@ export default function LoginScreen({ navigation, route }: any) {
               </Text>
             </Pressable>
 
-            <Pressable onPress={() => navigation.navigate('Register')}>
-              <Text style={styles.secondaryLink}>还没有账号? 去注册 →</Text>
-            </Pressable>
+            {authProvider === 'health' ? (
+              <Text testID="health-sso-register-hint" style={styles.ssoHintText}>
+                统一登录模式不支持本地注册，请使用已关联的小气候账号登录
+              </Text>
+            ) : (
+              <Pressable onPress={() => navigation.navigate('Register')}>
+                <Text style={styles.secondaryLink}>还没有账号? 去注册 →</Text>
+              </Pressable>
+            )}
 
             <Pressable
               onPress={() => void enterCameraRole()}
@@ -440,6 +489,42 @@ const styles = StyleSheet.create({
     color: colors.brand,
     marginTop: 16,
     fontSize: 14,
+  },
+  ssoBadge: {
+    backgroundColor: '#eef2ff',
+    borderWidth: 1,
+    borderColor: '#c7d2fe',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    marginBottom: 14,
+  },
+  ssoBadgeText: {
+    color: '#3730a3',
+    fontSize: 12,
+    fontWeight: '600',
+    textAlign: 'center',
+  },
+  expiredBanner: {
+    backgroundColor: '#fffbeb',
+    borderWidth: 1,
+    borderColor: '#fde68a',
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    marginBottom: 14,
+  },
+  expiredBannerText: {
+    color: '#92400e',
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  ssoHintText: {
+    textAlign: 'center',
+    color: colors.slate500,
+    marginTop: 14,
+    fontSize: 12,
+    lineHeight: 17,
   },
   deskCamBtn: {
     marginTop: 20,

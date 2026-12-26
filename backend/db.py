@@ -1,4 +1,5 @@
 """SQLite schema + helpers — 多租户版本."""
+import fcntl
 import sqlite3
 from pathlib import Path
 from contextlib import contextmanager
@@ -711,112 +712,97 @@ def _table_exists(conn, table: str) -> bool:
     return cur.fetchone() is not None
 
 
+def _add_column_if_missing(conn, table: str, col: str, ddl: str) -> bool:
+    """并发安全的幂等加列：多 Gunicorn worker 同时启动时忽略 duplicate column 竞态."""
+    if _column_exists(conn, table, col):
+        return False
+    try:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+        return True
+    except sqlite3.OperationalError as exc:
+        if "duplicate column name" in str(exc).lower():
+            return False
+        raise
+
+
 def _run_migrations(conn):
-    """轻量 migration: 给已有表加新列. PRAGMA table_info 检查过后再 ALTER, 幂等."""
+    """轻量 migration: 给已有表加新列. PRAGMA table_info + flock + duplicate 防护, 幂等."""
     # P2 agent fields
-    if not _column_exists(conn, "profile_settings", "agent_enabled"):
-        try:
-            conn.execute("ALTER TABLE profile_settings ADD COLUMN agent_enabled INTEGER DEFAULT 1")
-        except sqlite3.OperationalError:
-            pass
-    if not _column_exists(conn, "profile_settings", "agent_snoozed_until"):
-        try:
-            conn.execute("ALTER TABLE profile_settings ADD COLUMN agent_snoozed_until TEXT")
-        except sqlite3.OperationalError:
-            pass
+    _add_column_if_missing(conn, "profile_settings", "agent_enabled", "INTEGER DEFAULT 1")
+    _add_column_if_missing(conn, "profile_settings", "agent_snoozed_until", "TEXT")
     # practice_sets.status / error_message
-    if not _column_exists(conn, "practice_sets", "status"):
-        conn.execute("ALTER TABLE practice_sets ADD COLUMN status TEXT DEFAULT 'done'")
-    if not _column_exists(conn, "practice_sets", "error_message"):
-        conn.execute("ALTER TABLE practice_sets ADD COLUMN error_message TEXT")
+    _add_column_if_missing(conn, "practice_sets", "status", "TEXT DEFAULT 'done'")
+    _add_column_if_missing(conn, "practice_sets", "error_message", "TEXT")
     # monthly_reports.status / error_message / content_md default
-    if not _column_exists(conn, "monthly_reports", "status"):
-        conn.execute("ALTER TABLE monthly_reports ADD COLUMN status TEXT DEFAULT 'done'")
-    if not _column_exists(conn, "monthly_reports", "error_message"):
-        conn.execute("ALTER TABLE monthly_reports ADD COLUMN error_message TEXT")
+    _add_column_if_missing(conn, "monthly_reports", "status", "TEXT DEFAULT 'done'")
+    _add_column_if_missing(conn, "monthly_reports", "error_message", "TEXT")
     # mistakes.solution_steps / image_path
-    if not _column_exists(conn, "mistakes", "solution_steps"):
-        conn.execute("ALTER TABLE mistakes ADD COLUMN solution_steps TEXT")
-    if not _column_exists(conn, "mistakes", "image_path"):
-        conn.execute("ALTER TABLE mistakes ADD COLUMN image_path TEXT")
+    _add_column_if_missing(conn, "mistakes", "solution_steps", "TEXT")
+    _add_column_if_missing(conn, "mistakes", "image_path", "TEXT")
     # exam_uploads: 持久化压缩版本 (thumb) + 体积统计
-    if not _column_exists(conn, "exam_uploads", "thumb_path"):
-        conn.execute("ALTER TABLE exam_uploads ADD COLUMN thumb_path TEXT")
-    if not _column_exists(conn, "exam_uploads", "orig_size"):
-        conn.execute("ALTER TABLE exam_uploads ADD COLUMN orig_size INTEGER")
-    if not _column_exists(conn, "exam_uploads", "thumb_size"):
-        conn.execute("ALTER TABLE exam_uploads ADD COLUMN thumb_size INTEGER")
+    _add_column_if_missing(conn, "exam_uploads", "thumb_path", "TEXT")
+    _add_column_if_missing(conn, "exam_uploads", "orig_size", "INTEGER")
+    _add_column_if_missing(conn, "exam_uploads", "thumb_size", "INTEGER")
     # exam_uploads: 内容哈希 (hex sha256) 用于去重 + LLM 结果复用
-    if not _column_exists(conn, "exam_uploads", "image_hash"):
-        conn.execute("ALTER TABLE exam_uploads ADD COLUMN image_hash TEXT")
+    if _add_column_if_missing(conn, "exam_uploads", "image_hash", "TEXT"):
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_uploads_owner_hash "
             "ON exam_uploads(owner_user_id, image_hash)"
         )
     # exam_uploads: 400px preview (列表/卡片展示用)
-    if not _column_exists(conn, "exam_uploads", "preview_path"):
-        conn.execute("ALTER TABLE exam_uploads ADD COLUMN preview_path TEXT")
+    _add_column_if_missing(conn, "exam_uploads", "preview_path", "TEXT")
     # exam_uploads: updated_at (僵尸任务恢复需要)
     # 注意: SQLite 的 ALTER TABLE ADD COLUMN 不支持 non-constant default,
     # 所以先加 NULL 列, 再回填 created_at 作为初值, 后续写入由应用层填.
-    if not _column_exists(conn, "exam_uploads", "updated_at"):
-        conn.execute("ALTER TABLE exam_uploads ADD COLUMN updated_at TEXT")
+    if _add_column_if_missing(conn, "exam_uploads", "updated_at", "TEXT"):
         conn.execute(
             "UPDATE exam_uploads SET updated_at = created_at WHERE updated_at IS NULL"
         )
     # feynman_sessions: 主动发起的 manual session 携带的 subject/kp/note
     # 让"学生主动讲一个新学到的知识点"也能成为画像 mastery 信号
-    if not _column_exists(conn, "feynman_sessions", "manual_subject"):
-        conn.execute("ALTER TABLE feynman_sessions ADD COLUMN manual_subject TEXT")
-    if not _column_exists(conn, "feynman_sessions", "manual_knowledge_point"):
-        conn.execute("ALTER TABLE feynman_sessions ADD COLUMN manual_knowledge_point TEXT")
-    if not _column_exists(conn, "feynman_sessions", "manual_source_note"):
-        conn.execute("ALTER TABLE feynman_sessions ADD COLUMN manual_source_note TEXT")
+    _add_column_if_missing(conn, "feynman_sessions", "manual_subject", "TEXT")
+    _add_column_if_missing(conn, "feynman_sessions", "manual_knowledge_point", "TEXT")
+    _add_column_if_missing(conn, "feynman_sessions", "manual_source_note", "TEXT")
     # courses: 单次日期覆盖 (临时调课 / 假期补课). NULL=每周重复.
     if _table_exists(conn, "courses"):
-        if not _column_exists(conn, "courses", "specific_date"):
-            conn.execute("ALTER TABLE courses ADD COLUMN specific_date TEXT")
+        _add_column_if_missing(conn, "courses", "specific_date", "TEXT")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_courses_owner_date "
             "ON courses(owner_user_id, specific_date)"
         )
     # essays: 多图作文 (最多 9 张), extra_files 存第 2~N 张相对路径的 JSON 数组
     if _table_exists(conn, "essays"):
-        if not _column_exists(conn, "essays", "extra_files"):
-            conn.execute("ALTER TABLE essays ADD COLUMN extra_files TEXT")
+        _add_column_if_missing(conn, "essays", "extra_files", "TEXT")
     # practice_sets: 自定义标签 (JSON 数组)
     if _table_exists(conn, "practice_sets"):
-        if not _column_exists(conn, "practice_sets", "tags"):
-            conn.execute("ALTER TABLE practice_sets ADD COLUMN tags TEXT")
+        _add_column_if_missing(conn, "practice_sets", "tags", "TEXT")
     # scores: 单科排名. 录入成绩单时结构化保存, 供考试复盘/next-action 使用.
     if _table_exists(conn, "scores"):
-        if not _column_exists(conn, "scores", "subject_rank"):
-            conn.execute("ALTER TABLE scores ADD COLUMN subject_rank INTEGER")
+        _add_column_if_missing(conn, "scores", "subject_rank", "INTEGER")
     # health_sso_pending: 登录后回跳目标路径 (仅允许站内相对路径)
     if _table_exists(conn, "health_sso_pending"):
-        if not _column_exists(conn, "health_sso_pending", "next_path"):
-            conn.execute("ALTER TABLE health_sso_pending ADD COLUMN next_path TEXT NOT NULL DEFAULT '/'")
+        _add_column_if_missing(conn, "health_sso_pending", "next_path", "TEXT NOT NULL DEFAULT '/'")
     # desk_problem_logs: 结构化卡壳原因 + 中考知识图谱前驱溯源与 FIRe 隐式复盘减负列
     if _table_exists(conn, "desk_problem_logs"):
-        if not _column_exists(conn, "desk_problem_logs", "stuck_reason"):
-            conn.execute("ALTER TABLE desk_problem_logs ADD COLUMN stuck_reason TEXT DEFAULT ''")
-        if not _column_exists(conn, "desk_problem_logs", "knowledge_node_id"):
-            conn.execute("ALTER TABLE desk_problem_logs ADD COLUMN knowledge_node_id TEXT DEFAULT ''")
-        if not _column_exists(conn, "desk_problem_logs", "prereq_node_ids"):
-            conn.execute("ALTER TABLE desk_problem_logs ADD COLUMN prereq_node_ids TEXT DEFAULT '[]'")
-        if not _column_exists(conn, "desk_problem_logs", "fire_snoozed_until"):
-            conn.execute("ALTER TABLE desk_problem_logs ADD COLUMN fire_snoozed_until TEXT")
-        if not _column_exists(conn, "desk_problem_logs", "fire_implicit_count"):
-            conn.execute("ALTER TABLE desk_problem_logs ADD COLUMN fire_implicit_count INTEGER DEFAULT 0")
-        if not _column_exists(conn, "desk_problem_logs", "subject"):
-            conn.execute("ALTER TABLE desk_problem_logs ADD COLUMN subject TEXT DEFAULT '数学'")
+        _add_column_if_missing(conn, "desk_problem_logs", "stuck_reason", "TEXT DEFAULT ''")
+        _add_column_if_missing(conn, "desk_problem_logs", "knowledge_node_id", "TEXT DEFAULT ''")
+        _add_column_if_missing(conn, "desk_problem_logs", "prereq_node_ids", "TEXT DEFAULT '[]'")
+        _add_column_if_missing(conn, "desk_problem_logs", "fire_snoozed_until", "TEXT")
+        _add_column_if_missing(conn, "desk_problem_logs", "fire_implicit_count", "INTEGER DEFAULT 0")
+        _add_column_if_missing(conn, "desk_problem_logs", "subject", "TEXT DEFAULT '数学'")
 
 
 def init_db():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with db() as conn:
-        conn.executescript(SCHEMA)
-        _run_migrations(conn)
+    lock_path = DB_PATH.parent / ".init_db.lock"
+    with open(lock_path, "a+") as lock_fp:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        try:
+            with db() as conn:
+                conn.executescript(SCHEMA)
+                _run_migrations(conn)
+        finally:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
 
 
 def row_to_dict(row):

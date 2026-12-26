@@ -14,11 +14,20 @@ import {
 } from '../src/lib/savedCredentials'
 
 const mockLogin = jest.fn()
+const mockAuthState = { sessionExpired: false }
+const mockAuthProvider = jest.fn(async () => ({ provider: 'local' as 'local' | 'health' }))
 
 jest.mock('../src/lib/auth', () => ({
   useAuth: () => ({
     login: mockLogin,
+    sessionExpired: mockAuthState.sessionExpired,
   }),
+}))
+
+jest.mock('../src/lib/api', () => ({
+  api: {
+    authProvider: () => mockAuthProvider(),
+  },
 }))
 
 async function flushPromises() {
@@ -93,6 +102,9 @@ describe('LoginScreen 记住用户名和密码交互', () => {
     jest.spyOn(Alert, 'alert').mockImplementation(() => {})
     mockLogin.mockReset()
     mockLogin.mockImplementation(async () => undefined)
+    mockAuthState.sessionExpired = false
+    mockAuthProvider.mockReset()
+    mockAuthProvider.mockImplementation(async () => ({ provider: 'local' }))
     ;(Keychain.getGenericPassword as unknown as { mockResolvedValue: (v: any) => void }).mockResolvedValue(false)
     ;(Keychain.setGenericPassword as unknown as { mockResolvedValue: (v: any) => void }).mockResolvedValue({
       service: SAVED_CREDENTIALS_SERVICE,
@@ -268,6 +280,34 @@ describe('LoginScreen 记住用户名和密码交互', () => {
     })
     expect(tree.root.findByProps({ testID: 'login-username-input' }).props.value).toBe('')
     expect(tree.root.findByProps({ testID: 'login-password-input' }).props.value).toBe('')
+    act(() => tree.unmount())
+  })
+
+  it('在 Health SSO 模式下展示统一登录标识并隐藏本地注册入口，且会话过期时展示一键续登提示', async () => {
+    mockAuthState.sessionExpired = true
+    mockAuthProvider.mockImplementationOnce(async () => ({ provider: 'health' }))
+    ;(Keychain.getGenericPassword as unknown as { mockResolvedValueOnce: (v: any) => void }).mockResolvedValueOnce({
+      username: 'owner@example.test',
+      password: 'savedPassword9',
+      service: SAVED_CREDENTIALS_SERVICE,
+      storage: 'keychain',
+    })
+
+    let tree!: renderer.ReactTestRenderer
+    await act(async () => {
+      tree = renderer.create(
+        <LoginScreen navigation={makeNav()} route={{ params: { switchRole: true } }} />
+      )
+    })
+    await flushPromises()
+
+    expect(tree.root.findByProps({ testID: 'health-sso-badge' })).toBeTruthy()
+    expect(tree.root.findByProps({ testID: 'health-sso-register-hint' })).toBeTruthy()
+    expect(tree.root.findByProps({ testID: 'session-expired-banner' })).toBeTruthy()
+    expect(tree.root.findByProps({ testID: 'login-username-input' }).props.placeholder).toContain('手机号')
+    expect(
+      tree.root.findAll((n) => n.props?.children === '还没有账号? 去注册 →').length
+    ).toBe(0)
     act(() => tree.unmount())
   })
 })

@@ -6,6 +6,7 @@ const DISALLOWED_NEXT_PREFIXES = ['/api/', '/login', '/register']
 
 const SSO_ERROR_MESSAGES: Record<string, string> = {
   retry: '本次登录确认已过期或重复提交，请重新点击下方按钮完成登录。',
+  expired: '登录已满 8 小时自动退出，请点击下方按钮重新验证，完成后将自动回到原页面。',
   not_linked: '当前 Health 账号尚未关联此学习系统，请在 Health 页面切换已关联账号后重试。',
 }
 
@@ -32,8 +33,10 @@ export function sanitizeNextPath(raw?: string | null): string {
 export function useLoginProvider() {
   const [provider, setProvider] = useState<AuthProviderKind | null>(null)
   const [error, setError] = useState('')
+  const [attempt, setAttempt] = useState(0)
   useEffect(() => {
     const controller = new AbortController()
+    setError('')
     fetch('/api/auth/provider', { credentials: 'include', cache: 'no-store', signal: controller.signal })
       .then(async response => {
         if (!response.ok) throw new Error('登录服务暂时不可用，请刷新重试。')
@@ -45,18 +48,21 @@ export function useLoginProvider() {
         if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '无法获取登录方式。')
       })
     return () => controller.abort()
-  }, [])
-  return { provider, error }
+  }, [attempt])
+  const retry = () => setAttempt((n) => n + 1)
+  return { provider, error, retry }
 }
 
 export function HealthLogin({
   error = '',
   nextPath,
   ssoError = '',
+  onRetry,
 }: {
   error?: string
   nextPath?: string
   ssoError?: string
+  onRetry?: () => void
 }) {
   const [redirecting, setRedirecting] = useState(false)
   const resetTimerRef = useRef<number | null>(null)
@@ -105,9 +111,20 @@ export function HealthLogin({
         )}
 
         {error ? (
-          <p role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700">
-            {error}
-          </p>
+          <div className="space-y-3">
+            <p role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700">
+              {error}
+            </p>
+            {onRetry && (
+              <button
+                type="button"
+                onClick={onRetry}
+                className="w-full rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 transition hover:bg-slate-50"
+              >
+                重新检查登录服务
+              </button>
+            )}
+          </div>
         ) : (
           <div className="space-y-3">
             <a

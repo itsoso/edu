@@ -19,6 +19,7 @@ backend/data/*.db-shm
 backend/data/.secret_key
 backend/data/.env
 backend/data/.cleanup.lock
+backend/data/.init_db.lock
 backend/data/uploads/
 
 # Node

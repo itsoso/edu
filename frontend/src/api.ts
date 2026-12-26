@@ -10,6 +10,46 @@ export class ApiError extends Error {
   }
 }
 
+type UnauthorizedListener = () => void
+const unauthorizedListeners = new Set<UnauthorizedListener>()
+
+export function onUnauthorized(listener: UnauthorizedListener): () => void {
+  unauthorizedListeners.add(listener)
+  return () => {
+    unauthorizedListeners.delete(listener)
+  }
+}
+
+function hasCameraAuthHeader(headers?: HeadersInit): boolean {
+  if (!headers) return false
+  if (headers instanceof Headers) {
+    return headers.has('X-Desk-Camera-Token') || headers.has('X-Desk-Device-Token')
+  }
+  if (Array.isArray(headers)) {
+    return headers.some(([k]) => {
+      const lower = k.toLowerCase()
+      return lower === 'x-desk-camera-token' || lower === 'x-desk-device-token'
+    })
+  }
+  return Object.keys(headers).some((k) => {
+    const lower = k.toLowerCase()
+    return lower === 'x-desk-camera-token' || lower === 'x-desk-device-token'
+  })
+}
+
+function maybeNotifyUnauthorized(status: number, path: string, headers?: HeadersInit): void {
+  if (status !== 401) return
+  if (path.startsWith('/auth/') || path.startsWith('/api/auth/')) return
+  if (hasCameraAuthHeader(headers)) return
+  for (const listener of unauthorizedListeners) {
+    try {
+      listener()
+    } catch {
+      /* ignore listener errors */
+    }
+  }
+}
+
 async function request<T>(path: string, opts: RequestInit = {}): Promise<T> {
   const res = await fetch(BASE + path, {
     credentials: 'include',
@@ -20,6 +60,7 @@ async function request<T>(path: string, opts: RequestInit = {}): Promise<T> {
     },
   })
   if (!res.ok) {
+    maybeNotifyUnauthorized(res.status, path, opts.headers)
     // 一些 fetch 实现不允许 body 被读两次, 先 text() 再尝试解析 JSON.
     let text = ''
     try {
@@ -444,7 +485,10 @@ export const api = {
     qs.set('limit', String(params.limit ?? 50))
     qs.set('offset', String(params.offset ?? 0))
     const res = await fetch(`/api/mistakes?${qs}`, { credentials: 'include' })
-    if (!res.ok) throw new ApiError(res.status, await res.text())
+    if (!res.ok) {
+      maybeNotifyUnauthorized(res.status, '/mistakes')
+      throw new ApiError(res.status, await res.text())
+    }
     const items: Mistake[] = await res.json()
     const total = parseInt(res.headers.get('X-Total-Count') || '0', 10)
     return { items, total }
@@ -468,7 +512,10 @@ export const api = {
     const res = await fetch('/api/mistakes/scan-solve', {
       method: 'POST', credentials: 'include', body: fd,
     })
-    if (!res.ok) throw new ApiError(res.status, await res.text())
+    if (!res.ok) {
+      maybeNotifyUnauthorized(res.status, '/mistakes/scan-solve')
+      throw new ApiError(res.status, await res.text())
+    }
     const job = await res.json() as { job_id: string; status: 'processing' }
     for (let attempt = 0; attempt < 120; attempt += 1) {
       const state = await request<{
@@ -518,7 +565,10 @@ export const api = {
       credentials: 'include',
       body: fd,
     })
-    if (!res.ok) throw new ApiError(res.status, await res.text())
+    if (!res.ok) {
+      maybeNotifyUnauthorized(res.status, '/journal/media')
+      throw new ApiError(res.status, await res.text())
+    }
     return res.json() as Promise<JournalMedia>
   },
   listJournalMedia: (reflectionId?: number) =>
@@ -547,7 +597,10 @@ export const api = {
     qs.set('limit', String(params.limit ?? 50))
     qs.set('offset', String(params.offset ?? 0))
     const res = await fetch(`/api/essays?${qs}`, { credentials: 'include' })
-    if (!res.ok) throw new ApiError(res.status, await res.text())
+    if (!res.ok) {
+      maybeNotifyUnauthorized(res.status, '/essays')
+      throw new ApiError(res.status, await res.text())
+    }
     const items: Essay[] = await res.json()
     const total = parseInt(res.headers.get('X-Total-Count') || '0', 10)
     return { items, total }
@@ -576,7 +629,10 @@ export const api = {
     const res = await fetch('/api/essays', {
       method: 'POST', credentials: 'include', body: fd,
     })
-    if (!res.ok) throw new ApiError(res.status, await res.text())
+    if (!res.ok) {
+      maybeNotifyUnauthorized(res.status, '/essays')
+      throw new ApiError(res.status, await res.text())
+    }
     return res.json() as Promise<Essay>
   },
   updateEssay: (id: number, data: Partial<Pick<Essay, 'title' | 'essay_type' | 'topic' | 'content'>>) =>
@@ -741,7 +797,10 @@ export const api = {
       credentials: 'include',
       body: fd,
     })
-    if (!res.ok) throw new ApiError(res.status, await res.text())
+    if (!res.ok) {
+      maybeNotifyUnauthorized(res.status, '/uploads')
+      throw new ApiError(res.status, await res.text())
+    }
     return res.json() as Promise<ExamUpload>
   },
   deleteUpload: (id: number) =>

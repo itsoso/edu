@@ -407,3 +407,33 @@ def test_sso_tolerates_minor_clock_skew(configured):
     state = begin(client)
     now = int(time.time())
     assert complete(client, ticket(state, iat=now + 2, exp=now + 60)).status_code == 303
+
+
+def test_init_db_concurrent_migration_is_idempotent(tmp_path, monkeypatch):
+    """回归保护: 多 Gunicorn worker 并发调用 init_db 加列时不得因 duplicate column name 崩溃."""
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    import db as db_mod
+
+    db_file = tmp_path / "concurrent.db"
+    monkeypatch.setattr(db_mod, "DB_PATH", db_file)
+    # 先创建缺 next_path 列的旧版 health_sso_pending 表
+    conn = sqlite3.connect(db_file)
+    conn.execute(
+        "CREATE TABLE health_sso_pending ("
+        "state_hash TEXT PRIMARY KEY, browser_hash TEXT NOT NULL, expires_at INTEGER NOT NULL)"
+    )
+    conn.commit()
+    conn.close()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(db_mod.init_db) for _ in range(6)]
+        for f in futures:
+            f.result()
+
+    with db_mod.db() as verify_conn:
+        assert db_mod._column_exists(verify_conn, "health_sso_pending", "next_path")
+        # 重复调用 _add_column_if_missing 也必须幂等返回 False
+        assert db_mod._add_column_if_missing(
+            verify_conn, "health_sso_pending", "next_path", "TEXT NOT NULL DEFAULT '/'"
+        ) is False

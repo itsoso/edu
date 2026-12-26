@@ -8,6 +8,7 @@ type LoginLocationState = {
     pathname?: string
     search?: string
   }
+  sessionExpired?: boolean
 }
 
 export default function Login() {
@@ -26,7 +27,7 @@ export default function Login() {
     ? `${state.from.pathname}${state.from.search || ''}`
     : searchParams.get('next')
   const nextPath = sanitizeNextPath(fromPath)
-  const ssoError = searchParams.get('sso_error') || ''
+  const ssoError = searchParams.get('sso_error') || (state?.sessionExpired ? 'expired' : '')
 
   async function submit(e: React.FormEvent) {
     e.preventDefault()
@@ -44,7 +45,7 @@ export default function Login() {
     }
   }
 
-  if (authProvider.error) return <HealthLogin error={authProvider.error} />
+  if (authProvider.error) return <HealthLogin error={authProvider.error} onRetry={authProvider.retry} />
   if (!authProvider.provider) return <p role="status" className="p-8 text-center">正在获取登录方式…</p>
   if (authProvider.provider === 'health') return <HealthLogin nextPath={nextPath} ssoError={ssoError} />
 
