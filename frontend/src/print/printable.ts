@@ -164,12 +164,17 @@ export function buildPrintableDocument(payload: PrintablePayload) {
     )
     .join('')
 
+  const katexCssHref =
+    typeof window !== 'undefined' && /^https?:\/\//.test(window.location?.origin || '')
+      ? `${window.location.origin}/katex/katex.min.css`
+      : '/katex/katex.min.css'
+
   return `<!doctype html>
   <html lang="zh-CN">
     <head>
       <meta charset="UTF-8" />
       <title>${escapeHtml(payload.title)}</title>
-      <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css" crossorigin="anonymous" />
+      <link rel="stylesheet" href="${katexCssHref}" />
       <style>
         @page { size: A4; margin: 12mm; }
         body { font-family: "PingFang SC", "Noto Serif SC", serif; color: #0f172a; margin: 0; }

@@ -68,3 +68,59 @@ def test_retry_raises_if_llm_also_fails():
 
     with pytest.raises(LLMError):
         parse_json_or_retry(MockLLM(), "根本不是 JSON")
+
+
+# ---------------- LLMClient 连接池与瞬态重试 ----------------
+def test_llm_client_retries_transient_502_and_reuses_http_pool(monkeypatch):
+    import httpx
+    from llm import LLMClient
+
+    monkeypatch.setenv("EDU_TEST_MODE", "1")
+    monkeypatch.setenv("EDU_LLM_API_KEY", "synthetic-test-key")
+    monkeypatch.setenv("EDU_LLM_BASE_URL", "https://llm.example.test/v1")
+
+    attempts = {"count": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return httpx.Response(502, text="Bad Gateway")
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok-after-retry"}}]})
+
+    client = LLMClient()
+    pooled = httpx.Client(transport=httpx.MockTransport(handler))
+    client._http_client = pooled
+    try:
+        out1 = client.chat([{"role": "user", "content": "hi"}])
+        assert out1 == "ok-after-retry"
+        assert attempts["count"] == 2
+        assert client._get_http_client() is pooled
+        out2 = client.chat([{"role": "user", "content": "hi2"}])
+        assert out2 == "ok-after-retry"
+        assert attempts["count"] == 3
+    finally:
+        client.close()
+
+
+def test_llm_client_does_not_retry_non_transient_400(monkeypatch):
+    import httpx
+    from llm import LLMClient
+
+    monkeypatch.setenv("EDU_TEST_MODE", "1")
+    monkeypatch.setenv("EDU_LLM_API_KEY", "synthetic-test-key")
+    monkeypatch.setenv("EDU_LLM_BASE_URL", "https://llm.example.test/v1")
+
+    attempts = {"count": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        return httpx.Response(400, text="bad request")
+
+    client = LLMClient()
+    client._http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(LLMError, match="gateway 400"):
+            client.chat([{"role": "user", "content": "hi"}])
+        assert attempts["count"] == 1
+    finally:
+        client.close()

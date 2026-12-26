@@ -88,5 +88,7 @@ describe('printable payload', () => {
     expect(html).toContain('错题 1')
     expect(html).toContain('训练 1')
     expect(html).toContain('@page')
+    expect(html).toContain('/katex/katex.min.css')
+    expect(html).not.toContain('cdn.jsdelivr.net')
   })
 })

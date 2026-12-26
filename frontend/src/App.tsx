@@ -7,10 +7,11 @@ import { useIsDesktop } from './hooks/useMediaQuery'
 import { useInstallPrompt } from './hooks/useInstallPrompt'
 import signals from './lib/signals'
 
-// Dashboard 作为首页保持同步加载, 保证首屏最快
-import Dashboard from './pages/Dashboard'
+// Login / Register 保持同步加载, Dashboard 及重型功能页按需懒加载, 保证 /login 与 /desk/camera 首屏最小最快
 import Login from './pages/Login'
 import Register from './pages/Register'
+
+const Dashboard = lazy(() => import('./pages/Dashboard'))
 
 // 其余页面按需加载 (Recharts / ReactMarkdown 等大依赖会被拆到独立 chunk)
 const Trends = lazy(() => import('./pages/Trends'))

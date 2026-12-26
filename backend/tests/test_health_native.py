@@ -138,3 +138,26 @@ def test_native_token_expires_after_eight_hours(configured,upstream,monkeypatch)
     stamp=int(time.time())
     monkeypatch.setattr(TimestampSigner,'get_timestamp',lambda self:stamp+8*3600+2)
     assert client.get('/api/exams',base_url=EDU,headers={'Authorization':'Bearer '+token}).status_code==401
+
+
+def test_native_login_retries_transient_502_and_connect_error_once(configured, monkeypatch):
+    import health_sso
+
+    calls = []
+
+    def send(request):
+        calls.append(request.url.path)
+        body = json.loads(request.content)
+        if request.url.path.endswith('/login/json'):
+            if calls.count('/api/v1/auth/login/json') == 1:
+                raise httpx.ConnectError('transient blip')
+            return httpx.Response(200, json={'access_token': 'health-jwt', 'token_type': 'bearer', 'user': {'id': 7}})
+        if calls.count('/api/v1/auth/sso/edu/native') == 1:
+            return httpx.Response(502, text='Bad Gateway')
+        return httpx.Response(200, json={'ticket': native_ticket(body['state'])})
+
+    monkeypatch.setattr(health_sso, 'native_transport', httpx.MockTransport(send))
+    response = login(configured[0])
+    assert response.status_code == 200
+    assert calls.count('/api/v1/auth/login/json') == 2
+    assert calls.count('/api/v1/auth/sso/edu/native') == 2

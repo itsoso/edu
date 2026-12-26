@@ -8,6 +8,8 @@
 import base64
 import json
 import os
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,32 @@ ENV_FILE = Path(__file__).parent / "data" / ".env"
 load_dotenv(ENV_FILE, override=False)
 
 
+_HTTP_LIMITS = httpx.Limits(
+    max_connections=16,
+    max_keepalive_connections=8,
+    keepalive_expiry=60.0,
+)
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+_TRANSIENT_ERRORS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.RemoteProtocolError,
+)
+
+
+def _retry_delay_seconds(attempt: int, retry_after: str | None = None) -> float:
+    if os.environ.get("EDU_TEST_MODE") == "1":
+        return 0.0
+    if retry_after:
+        try:
+            parsed = float(retry_after.strip())
+            if 0.0 < parsed <= 5.0:
+                return parsed
+        except ValueError:
+            pass
+    return 0.6 * (attempt + 1)
+
+
 class LLMError(Exception):
     pass
 
@@ -33,6 +61,23 @@ class LLMClient:
         self.base_url = os.environ.get("EDU_LLM_BASE_URL", DEFAULT_BASE_URL).rstrip("/")
         self.api_key = os.environ.get("EDU_LLM_API_KEY")
         self.model = os.environ.get("EDU_LLM_MODEL", DEFAULT_MODEL)
+        self._client_lock = threading.Lock()
+        self._http_client: httpx.Client | None = None
+
+    def _get_http_client(self) -> httpx.Client:
+        with self._client_lock:
+            if self._http_client is None or self._http_client.is_closed:
+                self._http_client = httpx.Client(limits=_HTTP_LIMITS)
+            return self._http_client
+
+    def close(self) -> None:
+        with self._client_lock:
+            if self._http_client is not None and not self._http_client.is_closed:
+                try:
+                    self._http_client.close()
+                except Exception:
+                    pass
+            self._http_client = None
 
     def _headers(self) -> dict:
         h = {"Content-Type": "application/json"}
@@ -51,6 +96,7 @@ class LLMClient:
         max_tokens: int = 3000,
         response_format_json: bool = False,
         timeout: float = 180.0,
+        max_retries: int = 2,
     ) -> str:
         if not self.configured():
             raise LLMError("LLM not configured: set EDU_LLM_API_KEY")
@@ -65,15 +111,30 @@ class LLMClient:
             payload["response_format"] = {"type": "json_object"}
 
         url = f"{self.base_url}/chat/completions"
-        try:
-            with httpx.Client(timeout=timeout) as client:
-                resp = client.post(url, json=payload, headers=self._headers())
+        client = self._get_http_client()
+        data: Any = None
+        for attempt in range(max(0, max_retries) + 1):
+            try:
+                resp = client.post(url, json=payload, headers=self._headers(), timeout=timeout)
+                if resp.status_code in _TRANSIENT_HTTP_STATUSES and attempt < max_retries:
+                    delay = _retry_delay_seconds(attempt, resp.headers.get("Retry-After"))
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
                 resp.raise_for_status()
                 data = resp.json()
-        except httpx.HTTPStatusError as e:
-            raise LLMError(f"gateway {e.response.status_code}: {e.response.text[:200]}")
-        except httpx.RequestError as e:
-            raise LLMError(f"network: {e}")
+                break
+            except _TRANSIENT_ERRORS as e:
+                if attempt < max_retries:
+                    delay = _retry_delay_seconds(attempt)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise LLMError(f"network: {e}")
+            except httpx.HTTPStatusError as e:
+                raise LLMError(f"gateway {e.response.status_code}: {e.response.text[:200]}")
+            except httpx.RequestError as e:
+                raise LLMError(f"network: {e}")
 
         try:
             return data["choices"][0]["message"]["content"].strip()

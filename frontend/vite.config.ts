@@ -19,10 +19,11 @@ export default defineConfig({
     chunkSizeWarningLimit: 800,
     rollupOptions: {
       output: {
-        // 只拆真正重型的可选 chunk (charts + markdown), 其他依赖留在 vendor 避免循环引用.
+        // 拆分重型可选 vendor chunk (charts + markdown + katex), 避免 /login 与 /desk/camera 首屏下载公式引擎
         manualChunks: {
           charts: ['recharts'],
           markdown: ['react-markdown', 'remark-gfm'],
+          katex: ['katex'],
         },
       },
     },
