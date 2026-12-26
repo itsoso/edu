@@ -393,9 +393,13 @@ export const api = {
     }),
   logout: () => request<{ ok: boolean }>('/auth/logout', { method: 'POST' }),
   me: () =>
-    request<{ user: User | null; bound_student?: { id: number; display_name: string; stage: string | null } }>(
-      '/auth/me'
-    ),
+    request<{
+      user: User | null
+      auth_provider?: 'local' | 'health'
+      health_issuer?: string
+      session_expires_at?: number
+      bound_student?: { id: number; display_name: string; stage: string | null }
+    }>('/auth/me'),
   deleteMe: (password: string) =>
     request<{ ok: boolean }>('/auth/me', {
       method: 'DELETE',

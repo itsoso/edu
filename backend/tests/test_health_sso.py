@@ -437,3 +437,19 @@ def test_init_db_concurrent_migration_is_idempotent(tmp_path, monkeypatch):
         assert db_mod._add_column_if_missing(
             verify_conn, "health_sso_pending", "next_path", "TEXT NOT NULL DEFAULT '/'"
         ) is False
+
+
+def test_auth_me_exposes_health_session_metadata_and_no_store(configured):
+    client, user = configured
+    anon = client.get('/api/auth/me', base_url=EDU)
+    assert anon.headers['Cache-Control'] == 'no-store'
+    assert anon.json == {'user': None, 'auth_provider': 'health'}
+
+    now = int(time.time())
+    assert complete(client, ticket(begin(client))).status_code == 303
+    me = client.get('/api/auth/me', base_url=EDU)
+    assert me.headers['Cache-Control'] == 'no-store'
+    assert me.json['user']['id'] == user['id']
+    assert me.json['auth_provider'] == 'health'
+    assert me.json['health_issuer'] == HEALTH
+    assert now + 8 * 3600 - 15 <= me.json['session_expires_at'] <= now + 8 * 3600 + 15

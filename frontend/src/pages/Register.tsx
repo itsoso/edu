@@ -53,7 +53,7 @@ export default function Register() {
     }
   }
 
-  if (authProvider.error) return <HealthLogin error={authProvider.error} />
+  if (authProvider.error) return <HealthLogin error={authProvider.error} onRetry={authProvider.retry} />
   if (!authProvider.provider) return <p role="status" className="p-8 text-center">正在获取登录方式…</p>
   if (authProvider.provider === 'health') return <HealthLogin />
 

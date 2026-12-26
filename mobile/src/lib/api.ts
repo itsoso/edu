@@ -647,7 +647,13 @@ export const api = {
     return data
   },
   me: () =>
-    request<{ user: User | null; bound_student?: BoundStudent }>('/api/auth/me'),
+    request<{
+      user: User | null
+      auth_provider?: 'local' | 'health'
+      health_issuer?: string
+      session_expires_at?: number
+      bound_student?: BoundStudent
+    }>('/api/auth/me'),
   logout: async () => {
     await clearToken()
   },

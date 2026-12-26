@@ -175,11 +175,25 @@ def delete_me():
 
 @bp.get("/api/auth/me")
 def me():
+    import health_sso
+    from auth import get_health_session_expires_at
+
+    auth_provider = "health" if health_sso.enabled() else "local"
     with db() as conn:
         user = load_current_user(conn)
         if not user:
-            return jsonify({"user": None}), 200
-        resp = {"user": public_user(user)}
+            response = jsonify({"user": None, "auth_provider": auth_provider})
+            response.headers["Cache-Control"] = "no-store"
+            return response, 200
+        resp = {"user": public_user(user), "auth_provider": auth_provider}
+        if auth_provider == "health":
+            try:
+                resp["health_issuer"] = health_sso.config()["issuer"]
+            except ValueError:
+                pass
+            expires_at = get_health_session_expires_at()
+            if expires_at is not None:
+                resp["session_expires_at"] = expires_at
         # 如果是家长, 附带绑定的学生简要信息
         if user["role"] == "parent" and user.get("student_id"):
             srow = conn.execute(
@@ -192,4 +206,6 @@ def me():
                     "display_name": srow["display_name"],
                     "stage": srow["stage"],
                 }
-    return jsonify(resp)
+    response = jsonify(resp)
+    response.headers["Cache-Control"] = "no-store"
+    return response

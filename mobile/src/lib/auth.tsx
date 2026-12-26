@@ -14,6 +14,9 @@ type AuthState = {
   boundStudent: BoundStudent | null
   loading: boolean
   sessionExpired: boolean
+  authProvider: 'local' | 'health'
+  healthIssuer: string | null
+  sessionExpiresAt: number | null
   login: (username: string, password: string) => Promise<void>
   register: (data: {
     role: 'student' | 'parent'
@@ -35,16 +38,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [boundStudent, setBoundStudent] = useState<BoundStudent | null>(null)
   const [loading, setLoading] = useState(true)
   const [sessionExpired, setSessionExpired] = useState(false)
+  const [authProvider, setAuthProvider] = useState<'local' | 'health'>('local')
+  const [healthIssuer, setHealthIssuer] = useState<string | null>(null)
+  const [sessionExpiresAt, setSessionExpiresAt] = useState<number | null>(null)
   const userRef = useRef<User | null>(null)
   const lastVerifiedAtRef = useRef(0)
 
   userRef.current = user
+
+  const applyMeMeta = useCallback(
+    (r: { auth_provider?: 'local' | 'health'; health_issuer?: string; session_expires_at?: number }) => {
+      if (r.auth_provider === 'health' || r.auth_provider === 'local') {
+        setAuthProvider(r.auth_provider)
+      }
+      setHealthIssuer(r.health_issuer || null)
+      setSessionExpiresAt(typeof r.session_expires_at === 'number' ? r.session_expires_at : null)
+    },
+    []
+  )
 
   const expireSession = useCallback(async () => {
     await clearToken()
     setUser(null)
     setBoundStudent(null)
     setCacheOwner(null)
+    setSessionExpiresAt(null)
     setSessionExpired(true)
   }, [])
 
@@ -58,6 +76,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         const r = await api.me()
         lastVerifiedAtRef.current = Date.now()
+        applyMeMeta(r)
         if (!r.user) {
           await expireSession()
           return
@@ -74,7 +93,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     }
     void bootstrap()
-  }, [expireSession])
+  }, [applyMeMeta, expireSession])
 
   // 后台运行超过 8 小时后任意接口返回 401，自动清掉过期 token 并带过期提示回到登录页
   useEffect(() => {
@@ -93,6 +112,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         try {
           const r = await api.me()
           lastVerifiedAtRef.current = Date.now()
+          applyMeMeta(r)
           if (!r.user) {
             await expireSession()
           }
@@ -104,11 +124,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => {
       sub.remove()
     }
-  }, [expireSession])
+  }, [applyMeMeta, expireSession])
 
   const refresh = async () => {
     const r = await api.me()
     lastVerifiedAtRef.current = Date.now()
+    applyMeMeta(r)
     if (!r.user) {
       if (userRef.current) await expireSession()
       return
@@ -125,6 +146,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const r = await api.tokenLogin(username, password)
     const m = await api.me()
     lastVerifiedAtRef.current = Date.now()
+    applyMeMeta(m)
     setUser(r.user)
     setBoundStudent(m.bound_student || null)
     setCacheOwner(r.user.id)
@@ -137,6 +159,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const r = await api.tokenRegister(data)
     const m = await api.me()
     lastVerifiedAtRef.current = Date.now()
+    applyMeMeta(m)
     setUser(r.user)
     setBoundStudent(m.bound_student || null)
     setCacheOwner(r.user.id)
@@ -149,12 +172,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await api.logout()
     setUser(null)
     setBoundStudent(null)
+    setSessionExpiresAt(null)
     setSessionExpired(false)
   }
 
   return (
     <AuthCtx.Provider
-      value={{ user, boundStudent, loading, sessionExpired, login, register, logout, refresh }}
+      value={{
+        user,
+        boundStudent,
+        loading,
+        sessionExpired,
+        authProvider,
+        healthIssuer,
+        sessionExpiresAt,
+        login,
+        register,
+        logout,
+        refresh,
+      }}
     >
       {children}
     </AuthCtx.Provider>

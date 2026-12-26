@@ -41,7 +41,13 @@ def test_old_app_contract_uses_health_and_supports_read_and_write(configured,ups
     assert response.json['user']['id'] == user['id']
     assert len(upstream)==2
     bearer={'Authorization':'Bearer '+response.json['token']}
-    assert client.get('/api/auth/me',base_url=EDU,headers=bearer).json['user']['id']==user['id']
+    me=client.get('/api/auth/me',base_url=EDU,headers=bearer)
+    assert me.headers['Cache-Control']=='no-store'
+    assert me.json['user']['id']==user['id']
+    assert me.json['auth_provider']=='health'
+    assert me.json['health_issuer']==HEALTH
+    assert isinstance(me.json['session_expires_at'],int)
+    assert me.json['session_expires_at']>int(time.time())+7*3600
     assert client.get('/api/schedule/courses',base_url=EDU,headers=bearer).status_code==200
     assert client.post('/api/schedule/courses',base_url=EDU,headers=bearer,json={
         'child_name':'Synthetic child','course_name':'Native test','weekday':6,'start_time':'10:00','end_time':'11:00'}).status_code in (200,201)

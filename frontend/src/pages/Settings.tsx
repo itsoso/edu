@@ -41,8 +41,20 @@ const COLLECTED_ITEMS: { code: string; desc: string }[] = [
   { code: 'agent.suggestion.shown / accepted / dismissed', desc: 'AI 建议被展示/采纳/忽略 (建议 ID)' },
 ]
 
+function formatSessionExpiry(expiresAt?: number | null): string {
+  if (!expiresAt) return '8 小时有效'
+  const d = new Date(expiresAt * 1000)
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  const remainingMin = Math.max(0, Math.ceil((expiresAt - Date.now() / 1000) / 60))
+  const hours = Math.floor(remainingMin / 60)
+  const mins = remainingMin % 60
+  const remainText = hours > 0 ? `约 ${hours} 小时 ${mins} 分钟` : `${mins} 分钟`
+  return `有效至 ${hh}:${mm}（剩余${remainText}）`
+}
+
 export default function Settings() {
-  const { user, logout } = useAuth()
+  const { user, logout, authProvider, healthIssuer, sessionExpiresAt } = useAuth()
   const nav = useNavigate()
   const [pw, setPw] = useState('')
   const [confirming, setConfirming] = useState(false)
@@ -176,6 +188,39 @@ export default function Settings() {
           )}
         </div>
       </div>
+
+      {/* 统一登录状态 (Health SSO) */}
+      {authProvider === 'health' && (
+        <div className="bg-indigo-50/60 border border-indigo-200 rounded-lg p-5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="font-semibold text-indigo-950">🔗 小气候 (Health) 统一登录</div>
+            <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-xs font-medium text-indigo-800">
+              已关联
+            </span>
+          </div>
+          <div className="text-xs text-indigo-900/80 leading-relaxed">
+            当前会话{formatSessionExpiry(sessionExpiresAt)}。到期前随时可一键续期，不丢失正在浏览的页面。
+          </div>
+          <div className="flex flex-wrap gap-2 pt-1">
+            <a
+              href="/api/auth/health/start?next=%2Fsettings"
+              className="px-3.5 py-2 text-xs font-medium bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition"
+            >
+              立即续期 / 切换账号
+            </a>
+            {healthIssuer && (
+              <a
+                href={healthIssuer}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-3.5 py-2 text-xs font-medium border border-indigo-300 bg-white text-indigo-700 rounded-lg hover:bg-indigo-50 transition"
+              >
+                前往小气候 (Health) ↗
+              </a>
+            )}
+          </div>
+        </div>
+      )}
 
       <SkillsAccess />
 
@@ -455,62 +500,81 @@ export default function Settings() {
       </div>
 
       {/* 危险区: 删除账号 */}
-      <div className="bg-red-50 border border-red-200 rounded-lg p-5 space-y-3">
-        <div>
-          <div className="font-semibold text-red-700">⚠️ 删除账号</div>
-          <div className="text-xs text-slate-600 mt-1">
-            这将<b className="text-red-600">永久删除</b>你的全部数据: 考试成绩、任务打卡、错题本、
-            上传的试卷、训练题、月度报告。
-            {user?.role === 'student' && (
-              <> 绑定你的家长账号将失去关联 (但家长账号本身保留)。</>
-            )}
-            <br />
-            此操作<b>不可恢复</b>。
+      {authProvider === 'health' ? (
+        <div className="bg-slate-50 border border-slate-200 rounded-lg p-5 space-y-2">
+          <div className="font-semibold text-slate-800">账号安全与管理</div>
+          <div className="text-xs text-slate-600 leading-relaxed">
+            当前账号通过小气候 (Health) 统一登录管理，不支持在此处用本地密码删除账号；如需修改密码或管理账号，请前往小气候账号设置。
           </div>
+          {healthIssuer && (
+            <a
+              href={healthIssuer}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-block text-xs font-medium text-indigo-600 hover:underline"
+            >
+              前往小气候管理账号 ↗
+            </a>
+          )}
         </div>
-
-        {!confirming ? (
-          <button
-            onClick={() => setConfirming(true)}
-            className="px-4 py-2 text-sm bg-red-600 text-white rounded hover:bg-red-700"
-          >
-            我要删除账号
-          </button>
-        ) : (
-          <div className="space-y-2">
-            <label className="text-sm font-medium">请输入密码二次确认</label>
-            <input
-              type="password"
-              value={pw}
-              onChange={(e) => setPw(e.target.value)}
-              className="w-full border border-slate-300 rounded px-3 py-2 text-sm"
-              placeholder="当前密码"
-              autoFocus
-            />
-            {err && <div className="text-sm text-red-600">{err}</div>}
-            <div className="flex gap-2">
-              <button
-                onClick={handleDelete}
-                disabled={busy}
-                className="px-4 py-2 text-sm bg-red-600 text-white rounded hover:bg-red-700 disabled:opacity-50"
-              >
-                {busy ? '删除中...' : '确认永久删除'}
-              </button>
-              <button
-                onClick={() => {
-                  setConfirming(false)
-                  setPw('')
-                  setErr('')
-                }}
-                disabled={busy}
-                className="px-4 py-2 text-sm border border-slate-300 rounded hover:bg-slate-50"
-              >
-                取消
-              </button>
+      ) : (
+        <div className="bg-red-50 border border-red-200 rounded-lg p-5 space-y-3">
+          <div>
+            <div className="font-semibold text-red-700">⚠️ 删除账号</div>
+            <div className="text-xs text-slate-600 mt-1">
+              这将<b className="text-red-600">永久删除</b>你的全部数据: 考试成绩、任务打卡、错题本、
+              上传的试卷、训练题、月度报告。
+              {user?.role === 'student' && (
+                <> 绑定你的家长账号将失去关联 (但家长账号本身保留)。</>
+              )}
+              <br />
+              此操作<b>不可恢复</b>。
             </div>
           </div>
-        )}
-      </div>
+
+          {!confirming ? (
+            <button
+              onClick={() => setConfirming(true)}
+              className="px-4 py-2 text-sm bg-red-600 text-white rounded hover:bg-red-700"
+            >
+              我要删除账号
+            </button>
+          ) : (
+            <div className="space-y-2">
+              <label className="text-sm font-medium">请输入密码二次确认</label>
+              <input
+                type="password"
+                value={pw}
+                onChange={(e) => setPw(e.target.value)}
+                className="w-full border border-slate-300 rounded px-3 py-2 text-sm"
+                placeholder="当前密码"
+                autoFocus
+              />
+              {err && <div className="text-sm text-red-600">{err}</div>}
+              <div className="flex gap-2">
+                <button
+                  onClick={handleDelete}
+                  disabled={busy}
+                  className="px-4 py-2 text-sm bg-red-600 text-white rounded hover:bg-red-700 disabled:opacity-50"
+                >
+                  {busy ? '删除中...' : '确认永久删除'}
+                </button>
+                <button
+                  onClick={() => {
+                    setConfirming(false)
+                    setPw('')
+                    setErr('')
+                  }}
+                  disabled={busy}
+                  className="px-4 py-2 text-sm border border-slate-300 rounded hover:bg-slate-50"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   )
 }

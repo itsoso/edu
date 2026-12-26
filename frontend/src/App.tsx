@@ -130,7 +130,81 @@ function Protected({ children }: { children: JSX.Element }) {
   const { user, sessionExpired } = useAuth()
   const location = useLocation()
   if (!user) return <Navigate to="/login" replace state={{ from: location, sessionExpired }} />
-  return children
+  return (
+    <>
+      <SessionExpiryNotice />
+      {children}
+    </>
+  )
+}
+
+function SessionExpiryNotice() {
+  const { authProvider, sessionExpiresAt, refresh } = useAuth()
+  const location = useLocation()
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
+  const [dismissedExp, setDismissedExp] = useState<number | null>(null)
+
+  useEffect(() => {
+    if (authProvider !== 'health' || !sessionExpiresAt) return
+    setNowSec(Math.floor(Date.now() / 1000))
+    const timer = window.setInterval(() => {
+      setNowSec(Math.floor(Date.now() / 1000))
+    }, 30_000)
+    return () => window.clearInterval(timer)
+  }, [authProvider, sessionExpiresAt])
+
+  const remainingSec = sessionExpiresAt ? sessionExpiresAt - nowSec : null
+
+  useEffect(() => {
+    if (authProvider === 'health' && remainingSec !== null && remainingSec <= 0 && typeof refresh === 'function') {
+      void refresh()
+    }
+  }, [authProvider, remainingSec, refresh])
+
+  if (
+    authProvider !== 'health' ||
+    !sessionExpiresAt ||
+    remainingSec === null ||
+    remainingSec <= 0 ||
+    remainingSec > 30 * 60 ||
+    dismissedExp === sessionExpiresAt
+  ) {
+    return null
+  }
+
+  const mins = Math.max(1, Math.ceil(remainingSec / 60))
+  const currentPath = sanitizeNextPath(`${location.pathname}${location.search || ''}`)
+  const renewHref =
+    currentPath !== '/'
+      ? `/api/auth/health/start?next=${encodeURIComponent(currentPath)}`
+      : '/api/auth/health/start'
+
+  return (
+    <div
+      role="status"
+      className="sticky top-0 z-40 border-b border-amber-200 bg-amber-50/95 px-4 py-2 text-xs text-amber-900 backdrop-blur"
+    >
+      <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
+        <span>本次 Health 登录将在约 {mins} 分钟后到期，续期后将自动回到当前页面。</span>
+        <div className="flex items-center gap-2">
+          <a
+            href={renewHref}
+            className="rounded-full bg-amber-600 px-3 py-1 font-medium text-white transition hover:bg-amber-700"
+          >
+            一键续期
+          </a>
+          <button
+            type="button"
+            aria-label="稍后提醒"
+            onClick={() => setDismissedExp(sessionExpiresAt)}
+            className="rounded-full px-2 py-1 text-amber-700 hover:bg-amber-100"
+          >
+            ✕
+          </button>
+        </div>
+      </div>
+    </div>
+  )
 }
 
 function PublicOnly({ children }: { children: JSX.Element }) {
@@ -155,7 +229,7 @@ function PageLoading() {
 }
 
 function Shell() {
-  const { user, boundStudent, logout } = useAuth()
+  const { user, boundStudent, logout, authProvider, healthIssuer } = useAuth()
   const isDesktop = useIsDesktop()
   const location = useLocation()
   const [menuOpen, setMenuOpen] = useState(false)
@@ -234,7 +308,17 @@ function Shell() {
                 ))}
               </nav>
             </div>
-            <div className="px-5 py-3 border-t border-slate-200">
+            <div className="px-5 py-3 border-t border-slate-200 space-y-2">
+              {authProvider === 'health' && healthIssuer && (
+                <a
+                  href={healthIssuer}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="block w-full rounded-xl border border-indigo-200 bg-indigo-50/60 px-4 py-2.5 text-center text-xs font-medium text-indigo-700 transition hover:bg-indigo-100"
+                >
+                  前往小气候 (Health) ↗
+                </a>
+              )}
               <button
                 onClick={logout}
                 className="w-full rounded-xl border border-slate-200 px-4 py-3 text-sm text-slate-600 transition hover:border-red-200 hover:text-red-600"
@@ -272,6 +356,16 @@ function Shell() {
                   </NavLink>
                 ))}
               </nav>
+              {authProvider === 'health' && healthIssuer && (
+                <a
+                  href={healthIssuer}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-3 flex min-h-11 w-full items-center justify-center rounded-2xl border border-indigo-200 bg-indigo-50 px-4 text-sm font-medium text-indigo-700"
+                >
+                  前往小气候 (Health) ↗
+                </a>
+              )}
               <button
                 onClick={logout}
                 className="mt-3 flex min-h-12 w-full items-center justify-center rounded-2xl border border-red-200 bg-red-50 px-4 text-sm font-medium text-red-600"

@@ -214,6 +214,9 @@ def student_only(fn):
     return wrapper
 
 
+HEALTH_TOKEN_MAX_AGE_SECONDS = 8 * 3600
+
+
 def issue_health_token(cfg):
     return _get_serializer().dumps({'uid':cfg['user_id'], 'provider':'health',
         'health_subject':cfg['subject'], 'health_issuer':cfg['issuer']})
@@ -223,7 +226,7 @@ def verify_health_token(token):
     import health_sso
     try:
         cfg = health_sso.config()
-        data = _get_serializer().loads(token, max_age=8 * 3600)
+        data = _get_serializer().loads(token, max_age=HEALTH_TOKEN_MAX_AGE_SECONDS)
         if not isinstance(data, dict):
             return None
         cfg = health_sso.identity_config(cfg, data.get('health_subject'))
@@ -234,3 +237,25 @@ def verify_health_token(token):
     except (BadSignature, SignatureExpired, ValueError):
         return None
     return None
+
+
+def get_health_session_expires_at() -> int | None:
+    """返回当前已认证 Health SSO 会话或原生 Bearer Token 的精确过期时间戳（秒），不含任何敏感信息."""
+    import health_sso
+    if not health_sso.enabled():
+        return None
+    token = _extract_bearer_token()
+    if token:
+        if verify_health_token(token) is None:
+            return None
+        try:
+            _, issued_at = _get_serializer().loads(
+                token, max_age=HEALTH_TOKEN_MAX_AGE_SECONDS, return_timestamp=True
+            )
+            return int(issued_at.timestamp()) + HEALTH_TOKEN_MAX_AGE_SECONDS
+        except (BadSignature, SignatureExpired, ValueError):
+            return None
+    if health_sso.session_user(session) is None:
+        return None
+    expires = session.get('health_expires_at')
+    return expires if type(expires) is int else None

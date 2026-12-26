@@ -19,6 +19,10 @@ import { useNavigation } from '@react-navigation/native'
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack'
 import { api, BoundStudent, ProfileSettings, AgentAction } from '../lib/api'
 import { useAuth } from '../lib/auth'
+import {
+  clearRememberedCredentials,
+  loadRememberedCredentials,
+} from '../lib/savedCredentials'
 import { signals } from '../lib/signals'
 import { colors } from '../lib/theme'
 import { MODAL_SUPPORTED_ORIENTATIONS, useResponsive } from '../lib/responsive'
@@ -69,13 +73,31 @@ type LlmStatus = { configured: boolean; model: string }
 
 type NavProp = NativeStackNavigationProp<Record<string, undefined>>
 
+function formatMobileSessionExpiry(expiresAt?: number | null): string {
+  if (!expiresAt) return '单次登录 8 小时有效'
+  const d = new Date(expiresAt * 1000)
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  const remainingMin = Math.max(0, Math.ceil((expiresAt - Date.now() / 1000) / 60))
+  const hours = Math.floor(remainingMin / 60)
+  const mins = remainingMin % 60
+  const remainText = hours > 0 ? `约 ${hours} 小时 ${mins} 分钟` : `${mins} 分钟`
+  return `有效至 ${hh}:${mm}（剩余${remainText}）`
+}
+
 export default function SettingsScreen() {
-  const { user, logout } = useAuth()
+  const {
+    user,
+    logout,
+    authProvider = 'local',
+    sessionExpiresAt = null,
+  } = useAuth()
   const { hPadding } = useResponsive()
   const navigation = useNavigation<NavProp>()
   const [usage, setUsage] = useState<LlmUsage | null>(null)
   const [status, setStatus] = useState<LlmStatus | null>(null)
   const [bound, setBound] = useState<BoundStudent | null>(null)
+  const [hasSavedCreds, setHasSavedCreds] = useState(false)
 
   const [confirming, setConfirming] = useState(false)
   const [pw, setPw] = useState('')
@@ -108,7 +130,29 @@ export default function SettingsScreen() {
         signals.setEnabled(!!s.signals_enabled)
       })
       .catch(() => {})
+    void loadRememberedCredentials()
+      .then((loaded) => setHasSavedCreds(Boolean(loaded.credentials)))
+      .catch(() => {})
   }, [])
+
+  function confirmClearSavedCredentials() {
+    Alert.alert(
+      '清除本机记住的账号密码？',
+      '清除后下次登录需要重新输入账号和密码，不影响当前登录状态。',
+      [
+        { text: '取消', style: 'cancel' },
+        {
+          text: '清除',
+          style: 'destructive',
+          onPress: async () => {
+            await clearRememberedCredentials()
+            setHasSavedCreds(false)
+            Alert.alert('已清除', '本机已保存的账号密码已安全移除')
+          },
+        },
+      ]
+    )
+  }
 
   async function updateSetting(patch: Partial<ProfileSettings>) {
     if (!profileSettings) return
@@ -260,6 +304,34 @@ export default function SettingsScreen() {
             ) : null}
           </View>
         </View>
+
+        {/* 统一登录状态 (Health SSO) */}
+        {authProvider === 'health' ? (
+          <View style={styles.ssoCard}>
+            <Text style={styles.ssoCardTitle}>🔗 小气候 (Health) 统一登录</Text>
+            <Text style={styles.ssoCardText}>
+              当前会话{formatMobileSessionExpiry(sessionExpiresAt)}。过期后若开启了「记住用户名和密码」，回到登录页可一键续登。
+            </Text>
+            {hasSavedCreds ? (
+              <Pressable
+                onPress={confirmClearSavedCredentials}
+                style={styles.ssoClearBtn}
+              >
+                <Text style={styles.ssoClearBtnText}>清除本机记住的账号密码</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : hasSavedCreds ? (
+          <View style={styles.rowCard}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.cardTitle}>已记住登录账号密码</Text>
+              <Text style={styles.hint}>仅安全保存在本机系统钥匙串</Text>
+            </View>
+            <Pressable style={styles.btnOutline} onPress={confirmClearSavedCredentials}>
+              <Text style={styles.btnOutlineText}>清除</Text>
+            </Pressable>
+          </View>
+        ) : null}
 
         {/* 绑定的学生 (家长) */}
         {user?.role === 'parent' && bound ? (
@@ -572,29 +644,38 @@ export default function SettingsScreen() {
           </Pressable>
         </View>
 
-        {/* 危险区 */}
-        <View style={styles.dangerCard}>
-          <Text style={styles.dangerTitle}>⚠️ 删除账号</Text>
-          <Text style={styles.dangerText}>
-            这将
-            <Text style={{ color: '#dc2626', fontWeight: '700' }}>
-              永久删除
+        {/* 危险区 / 统一账号说明 */}
+        {authProvider === 'health' ? (
+          <View style={styles.card}>
+            <Text style={styles.cardTitle}>账号安全与管理</Text>
+            <Text style={styles.hint}>
+              当前账号通过小气候 (Health) 统一登录管理，不支持在此处用本地密码删除账号；如需修改密码或管理账号，请前往小气候 App / 网页端设置。
             </Text>
-            你的全部数据: 考试成绩、任务打卡、错题本、上传的试卷、训练题、月度报告。
-            {user?.role === 'student'
-              ? ' 绑定你的家长账号将失去关联 (但家长账号本身保留)。'
-              : ''}
-            {'\n'}此操作
-            <Text style={{ fontWeight: '700' }}>不可恢复</Text>。
-          </Text>
+          </View>
+        ) : (
+          <View style={styles.dangerCard}>
+            <Text style={styles.dangerTitle}>⚠️ 删除账号</Text>
+            <Text style={styles.dangerText}>
+              这将
+              <Text style={{ color: '#dc2626', fontWeight: '700' }}>
+                永久删除
+              </Text>
+              你的全部数据: 考试成绩、任务打卡、错题本、上传的试卷、训练题、月度报告。
+              {user?.role === 'student'
+                ? ' 绑定你的家长账号将失去关联 (但家长账号本身保留)。'
+                : ''}
+              {'\n'}此操作
+              <Text style={{ fontWeight: '700' }}>不可恢复</Text>。
+            </Text>
 
-          <Pressable
-            style={styles.btnDanger}
-            onPress={() => setConfirming(true)}
-          >
-            <Text style={styles.btnDangerText}>我要删除账号</Text>
-          </Pressable>
-        </View>
+            <Pressable
+              style={styles.btnDanger}
+              onPress={() => setConfirming(true)}
+            >
+              <Text style={styles.btnDangerText}>我要删除账号</Text>
+            </Pressable>
+          </View>
+        )}
       </ScrollView>
 
       {/* 密码二次确认 Modal */}
@@ -657,6 +738,39 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     padding: 16,
     gap: 8,
+  },
+  ssoCard: {
+    backgroundColor: '#eef2ff',
+    borderWidth: 1,
+    borderColor: '#c7d2fe',
+    borderRadius: 10,
+    padding: 16,
+    gap: 8,
+  },
+  ssoCardTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#312e81',
+  },
+  ssoCardText: {
+    fontSize: 12,
+    color: '#3730a3',
+    lineHeight: 18,
+  },
+  ssoClearBtn: {
+    alignSelf: 'flex-start',
+    marginTop: 4,
+    paddingVertical: 7,
+    paddingHorizontal: 12,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: '#a5b4fc',
+    backgroundColor: '#fff',
+  },
+  ssoClearBtnText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#4338ca',
   },
   rowCard: {
     flexDirection: 'row',

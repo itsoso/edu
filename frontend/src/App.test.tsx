@@ -129,4 +129,38 @@ describe('App shell', () => {
     expect(screen.getByText('我的')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '退出登录' })).not.toBeInTheDocument()
   })
+
+  it('shows proactive Health SSO renew banner within 30 minutes of session expiry', async () => {
+    const expiringSoon = Math.floor(Date.now() / 1000) + 12 * 60
+    mockUseAuth.mockReturnValue({
+      loading: false,
+      user: {
+        id: 1,
+        username: 'demo',
+        display_name: '李妍',
+        role: 'student',
+        student_id: null,
+        join_code: 'ABC123',
+        stage: '初二下',
+      },
+      boundStudent: null,
+      authProvider: 'health',
+      healthIssuer: 'https://health.executor.life',
+      sessionExpiresAt: expiringSoon,
+      logout: vi.fn(),
+      refresh: vi.fn(),
+    })
+
+    render(
+      <MemoryRouter initialEntries={['/explore']}>
+        <App />
+      </MemoryRouter>
+    )
+
+    expect(await screen.findByText(/本次 Health 登录将在约 12 分钟后到期/)).toBeInTheDocument()
+    const renewLink = screen.getByRole('link', { name: '一键续期' })
+    expect(renewLink).toHaveAttribute('href', '/api/auth/health/start?next=%2Fexplore')
+    const healthLink = screen.getByRole('link', { name: /前往小气候/ })
+    expect(healthLink).toHaveAttribute('href', 'https://health.executor.life')
+  })
 })

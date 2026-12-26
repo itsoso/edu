@@ -8,6 +8,9 @@ type AuthState = {
   boundStudent: BoundStudent
   loading: boolean
   sessionExpired: boolean
+  authProvider: 'local' | 'health'
+  healthIssuer: string | null
+  sessionExpiresAt: number | null
   refresh: () => Promise<void>
   login: (username: string, password: string) => Promise<void>
   register: (data: {
@@ -32,6 +35,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [boundStudent, setBoundStudent] = useState<BoundStudent>(null)
   const [loading, setLoading] = useState(true)
   const [sessionExpired, setSessionExpired] = useState(false)
+  const [authProvider, setAuthProvider] = useState<'local' | 'health'>('local')
+  const [healthIssuer, setHealthIssuer] = useState<string | null>(null)
+  const [sessionExpiresAt, setSessionExpiresAt] = useState<number | null>(null)
   const userRef = useRef<User | null>(null)
   const lastCheckAtRef = useRef(0)
   const refreshingRef = useRef(false)
@@ -46,8 +52,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const res = await api.me()
       lastCheckAtRef.current = Date.now()
+      if (res.auth_provider === 'health' || res.auth_provider === 'local') {
+        setAuthProvider(res.auth_provider)
+      }
       setUser(res.user)
       setBoundStudent(res.bound_student || null)
+      setHealthIssuer(res.health_issuer || null)
+      setSessionExpiresAt(typeof res.session_expires_at === 'number' ? res.session_expires_at : null)
       if (res.user) {
         setSessionExpired(false)
       } else if (hadUser) {
@@ -58,6 +69,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!hadUser) {
         setUser(null)
         setBoundStudent(null)
+        setHealthIssuer(null)
+        setSessionExpiresAt(null)
       }
     } finally {
       refreshingRef.current = false
@@ -75,6 +88,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!userRef.current) return
       setUser(null)
       setBoundStudent(null)
+      setSessionExpiresAt(null)
       setSessionExpired(true)
     })
   }, [])
@@ -90,6 +104,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           if (type === 'logout') {
             setUser(null)
             setBoundStudent(null)
+            setSessionExpiresAt(null)
             setSessionExpired(false)
           } else if (type === 'login') {
             void refresh()
@@ -137,13 +152,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await api.logout()
     setUser(null)
     setBoundStudent(null)
+    setSessionExpiresAt(null)
     setSessionExpired(false)
     channelRef.current?.postMessage({ type: 'logout' })
   }
 
   return (
     <AuthCtx.Provider
-      value={{ user, boundStudent, loading, sessionExpired, refresh, login, register, logout }}
+      value={{
+        user,
+        boundStudent,
+        loading,
+        sessionExpired,
+        authProvider,
+        healthIssuer,
+        sessionExpiresAt,
+        refresh,
+        login,
+        register,
+        logout,
+      }}
     >
       {children}
     </AuthCtx.Provider>
