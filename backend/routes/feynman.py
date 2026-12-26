@@ -115,49 +115,56 @@ def recent_kps():
     limit = max(1, min(limit, 50))
     with db() as conn:
         rows = conn.execute("""
-            SELECT manual_subject AS subject,
-                   manual_knowledge_point AS kp,
-                   COUNT(*) AS session_count,
-                   MAX(COALESCE(finished_at, created_at)) AS last_spoken_at,
-                   MAX(id) AS last_id
-            FROM feynman_sessions
-            WHERE owner_user_id = ?
-              AND source_table = 'manual'
-              AND manual_subject IS NOT NULL
-              AND manual_knowledge_point IS NOT NULL
-              AND manual_knowledge_point != ''
-            GROUP BY manual_subject, manual_knowledge_point
+            WITH ranked AS (
+                SELECT manual_subject AS subject,
+                       manual_knowledge_point AS kp,
+                       COALESCE(finished_at, created_at) AS spoken_at,
+                       id,
+                       ai_assessment_json,
+                       COUNT(*) OVER (
+                           PARTITION BY manual_subject, manual_knowledge_point
+                       ) AS session_count,
+                       MAX(id) OVER (
+                           PARTITION BY manual_subject, manual_knowledge_point
+                       ) AS last_id,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY manual_subject, manual_knowledge_point
+                           ORDER BY COALESCE(finished_at, created_at) DESC, id DESC
+                       ) AS rn
+                FROM feynman_sessions
+                WHERE owner_user_id = ?
+                  AND source_table = 'manual'
+                  AND manual_subject IS NOT NULL
+                  AND manual_knowledge_point IS NOT NULL
+                  AND manual_knowledge_point != ''
+            )
+            SELECT subject,
+                   kp,
+                   session_count,
+                   spoken_at AS last_spoken_at,
+                   ai_assessment_json
+            FROM ranked
+            WHERE rn = 1
             ORDER BY last_spoken_at DESC, last_id DESC
             LIMIT ?
         """, (g.owner_id, limit)).fetchall()
 
-        out = []
-        for r in rows:
-            # 取这个 (subject, kp) 下最近一次 session 的 understood 标签
-            latest = conn.execute("""
-                SELECT ai_assessment_json
-                FROM feynman_sessions
-                WHERE owner_user_id = ?
-                  AND source_table = 'manual'
-                  AND manual_subject = ?
-                  AND manual_knowledge_point = ?
-                ORDER BY COALESCE(finished_at, created_at) DESC
-                LIMIT 1
-            """, (g.owner_id, r["subject"], r["kp"])).fetchone()
-            last_understood = False
-            if latest and latest["ai_assessment_json"]:
-                try:
-                    a = json.loads(latest["ai_assessment_json"])
-                    last_understood = a.get("understood") == "understood"
-                except json.JSONDecodeError:
-                    pass
-            out.append({
-                "subject": r["subject"],
-                "knowledge_point": r["kp"],
-                "session_count": r["session_count"],
-                "last_spoken_at": r["last_spoken_at"],
-                "last_understood": last_understood,
-            })
+    out = []
+    for r in rows:
+        last_understood = False
+        if r["ai_assessment_json"]:
+            try:
+                a = json.loads(r["ai_assessment_json"])
+                last_understood = isinstance(a, dict) and a.get("understood") == "understood"
+            except json.JSONDecodeError:
+                pass
+        out.append({
+            "subject": r["subject"],
+            "knowledge_point": r["kp"],
+            "session_count": r["session_count"],
+            "last_spoken_at": r["last_spoken_at"],
+            "last_understood": last_understood,
+        })
     return jsonify(out)
 
 

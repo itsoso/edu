@@ -16,6 +16,7 @@ import { createBottomTabNavigator } from '@react-navigation/bottom-tabs'
 import { SafeAreaProvider } from 'react-native-safe-area-context'
 
 import { AuthProvider, useAuth } from './src/lib/auth'
+import ErrorBoundary from './src/components/ErrorBoundary'
 import { ToastProvider } from './src/components/Toast'
 import LoginScreen from './src/screens/LoginScreen'
 import RegisterScreen from './src/screens/RegisterScreen'
@@ -281,15 +282,17 @@ function SignalsLifecycle() {
 export default function App() {
   return (
     <SafeAreaProvider>
-      <ToastProvider>
-        <AuthProvider>
-          <SignalsLifecycle />
-          <NavigationContainer>
-            <StatusBar barStyle="dark-content" backgroundColor={colors.bg} />
-            <Router />
-          </NavigationContainer>
-        </AuthProvider>
-      </ToastProvider>
+      <ErrorBoundary>
+        <ToastProvider>
+          <AuthProvider>
+            <SignalsLifecycle />
+            <NavigationContainer>
+              <StatusBar barStyle="dark-content" backgroundColor={colors.bg} />
+              <Router />
+            </NavigationContainer>
+          </AuthProvider>
+        </ToastProvider>
+      </ErrorBoundary>
     </SafeAreaProvider>
   )
 }

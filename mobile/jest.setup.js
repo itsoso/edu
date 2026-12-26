@@ -56,4 +56,22 @@ jest.mock('react-native-audio-recorder-player', () =>
     removePlayBackListener: jest.fn(),
   })),
 );
+
+// Prevent unmocked component fetches from leaking real HTTP requests to production
+// (https://edu.executor.life) under Node 22+ native global.fetch.
+// Returns non-retryable 500 (outside api.ts RETRYABLE_HTTP_STATUSES and != 401)
+// so fire-and-forget calls settle immediately without retry timers or auth side effects.
+global.fetch = jest.fn(async (url) => {
+  const body = JSON.stringify({
+    error: 'network_blocked_in_jest',
+    url: String(url),
+  });
+  return {
+    ok: false,
+    status: 500,
+    headers: { get: () => null },
+    text: async () => body,
+    json: async () => JSON.parse(body),
+  };
+});
 /* eslint-env jest */

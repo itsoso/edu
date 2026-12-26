@@ -171,6 +171,7 @@ describe('EduMobile 原生下一笔双屏', () => {
       experiment_mode: 'B_vision',
       problem: null,
     })
+    jest.spyOn(api, 'postDeskCameraTelemetry').mockResolvedValue({ ok: true } as any)
 
     let tree!: renderer.ReactTestRenderer
     await act(async () => {

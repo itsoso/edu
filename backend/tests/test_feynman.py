@@ -181,6 +181,68 @@ def test_recent_kps_respects_limit(client, helpers):
     assert len(resp.get_json()) == 3
 
 
+def test_recent_kps_uses_single_query_and_latest_assessment(client, helpers, monkeypatch):
+    """recent-kps 必须单条 SQL 返回且 last_understood 取最新一次 session 的评估."""
+    from db import db
+    import routes.feynman as feynman_route
+
+    helpers.register_student(client, username="alice")
+    s1 = _start_manual(client, subject="数学", knowledge_point="二次函数").get_json()["session_id"]
+    s2 = _start_manual(client, subject="数学", knowledge_point="二次函数").get_json()["session_id"]
+    s3 = _start_manual(client, subject="科学", knowledge_point="浮力").get_json()["session_id"]
+    s4 = _start_manual(client, subject="科学", knowledge_point="浮力").get_json()["session_id"]
+
+    with db() as conn:
+        # 二次函数: 旧 session 未掌握, 新 session 已掌握 -> True
+        conn.execute(
+            "UPDATE feynman_sessions SET ai_assessment_json = ?, finished_at = ? WHERE id = ?",
+            (json.dumps({"understood": "partial"}), "2026-12-26 10:00:00", s1),
+        )
+        conn.execute(
+            "UPDATE feynman_sessions SET ai_assessment_json = ?, finished_at = ? WHERE id = ?",
+            (json.dumps({"understood": "understood"}), "2026-12-26 10:05:00", s2),
+        )
+        # 浮力: 同时间戳按 id DESC 取较新的 s4 (未掌握 -> False)
+        conn.execute(
+            "UPDATE feynman_sessions SET ai_assessment_json = ?, finished_at = ? WHERE id = ?",
+            (json.dumps({"understood": "understood"}), "2026-12-26 10:02:00", s3),
+        )
+        conn.execute(
+            "UPDATE feynman_sessions SET ai_assessment_json = ?, finished_at = ? WHERE id = ?",
+            (json.dumps({"understood": "gap"}), "2026-12-26 10:02:00", s4),
+        )
+
+    feynman_queries = []
+    real_db = feynman_route.db
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def traced_db():
+        with real_db() as conn:
+            conn.set_trace_callback(
+                lambda sql: feynman_queries.append(sql) if "feynman_sessions" in sql else None
+            )
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+
+    monkeypatch.setattr(feynman_route, "db", traced_db)
+
+    resp = client.get("/api/feynman/recent-kps")
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert len(data) == 2
+    assert len(feynman_queries) == 1
+
+    by_kp = {row["knowledge_point"]: row for row in data}
+    assert by_kp["二次函数"]["session_count"] == 2
+    assert by_kp["二次函数"]["last_understood"] is True
+    assert by_kp["浮力"]["session_count"] == 2
+    assert by_kp["浮力"]["last_understood"] is False
+
+
 def test_session_detail_surfaces_manual_fields(client, helpers):
     """GET /feynman/<id> 返回 manual_subject / manual_knowledge_point,
     前端据此在 assessment 卡片上展示 "已计入 {subject} 知识图谱"."""

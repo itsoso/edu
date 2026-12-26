@@ -16,9 +16,58 @@ def test_export_includes_checkins_for_owned_tasks(client, helpers):
 
     response = client.get("/api/user/export")
     assert response.status_code == 200
+    assert "no-store" in (response.headers.get("Cache-Control") or "")
+    assert response.headers.get("X-Content-Type-Options") == "nosniff"
     payload = response.get_json()
     assert len(payload["tables"]["checkins"]) == 1
     assert payload["tables"]["checkins"][0]["task_id"] == task_id
+
+
+def test_export_student_includes_desk_tables_but_parent_cannot_see_them(client, helpers):
+    """学生本人导出包含「下一笔」纯文本记录，绑定家长导出严禁越权包含。"""
+    from db import db
+
+    student = helpers.register_student(client, username="alice")
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO desk_problem_logs
+               (owner_user_id, study_date, experiment_mode, problem_label, park_note)
+               VALUES (?, '2026-12-26', 'B_vision', '压轴题1', '我已知道辅助线做法')""",
+            (student["id"],),
+        )
+        conn.execute(
+            """INSERT INTO desk_evening_plans
+               (owner_user_id, study_date, target_finish_time, items_json)
+               VALUES (?, '2026-12-26', '22:15', '[]')""",
+            (student["id"],),
+        )
+        conn.execute(
+            """INSERT INTO desk_fire_mastery
+               (owner_user_id, node_id, rep_strength, interval_days, next_review_date)
+               VALUES (?, 'math_quad', 1.5, 3.0, '2026-12-29')""",
+            (student["id"],),
+        )
+
+    student_resp = client.get("/api/user/export")
+    assert student_resp.status_code == 200
+    student_tables = student_resp.get_json()["tables"]
+    assert len(student_tables["desk_problem_logs"]) == 1
+    assert student_tables["desk_problem_logs"][0]["problem_label"] == "压轴题1"
+    assert len(student_tables["desk_evening_plans"]) == 1
+    assert len(student_tables["desk_fire_mastery"]) == 1
+
+    # 切到绑定家长，不应导出学生私密「下一笔」表
+    helpers.logout(client)
+    reg_parent = helpers.register_parent(client, student["join_code"], username="mom")
+    assert reg_parent.status_code == 200, reg_parent.get_json()
+
+    parent_resp = client.get("/api/user/export")
+    assert parent_resp.status_code == 200
+    assert "no-store" in (parent_resp.headers.get("Cache-Control") or "")
+    parent_tables = parent_resp.get_json()["tables"]
+    assert "desk_problem_logs" not in parent_tables
+    assert "desk_evening_plans" not in parent_tables
+    assert "desk_fire_mastery" not in parent_tables
 
 
 def test_export_surfaces_schema_errors(client, helpers, monkeypatch):

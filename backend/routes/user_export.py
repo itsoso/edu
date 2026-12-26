@@ -16,7 +16,7 @@ import datetime
 import json
 from io import BytesIO
 
-from flask import Blueprint, jsonify, request, g, send_file
+from flask import Blueprint, g, send_file
 
 from db import db, rows_to_dicts
 from auth import login_required
@@ -32,6 +32,13 @@ TABLES = [
     "daily_tips", "monthly_reports", "journal_media",
     "essays", "feynman_sessions", "curated_items",
     "coach_reviews", "courses",
+]
+
+# 仅学生本人可导出的「下一笔」纯文本学习过程记录 (家长导出严禁越权包含)
+STUDENT_ONLY_TABLES = [
+    "desk_problem_logs",
+    "desk_evening_plans",
+    "desk_fire_mastery",
 ]
 
 
@@ -115,11 +122,24 @@ def export_user_data():
         )
         out["tables"]["assignments"] = assigns
 
+        # 仅学生本人导出「下一笔」纯文本学习日志、晚间题单与 FIRe 间隔状态
+        if me["role"] == "student":
+            for table in STUDENT_ONLY_TABLES:
+                out["tables"][table] = _rows(
+                    conn,
+                    f"SELECT * FROM {table} WHERE owner_user_id = ?",
+                    (student_id,),
+                )
+
     json_bytes = json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
     fname = f"edu-export-{me['username']}-{datetime.date.today().isoformat()}.json"
-    return send_file(
+    resp = send_file(
         BytesIO(json_bytes),
         as_attachment=True,
         download_name=fname,
         mimetype="application/json",
     )
+    resp.headers["Cache-Control"] = "no-store, max-age=0"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
