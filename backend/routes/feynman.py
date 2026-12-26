@@ -172,7 +172,11 @@ def recent_kps():
 @login_required
 def list_sessions():
     """历史 session 列表 (轻量, 不含 conversation)."""
-    limit = max(1, min(int(request.args.get("limit", 30)), 100))
+    try:
+        limit = int(request.args.get("limit", 30))
+    except (TypeError, ValueError):
+        limit = 30
+    limit = max(1, min(limit, 100))
     with db() as conn:
         rows = conn.execute("""
             SELECT id, source_table, source_id, topic_seed, status, turn_count,

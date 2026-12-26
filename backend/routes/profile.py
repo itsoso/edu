@@ -15,6 +15,15 @@ bp = Blueprint("profile", __name__)
 log = logging.getLogger(__name__)
 
 
+def _is_student_self() -> bool:
+    """校验当前登录账号确实是学生本人（而非绑定家长或只读 viewer）."""
+    return (
+        not getattr(g, "read_only", False)
+        and getattr(g, "current_user", None) is not None
+        and g.current_user.get("role") == "student"
+    )
+
+
 def _student_id_for(user_id: int) -> int | None:
     """学生看自己; 家长看绑定学生 (只读)."""
     with db() as conn:
@@ -47,6 +56,7 @@ def get_my_profile():
         return jsonify({"exists": False, "message": "画像还没有构建过, 请稍后或手动触发 rebuild"})
 
     profile = json.loads(row["profile_json"])
+    is_self = _is_student_self() and target == g.current_user["id"]
     return jsonify({
         "exists": True,
         "version": row["version"],
@@ -56,8 +66,8 @@ def get_my_profile():
         "build_cost_usd": row["build_cost_usd"],
         "is_monthly_snapshot": bool(row["is_monthly_snapshot"]),
         "profile": profile,
-        "viewer_role": "parent" if g.read_only else ("self" if target == g.owner_id else "parent"),
-        "can_edit": not g.read_only and target == g.owner_id,
+        "viewer_role": "self" if is_self else "parent",
+        "can_edit": is_self,
     })
 
 
@@ -120,9 +130,7 @@ def post_correction():
       { field_path: "knowledge.数学.一元二次方程.mastery", action: "lock_value", value: 1.0 }
       { field_path: "error_patterns.含参不分类讨论", action: "reset" }  # 撤销之前的 dismiss
     """
-    with db() as conn:
-        u = conn.execute("SELECT role FROM users WHERE id = ?", (g.owner_id,)).fetchone()
-    if not u or u["role"] != "student":
+    if not _is_student_self():
         return jsonify({"error": "students_only"}), 403
 
     body = request.get_json(silent=True) or {}
@@ -188,6 +196,8 @@ def list_corrections():
 @login_required
 def delete_correction(cid: int):
     """撤销某条 correction (释放后系统重新生成此 pattern)."""
+    if not _is_student_self():
+        return jsonify({"error": "students_only"}), 403
     with db() as conn:
         row = conn.execute(
             "SELECT owner_user_id FROM profile_corrections WHERE id = ?", (cid,),
@@ -204,8 +214,7 @@ def delete_correction(cid: int):
 @login_required
 def rebuild_now():
     """手动触发一次 rebuild (按钮)."""
-    target = _student_id_for(g.owner_id)
-    if target is None or target != g.owner_id:
+    if not _is_student_self():
         return jsonify({"error": "students_only"}), 403
     try:
         result = build_for_user(g.owner_id, build_method="manual_rebuild")
@@ -219,9 +228,7 @@ def rebuild_now():
 @login_required
 def wipe_profile():
     """全量删除自己的画像 + corrections (从 0 开始)."""
-    with db() as conn:
-        u = conn.execute("SELECT role FROM users WHERE id = ?", (g.owner_id,)).fetchone()
-    if not u or u["role"] != "student":
+    if not _is_student_self():
         return jsonify({"error": "students_only"}), 403
     with db() as conn:
         n1 = conn.execute(

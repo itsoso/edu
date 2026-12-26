@@ -4,8 +4,9 @@
  * 当前周 review (markdown + highlights) + 历史时间轴.
  * 学生本人可重新生成 / 删除本周.
  */
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  ActivityIndicator,
   Alert,
   Pressable,
   RefreshControl,
@@ -23,6 +24,7 @@ import {
 import { useAuth } from '../lib/auth'
 import { useResponsive } from '../lib/responsive'
 import { colors } from '../lib/theme'
+import MathText from '../components/MathText'
 import MdViewer from '../components/MdViewer'
 
 export default function CoachScreen() {
@@ -36,6 +38,7 @@ export default function CoachScreen() {
   const [historyOpen, setHistoryOpen] = useState(false)
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   const loadReview = useCallback(async (week?: string | null) => {
     setLoading(true)
@@ -64,6 +67,38 @@ export default function CoachScreen() {
     loadReview(null)
     loadHistory()
   }, [loadReview, loadHistory])
+
+  // 生成中时每 3s 自动轮询，对齐 Web Coach 与 Mobile ReportsScreen
+  useEffect(() => {
+    const generating = Boolean(review?.exists && review?.status === 'generating')
+    if (pollRef.current) {
+      clearInterval(pollRef.current)
+      pollRef.current = null
+    }
+    if (!generating) return
+    let cancelled = false
+    pollRef.current = setInterval(async () => {
+      try {
+        const next = activeWeek
+          ? await api.getCoachWeek(activeWeek)
+          : await api.getCoachThisWeek()
+        if (cancelled) return
+        setReview(next)
+        if (next.status !== 'generating') {
+          void loadHistory()
+        }
+      } catch {
+        /* ignore transient poll error */
+      }
+    }, 3000)
+    return () => {
+      cancelled = true
+      if (pollRef.current) {
+        clearInterval(pollRef.current)
+        pollRef.current = null
+      }
+    }
+  }, [review?.exists, review?.status, activeWeek, loadHistory])
 
   async function onRefresh() {
     await Promise.all([loadReview(activeWeek), loadHistory()])
@@ -159,7 +194,8 @@ export default function CoachScreen() {
 
           {isGenerating && (
             <View style={styles.infoCard}>
-              <Text style={styles.infoText}>AI 正在写本周复盘, 一会儿来看.</Text>
+              <ActivityIndicator size="small" color={colors.brand} />
+              <Text style={styles.infoText}>AI 正在写本周复盘，完成后会自动刷新...</Text>
             </View>
           )}
 
@@ -302,9 +338,7 @@ function HighlightBlock({
         <Text style={styles.hEmpty}>—</Text>
       ) : (
         items.map((s, i) => (
-          <Text key={i} style={styles.hItem}>
-            • {s}
-          </Text>
+          <MathText key={i} text={`• ${s}`} style={styles.hItem} />
         ))
       )}
     </View>
@@ -336,6 +370,9 @@ const styles = StyleSheet.create({
     borderColor: colors.divider,
     borderRadius: 10,
     padding: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
   },
   infoText: { fontSize: 13, color: colors.slate600 },
 

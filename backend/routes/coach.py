@@ -73,11 +73,18 @@ def list_history():
     return jsonify(rows_to_dicts(rows))
 
 
+def _is_student_self() -> bool:
+    return (
+        not getattr(g, "read_only", False)
+        and getattr(g, "current_user", None) is not None
+        and g.current_user.get("role") == "student"
+    )
+
+
 @bp.post("/api/coach/this-week/regenerate")
 @login_required
 def regenerate_this_week():
-    target = _student_id_for(g.owner_id)
-    if target is None or target != g.owner_id:
+    if not _is_student_self():
         return jsonify({"error": "students_only"}), 403
     result = generate_for_user(g.owner_id, build_method="manual")
     return jsonify(result)
@@ -86,8 +93,7 @@ def regenerate_this_week():
 @bp.delete("/api/coach/week/<week_start>")
 @login_required
 def delete_week(week_start: str):
-    target = _student_id_for(g.owner_id)
-    if target is None or target != g.owner_id:
+    if not _is_student_self():
         return jsonify({"error": "students_only"}), 403
     with db() as conn:
         conn.execute(

@@ -1,15 +1,26 @@
 /**
  * MdViewer — 对齐 web 的 frontend/src/components/MdViewer.tsx.
  *
- * 纯展示, 无交互. 使用 react-native-markdown-display.
+ * 纯文本 Markdown 走原生 react-native-markdown-display（零 WebView 开销）；
+ * 检测到数学/科学公式时自动切换 MathText(markdown=true) 渲染完整 KaTeX + Markdown。
  */
-import React from 'react'
+import React, { useMemo } from 'react'
 import { StyleSheet } from 'react-native'
 import Markdown from 'react-native-markdown-display'
 import { colors } from '../lib/theme'
+import MathText from './MathText'
+import { splitMathSegments } from './mathHtml'
 
 export default function MdViewer({ markdown }: { markdown: string }) {
-  return <Markdown style={mdStyles}>{markdown || ''}</Markdown>
+  const text = markdown || ''
+  const hasMath = useMemo(
+    () => splitMathSegments(text).some((seg) => seg.isMath),
+    [text],
+  )
+  if (hasMath) {
+    return <MathText text={text} markdown style={mdStyles.body} />
+  }
+  return <Markdown style={mdStyles}>{text}</Markdown>
 }
 
 const mdStyles = StyleSheet.create({

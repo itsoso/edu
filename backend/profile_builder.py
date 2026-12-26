@@ -12,6 +12,7 @@
 """
 import json
 import logging
+import sqlite3
 import time
 import datetime as dt
 from collections import defaultdict
@@ -42,7 +43,9 @@ def _today() -> str:
 
 
 def _days_ago_iso(days: int) -> str:
-    return (dt.datetime.utcnow() - dt.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%fZ")
+    return (
+        dt.datetime.now(dt.timezone.utc).replace(tzinfo=None) - dt.timedelta(days=days)
+    ).strftime("%Y-%m-%dT%H:%M:%fZ")
 
 
 # ============================================================
@@ -155,25 +158,42 @@ def _aggregate_knowledge(conn, user_id: int) -> dict:
     try:
         from agent_feynman import get_understood_topics_for_profile
         understood = get_understood_topics_for_profile(conn, user_id)
+        mistake_ids = sorted({
+            u["source_id"] for u in understood
+            if u.get("source_table") == "mistakes" and u.get("source_id")
+        })
+        practice_ids = sorted({
+            u["source_id"] for u in understood
+            if u.get("source_table") == "practice_items" and u.get("source_id")
+        })
+        mistake_map: dict[int, tuple[str | None, str | None]] = {}
+        if mistake_ids:
+            ph = ",".join("?" for _ in mistake_ids)
+            for row in conn.execute(
+                f"SELECT id, subject, knowledge_point FROM mistakes "
+                f"WHERE owner_user_id = ? AND id IN ({ph})",
+                (user_id, *mistake_ids),
+            ).fetchall():
+                mistake_map[row["id"]] = (row["subject"], row["knowledge_point"])
+        practice_map: dict[int, tuple[str | None, str | None]] = {}
+        if practice_ids:
+            ph = ",".join("?" for _ in practice_ids)
+            for row in conn.execute(
+                f"""SELECT pi.id, ps.subject, ps.knowledge_point
+                    FROM practice_items pi JOIN practice_sets ps ON ps.id = pi.set_id
+                    WHERE ps.owner_user_id = ? AND pi.id IN ({ph})""",
+                (user_id, *practice_ids),
+            ).fetchall():
+                practice_map[row["id"]] = (row["subject"], row["knowledge_point"])
+
         for u in understood:
             sid = u["source_id"]
             stable = u["source_table"]
             subj = kp = None
             if stable == "mistakes" and sid:
-                row = conn.execute(
-                    "SELECT subject, knowledge_point FROM mistakes WHERE id = ? AND owner_user_id = ?",
-                    (sid, user_id),
-                ).fetchone()
-                if row:
-                    subj, kp = row["subject"], row["knowledge_point"]
+                subj, kp = mistake_map.get(sid, (None, None))
             elif stable == "practice_items" and sid:
-                row = conn.execute("""
-                    SELECT ps.subject, ps.knowledge_point
-                    FROM practice_items pi JOIN practice_sets ps ON ps.id = pi.set_id
-                    WHERE pi.id = ? AND ps.owner_user_id = ?
-                """, (sid, user_id)).fetchone()
-                if row:
-                    subj, kp = row["subject"], row["knowledge_point"]
+                subj, kp = practice_map.get(sid, (None, None))
             elif stable == "manual":
                 subj, kp = u.get("manual_subject"), u.get("manual_kp")
             if not subj or not kp:
@@ -393,11 +413,8 @@ PATTERN_PROMPT = """你是一个学习行为分析器, 分析一个初中生的�
 """
 
 
-def _extract_patterns_with_llm(
-    conn, user_id: int, previous_patterns: list, dismissed_ids: set
-) -> dict:
-    """调 LLM 抽 error_pattern. 失败返回空 diff (不阻断 build)."""
-    # 拉最近 7 天的错题 (公开字段, 题目内容能用 — 这不是反思/日记)
+def _fetch_recent_mistakes_for_patterns(conn, user_id: int) -> list[dict]:
+    """拉最近 7 天的错题 (公开字段, 题目内容能用 — 这不是反思/日记)."""
     rows = conn.execute("""
         SELECT id, subject, question_text, wrong_answer, correct_answer,
                reason, knowledge_point
@@ -407,14 +424,8 @@ def _extract_patterns_with_llm(
         ORDER BY created_at DESC
         LIMIT 30
     """, (user_id,)).fetchall()
-
-    if not rows:
-        return {"new_patterns": [], "reinforced": [], "weakening": []}
-
-    recent_mistakes = []
-    for r in rows:
-        # 截断, 控制 token
-        recent_mistakes.append({
+    return [
+        {
             "id": r["id"],
             "subject": r["subject"],
             "question_text": (r["question_text"] or "")[:200],
@@ -422,7 +433,17 @@ def _extract_patterns_with_llm(
             "correct_answer": (r["correct_answer"] or "")[:80],
             "reason": r["reason"],
             "knowledge_point": r["knowledge_point"],
-        })
+        }
+        for r in rows
+    ]
+
+
+def _extract_patterns_from_mistakes(
+    recent_mistakes: list[dict], previous_patterns: list, dismissed_ids: set
+) -> dict:
+    """无 DB 连接持有状态下调 LLM 抽 error_pattern. 失败返回空 diff (不阻断 build)."""
+    if not recent_mistakes:
+        return {"new_patterns": [], "reinforced": [], "weakening": []}
 
     input_blob = {
         "previous_patterns": [
@@ -462,6 +483,14 @@ def _extract_patterns_with_llm(
     except (LLMError, Exception) as e:
         log.warning("pattern LLM call failed: %s", e)
         return {"new_patterns": [], "reinforced": [], "weakening": []}
+
+
+def _extract_patterns_with_llm(
+    conn, user_id: int, previous_patterns: list, dismissed_ids: set
+) -> dict:
+    """兼容旧调用签名: 读取错题后调用 LLM 抽 pattern."""
+    recent_mistakes = _fetch_recent_mistakes_for_patterns(conn, user_id)
+    return _extract_patterns_from_mistakes(recent_mistakes, previous_patterns, dismissed_ids)
 
 
 # ============================================================
@@ -650,7 +679,7 @@ def _aggregate_agent_strategies(conn, user_id: int) -> dict:
         "feynman": {},
         "guardian": {},
         "preferred_action_hours": [],
-        "learned_at": dt.datetime.utcnow().isoformat() + "Z",
+        "learned_at": dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).isoformat() + "Z",
     }
 
     MIN_SAMPLE = 3
@@ -775,19 +804,21 @@ def _get_corrections(conn, user_id: int) -> tuple[set, dict]:
 def build_for_user(user_id: int, build_method: str = "cron_daily") -> dict:
     """对某个用户构建一次画像. 返回新版本元信息.
 
-    异常时记 log, 不抛出 (build job 不要 crash)."""
+    拆分为 3 阶段：短读事务 -> 释放连接后执行 LLM 调用 -> BEGIN IMMEDIATE 原子分配版本号落库，
+    彻底避免慢 LLM 期间长持 SQLite 连接，以及并发 build 碰撞 UNIQUE(owner_user_id, version)。
+    """
     start_t = time.time()
 
+    # Phase 1: 短读事务聚合所有量化数据，LLM 调用前立即关闭 DB 连接
     with db() as conn:
         settings = _get_settings(conn, user_id)
         if not settings["profile_enabled"]:
             log.info("user %s opted out of profile build", user_id)
             return {"skipped": True, "reason": "opted_out"}
 
-        previous_profile, prev_version = _get_previous_profile(conn, user_id)
+        previous_profile, _prev_version = _get_previous_profile(conn, user_id)
         dismissed, locked = _get_corrections(conn, user_id)
 
-        # Step 1
         knowledge = _aggregate_knowledge(conn, user_id)
         engagement = _aggregate_engagement(conn, user_id)
         cognitive = _aggregate_cognitive_style(conn, user_id)
@@ -795,73 +826,86 @@ def build_for_user(user_id: int, build_method: str = "cron_daily") -> dict:
             conn, user_id, settings["journal_volume_in_profile"]
         )
         agent_strategies = _aggregate_agent_strategies(conn, user_id)
+        recent_mistakes = _fetch_recent_mistakes_for_patterns(conn, user_id)
 
-        # Step 2
-        prev_patterns = previous_profile.get("error_patterns", []) or []
-        diff = _extract_patterns_with_llm(conn, user_id, prev_patterns, dismissed)
+    # Phase 2: 纯计算 + LLM 调用（不持有任何 DB 事务/锁）
+    prev_patterns = previous_profile.get("error_patterns", []) or []
+    diff = _extract_patterns_from_mistakes(recent_mistakes, prev_patterns, dismissed)
+    merged_patterns = _merge_patterns(prev_patterns, diff, dismissed)
 
-        # Step 3
-        merged_patterns = _merge_patterns(prev_patterns, diff, dismissed)
+    # Apply locked_values
+    for path, val in locked.items():
+        if path.startswith("knowledge."):
+            # path: knowledge.数学.一元二次方程.mastery
+            parts = path.split(".")
+            if len(parts) == 4 and parts[3] == "mastery":
+                subj, kp = parts[1], parts[2]
+                if subj in knowledge and kp in knowledge[subj]:
+                    knowledge[subj][kp]["mastery"] = float(val)
+                    knowledge[subj][kp]["locked_by_user"] = True
 
-        # Apply locked_values
-        for path, val in locked.items():
-            if path.startswith("knowledge."):
-                # path: knowledge.数学.一元二次方程.mastery
-                parts = path.split(".")
-                if len(parts) == 4 and parts[3] == "mastery":
-                    subj, kp = parts[1], parts[2]
-                    if subj in knowledge and kp in knowledge[subj]:
-                        knowledge[subj][kp]["mastery"] = float(val)
-                        knowledge[subj][kp]["locked_by_user"] = True
+    profile = {
+        "schema_version": SCHEMA_VERSION,
+        "computed_at": dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).isoformat() + "Z",
+        "data_window_days": WINDOW_DAYS,
+        "knowledge": knowledge,
+        "error_patterns": merged_patterns,
+        "cognitive_style": cognitive,
+        "engagement": engagement,
+        "self_narrative": narrative,
+        "agent_strategies": agent_strategies,
+        "user_corrections_count": len(dismissed) + len(locked),
+    }
 
-        profile = {
-            "schema_version": SCHEMA_VERSION,
-            "computed_at": dt.datetime.utcnow().isoformat() + "Z",
-            "data_window_days": WINDOW_DAYS,
-            "knowledge": knowledge,
-            "error_patterns": merged_patterns,
-            "cognitive_style": cognitive,
-            "engagement": engagement,
-            "self_narrative": narrative,
-            "agent_strategies": agent_strategies,
-            "user_corrections_count": len(dismissed) + len(locked),
-        }
+    summary, cost_usd = _generate_summary(profile)
 
-        # Step 4
-        summary, cost_usd = _generate_summary(profile)
+    # Phase 3: BEGIN IMMEDIATE 原子取 MAX(version)+1 落库 + GC（防并发 UNIQUE 冲突）
+    is_monthly = (dt.date.today().day == 1)
+    duration_ms = int((time.time() - start_t) * 1000)
+    profile_json = json.dumps(profile, ensure_ascii=False)
+    computed_from = f"window={WINDOW_DAYS}d patterns_window={RECENT_DAYS_FOR_PATTERNS}d"
 
-        # Step 5
-        new_version = prev_version + 1
-        # 月度快照: 每月 1 号自动 mark
-        is_monthly = (dt.date.today().day == 1)
+    new_version = 1
+    for attempt in range(5):
+        try:
+            with db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(version), 0) AS max_ver "
+                    "FROM student_profile WHERE owner_user_id = ?",
+                    (user_id,),
+                ).fetchone()
+                new_version = int(row["max_ver"]) + 1
+                conn.execute("""
+                    INSERT INTO student_profile
+                        (owner_user_id, version, profile_json, source_summary,
+                         computed_from, build_method, build_cost_usd, build_duration_ms,
+                         is_monthly_snapshot)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    user_id, new_version,
+                    profile_json,
+                    summary,
+                    computed_from,
+                    build_method,
+                    cost_usd,
+                    duration_ms,
+                    1 if is_monthly else 0,
+                ))
 
-        duration_ms = int((time.time() - start_t) * 1000)
-
-        conn.execute("""
-            INSERT INTO student_profile
-                (owner_user_id, version, profile_json, source_summary,
-                 computed_from, build_method, build_cost_usd, build_duration_ms,
-                 is_monthly_snapshot)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            user_id, new_version,
-            json.dumps(profile, ensure_ascii=False),
-            summary,
-            f"window={WINDOW_DAYS}d patterns_window={RECENT_DAYS_FOR_PATTERNS}d",
-            build_method,
-            cost_usd,
-            duration_ms,
-            1 if is_monthly else 0,
-        ))
-
-        # GC: 删 30 天前的非月度快照
-        conn.execute("""
-            DELETE FROM student_profile
-            WHERE owner_user_id = ?
-              AND created_at < date('now','-30 days')
-              AND is_monthly_snapshot = 0
-              AND version != ?
-        """, (user_id, new_version))
+                # GC: 删 30 天前的非月度快照
+                conn.execute("""
+                    DELETE FROM student_profile
+                    WHERE owner_user_id = ?
+                      AND created_at < date('now','-30 days')
+                      AND is_monthly_snapshot = 0
+                      AND version != ?
+                """, (user_id, new_version))
+            break
+        except sqlite3.IntegrityError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05 * (attempt + 1))
 
     log.info("profile build user=%s version=%s cost=%.4f duration=%dms",
              user_id, new_version, cost_usd, duration_ms)
