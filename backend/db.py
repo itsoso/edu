@@ -9,7 +9,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS health_sso_pending (
     state_hash TEXT PRIMARY KEY,
     browser_hash TEXT NOT NULL,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    next_path TEXT NOT NULL DEFAULT '/'
 );
 CREATE INDEX IF NOT EXISTS health_sso_pending_expiry ON health_sso_pending(expires_at);
 
@@ -791,6 +792,10 @@ def _run_migrations(conn):
     if _table_exists(conn, "scores"):
         if not _column_exists(conn, "scores", "subject_rank"):
             conn.execute("ALTER TABLE scores ADD COLUMN subject_rank INTEGER")
+    # health_sso_pending: 登录后回跳目标路径 (仅允许站内相对路径)
+    if _table_exists(conn, "health_sso_pending"):
+        if not _column_exists(conn, "health_sso_pending", "next_path"):
+            conn.execute("ALTER TABLE health_sso_pending ADD COLUMN next_path TEXT NOT NULL DEFAULT '/'")
     # desk_problem_logs: 结构化卡壳原因 + 中考知识图谱前驱溯源与 FIRe 隐式复盘减负列
     if _table_exists(conn, "desk_problem_logs"):
         if not _column_exists(conn, "desk_problem_logs", "stuck_reason"):

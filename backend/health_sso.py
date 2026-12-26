@@ -63,7 +63,7 @@ def verify_ticket(ticket, cfg, *, native=False):
             or claims['aud'] != cfg['origin'] or (not isinstance(claims['sub'], str) or claims['sub'] not in {cfg['subject'], *cfg['viewers']})
             or not isinstance(claims['state'], str) or not STATE_RE.fullmatch(claims['state'])
             or type(claims['iat']) is not int or type(claims['exp']) is not int
-            or not now - 60 <= claims['iat'] <= now
+            or not now - 60 <= claims['iat'] <= now + 5
             or not now < claims['exp'] <= claims['iat'] + 60):
         raise ValueError('invalid_ticket')
     return claims

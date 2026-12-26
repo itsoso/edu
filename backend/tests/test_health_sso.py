@@ -315,3 +315,95 @@ def test_sso_allows_all_desk_camera_write_endpoints_with_valid_camera_token_and_
             base_url=EDU,
             headers=bad_headers,
         ).status_code == 403
+
+
+def test_sso_preserves_safe_next_path_and_sets_persistent_session(configured):
+    client, _ = configured
+    start = client.get('/api/auth/health/start?next=%2Fdesk%3Ftab%3Dlive', base_url=EDU)
+    assert start.status_code == 302
+    state = parse_qs(urlsplit(start.location).query)['state'][0]
+    response = complete(client, ticket(state))
+    assert response.status_code == 303
+    assert response.location == '/desk?tab=live'
+    cookies = response.headers.getlist('Set-Cookie')
+    session_cookie = next(c for c in cookies if c.startswith('session='))
+    assert 'Max-Age=28800' in session_cookie or 'Expires=' in session_cookie
+
+
+@pytest.mark.parametrize('unsafe_next', [
+    '//evil.test/steal',
+    'https://evil.test/steal',
+    '/login?sso_error=retry',
+    '/register',
+    '/api/auth/logout',
+    '/\\evil.test',
+    '/' + 'a' * 200,
+])
+def test_sso_rejects_unsafe_next_paths(configured, unsafe_next):
+    client, _ = configured
+    start = client.get('/api/auth/health/start', query_string={'next': unsafe_next}, base_url=EDU)
+    assert start.status_code == 302
+    state = parse_qs(urlsplit(start.location).query)['state'][0]
+    response = complete(client, ticket(state))
+    assert response.status_code == 303
+    assert response.location == '/'
+
+
+def test_sso_browser_html_callback_error_redirects_cleanly_without_mutating_session(configured):
+    client, user = configured
+    state = begin(client)
+    proof = ticket(state)
+    # First submission succeeds and creates a valid session
+    first = client.post(
+        '/api/auth/health/callback',
+        data={'ticket': proof},
+        headers={'Origin': HEALTH, 'Accept': 'text/html,application/xhtml+xml'},
+        base_url=EDU,
+    )
+    assert first.status_code == 303
+    assert first.location == '/'
+    # Duplicate browser submission redirects to /login?sso_error=retry instead of raw JSON 400
+    # and never clears the already-valid session
+    dup = client.post(
+        '/api/auth/health/callback',
+        data={'ticket': proof},
+        headers={'Origin': HEALTH, 'Accept': 'text/html,application/xhtml+xml'},
+        base_url=EDU,
+    )
+    assert dup.status_code == 303
+    assert dup.location == '/login?sso_error=retry'
+    assert client.get('/api/auth/me', base_url=EDU).json['user']['id'] == user['id']
+
+    # Unauthenticated browser hitting expired/replayed callback gets friendly redirect and NO session
+    other = client.application.test_client()
+    other_state = begin(other)
+    from db import db
+    with db() as conn:
+        conn.execute('UPDATE health_sso_pending SET expires_at=0')
+    expired = other.post(
+        '/api/auth/health/callback',
+        data={'ticket': ticket(other_state)},
+        headers={'Origin': HEALTH, 'Accept': 'text/html'},
+        base_url=EDU,
+    )
+    assert expired.status_code == 303
+    assert expired.location == '/login?sso_error=retry'
+    assert other.get('/api/auth/me', base_url=EDU).json['user'] is None
+
+    # Invalid Origin STILL returns 400 even for HTML Accept and does not clear flow cookie
+    other_state2 = begin(other)
+    bad_origin = other.post(
+        '/api/auth/health/callback',
+        data={'ticket': ticket(other_state2)},
+        headers={'Origin': 'https://evil.test', 'Accept': 'text/html'},
+        base_url=EDU,
+    )
+    assert bad_origin.status_code == 400
+    assert complete(other, ticket(other_state2)).status_code == 303
+
+
+def test_sso_tolerates_minor_clock_skew(configured):
+    client, _ = configured
+    state = begin(client)
+    now = int(time.time())
+    assert complete(client, ticket(state, iat=now + 2, exp=now + 60)).status_code == 303

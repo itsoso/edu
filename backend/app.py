@@ -8,6 +8,7 @@ App 工厂, 负责:
 
 业务端点按域拆在 routes/ 目录下, 每个 blueprint 一个文件.
 """
+from datetime import timedelta
 import logging
 import os
 
@@ -65,6 +66,8 @@ def create_app() -> Flask:
     app.config["SECRET_KEY"] = get_secret_key()
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
     app.config["SESSION_COOKIE_HTTPONLY"] = True
+    # Health SSO 浏览器会话最长 8 小时，开启持久化 Cookie 避免重启浏览器/切换标签页后丢失
+    app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=8)
 
     import health_sso
     if health_sso.enabled():

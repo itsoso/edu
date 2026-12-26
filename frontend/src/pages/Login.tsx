@@ -1,16 +1,32 @@
 import { useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useAuth } from '../auth'
-import { HealthLogin, useLoginProvider } from '../healthAuth'
+import { HealthLogin, sanitizeNextPath, useLoginProvider } from '../healthAuth'
+
+type LoginLocationState = {
+  from?: {
+    pathname?: string
+    search?: string
+  }
+}
 
 export default function Login() {
   const { login } = useAuth()
   const nav = useNavigate()
+  const location = useLocation()
+  const [searchParams] = useSearchParams()
   const authProvider = useLoginProvider()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [err, setErr] = useState('')
   const [loading, setLoading] = useState(false)
+
+  const state = (location.state as LoginLocationState | null) ?? null
+  const fromPath = state?.from?.pathname
+    ? `${state.from.pathname}${state.from.search || ''}`
+    : searchParams.get('next')
+  const nextPath = sanitizeNextPath(fromPath)
+  const ssoError = searchParams.get('sso_error') || ''
 
   async function submit(e: React.FormEvent) {
     e.preventDefault()
@@ -18,7 +34,7 @@ export default function Login() {
     setLoading(true)
     try {
       await login(username.trim().toLowerCase(), password)
-      nav('/', { replace: true })
+      nav(nextPath, { replace: true })
     } catch (e: any) {
       const msg = String(e.message || e)
       if (msg.includes('invalid_credentials')) setErr('用户名或密码错误')
@@ -30,7 +46,7 @@ export default function Login() {
 
   if (authProvider.error) return <HealthLogin error={authProvider.error} />
   if (!authProvider.provider) return <p role="status" className="p-8 text-center">正在获取登录方式…</p>
-  if (authProvider.provider === 'health') return <HealthLogin />
+  if (authProvider.provider === 'health') return <HealthLogin nextPath={nextPath} ssoError={ssoError} />
 
   return (
     <div className="min-h-screen flex items-center justify-center p-4 bg-gradient-to-br from-brand-50 to-slate-100">
