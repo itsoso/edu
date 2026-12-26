@@ -445,6 +445,10 @@ export default function DeskCameraScreen({ navigation }: any) {
       if (!info || remotePausedRef.current || remoteEndedRef.current || captureInFlightRef.current) {
         return
       }
+      // 观测台尚未开题时，静默跳过自动笔迹草稿上传，避免 409 误报红错
+      if (hasNewStroke && !remoteProblemIdRef.current) {
+        return
+      }
       captureInFlightRef.current = true
       let tempUri: string | null = null
       try {
@@ -478,6 +482,9 @@ export default function DeskCameraScreen({ navigation }: any) {
         const code = String(e?.code || e?.message || '')
         if (e?.status === 401) {
           stopAndEndSession('伴学会话已结束，摄像头已自动关闭')
+        } else if (e?.status === 409) {
+          setError(null)
+          setStatusText('观测台尚未开题或已暂停，开题后将自动同步草稿')
         } else if (!code.includes('camera_busy') && !code.includes('camera_stopped')) {
           setStatusText('草稿同步失败，将在下次落笔或点击后重试')
           setError(`草稿同步失败：${e?.message || '网络或相机暂不可用'}`)

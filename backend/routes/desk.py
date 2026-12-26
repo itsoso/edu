@@ -259,6 +259,7 @@ def _run_draft_analyze_bg(snap: dict[str, Any]) -> None:
     vision = get_desk_vision()
     if not vision.configured():
         return
+    t0 = time.perf_counter()
     try:
         analysis = vision.analyze_draft(
             clean_image_bytes=snap["clean_frame_bytes"],
@@ -270,6 +271,13 @@ def _run_draft_analyze_bg(snap: dict[str, Any]) -> None:
         return
     desk_store.store_draft_preanalysis(
         snap["session_id"], snap["problem_id"], snap["draft_revision"], analysis
+    )
+    slip = analysis.get("suspected_copy_or_sign_error") or {}
+    logger.info(
+        "desk draft preanalyze sid=%s pid=%s rev=%s state=%s legible=%s slip=%s ms=%d",
+        snap["session_id"], snap["problem_id"], snap["draft_revision"],
+        analysis.get("progress_state"), bool(analysis.get("legible", True)),
+        bool(slip.get("found")), int((time.perf_counter() - t0) * 1000),
     )
 
 

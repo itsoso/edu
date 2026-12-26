@@ -507,15 +507,20 @@ export default function DeskCamera() {
   const handleSendDraftNow = useCallback(
     async (hasNewStroke = true) => {
       if (!paired || !cameraReady || remotePaused || remoteEnded || draftInFlightRef.current) return
-      const dataUrl = captureFrameDataUrl(1400, 0.82)
+      if (hasNewStroke && !remoteProblemIdRef.current) return
+      const dataUrl = captureFrameDataUrl(1200, 0.74)
       if (!dataUrl) return
       draftInFlightRef.current = true
       try {
         await api.uploadDeskDraftFrame(paired.sessionId, dataUrl, hasNewStroke, paired.cameraToken)
+        setError(null)
         setDraftCount((c) => c + 1)
         setStatusText(`草稿已同步 (${new Date().toLocaleTimeString()})`)
-      } catch {
-        /* 可能处于暂停态 */
+      } catch (err: any) {
+        if (err?.status === 409) {
+          setError(null)
+          setStatusText('观测台尚未开题或已暂停，开题后将自动同步草稿')
+        }
       } finally {
         draftInFlightRef.current = false
       }
@@ -611,6 +616,7 @@ export default function DeskCamera() {
       return
     }
     let cancelled = false
+    let consecForbidden = 0
     let timerId: number | null = null
 
     const pushOnce = async () => {
@@ -629,6 +635,7 @@ export default function DeskCamera() {
           const blob = await captureFrameBlob(720, 0.6)
           if (blob && !cancelled) {
             await api.uploadDeskLiveFrameBlob(paired.sessionId, blob, paired.cameraToken)
+            consecForbidden = 0
             const rtt = Date.now() - started
             if (!cancelled && mountedRef.current) {
               setLastLiveRttMs(rtt)
@@ -645,6 +652,17 @@ export default function DeskCamera() {
             stopCamera()
             setStatusText('伴学会话已结束，摄像头已自动关闭')
             return
+          }
+          if (err?.status === 403 && !cancelled) {
+            consecForbidden += 1
+            if (consecForbidden >= 3) {
+              cancelled = true
+              if (mountedRef.current) {
+                setError('实时画面推流权限受限 (403)，请重新配对或稍后重试')
+                setStatusText('实时画面推流受阻 (403)，请重新配对')
+              }
+              return
+            }
           }
           nextDelayMs = 1500
         } finally {

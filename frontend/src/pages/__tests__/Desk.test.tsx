@@ -1343,4 +1343,105 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       ;(window as any).SpeechSynthesisUtterance = origUtterance
     }
   })
+
+  it('Build 44: Web 观测台开会话与刷新配对码具备并发防连点互斥锁', async () => {
+    vi.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen4-max',
+      solver_configured: true,
+      solver_model: 'qwen4-max',
+      hint_model: 'qwen4-max',
+      solver_protocol: 'openai',
+    })
+    vi.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: null })
+    vi.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    vi.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+    })
+    vi.spyOn(api, 'getDeskYesterdayReview').mockResolvedValue({
+      total_pending: 0,
+      fire_compressed_count: 0,
+      items: [],
+    })
+    vi.spyOn(api, 'getDeskEveningPlan').mockResolvedValue({
+      study_date: '2026-12-26',
+      plan: null,
+      pacing: {
+        total_count: 0,
+        done_count: 0,
+        parked_count: 0,
+        remaining_count: 0,
+        remaining_est_min: 0,
+        remaining_hard_count: 0,
+        remaining_base_count: 0,
+        target_finish_time: '22:30',
+        projected_finish_time: '22:00',
+        buffer_min: 30,
+        recommended_hard_budget_min: 12,
+        needs_easy_first_sort: false,
+        tone: 'empty',
+        message: '',
+      },
+    })
+    vi.spyOn(api, 'listDeskTrustedCameras').mockResolvedValue([])
+
+    const createdSess = {
+      session_id: 'desk_web_44',
+      experiment_mode: 'A_timer' as const,
+      sleep_guard_enabled: true,
+      sleep_guard_hour: 22,
+      sleep_guard_active: false,
+      pair_code: 'AA44BB',
+      pair_code_expires_in: 600,
+      camera_connected: false,
+      camera_client: '',
+      paused: false,
+      occluded: false,
+      ended: false,
+      problem: null,
+    }
+    let resolveCreate!: (s: typeof createdSess) => void
+    const createSpy = vi.spyOn(api, 'createDeskSession').mockImplementation(
+      () => new Promise((resolve) => { resolveCreate = resolve })
+    )
+    let resolveRefresh!: (s: typeof createdSess) => void
+    const refreshSpy = vi.spyOn(api, 'refreshDeskPairCode').mockImplementation(
+      () => new Promise((resolve) => { resolveRefresh = resolve })
+    )
+
+    render(
+      <MemoryRouter>
+        <Desk />
+      </MemoryRouter>
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('生成摄像头配对码')).toBeInTheDocument()
+    })
+
+    const openBtn = screen.getByText('生成摄像头配对码')
+    fireEvent.click(openBtn)
+    fireEvent.click(openBtn)
+    expect(createSpy).toHaveBeenCalledTimes(1)
+    expect(screen.getByText('正在生成配对码…')).toBeDisabled()
+
+    resolveCreate(createdSess)
+    await waitFor(() => {
+      expect(screen.getByText('AA44BB')).toBeInTheDocument()
+    })
+
+    const refreshBtn = screen.getByText('刷新')
+    fireEvent.click(refreshBtn)
+    fireEvent.click(refreshBtn)
+    expect(refreshSpy).toHaveBeenCalledTimes(1)
+    expect(screen.getByText('刷新中…')).toBeDisabled()
+
+    resolveRefresh({ ...createdSess, pair_code: 'CC44DD' })
+    await waitFor(() => {
+      expect(screen.getByText('CC44DD')).toBeInTheDocument()
+    })
+  })
 })

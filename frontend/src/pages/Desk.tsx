@@ -134,8 +134,14 @@ export default function Desk() {
   const [sseDegraded, setSseDegraded] = useState(false)
   const [subQuestionFocus, setSubQuestionFocus] = useState<'' | '第(1)问' | '第(2)问' | '第(3)问'>('')
   const [remoteShutterBusy, setRemoteShutterBusy] = useState(false)
+  const [openingSession, setOpeningSession] = useState(false)
+  const [startingProblem, setStartingProblem] = useState(false)
+  const [refreshingPair, setRefreshingPair] = useState(false)
 
   const reqSeqRef = useRef(0)
+  const openingSessionRef = useRef(false)
+  const startingProblemRef = useRef(false)
+  const refreshingPairRef = useRef(false)
   const sheetScanSeqRef = useRef(0)
   const hintShownAtRef = useRef(0)
   const wakeLockRef = useRef<any>(null)
@@ -424,6 +430,9 @@ export default function Desk() {
   }
 
   const handleOpenSession = async () => {
+    if (openingSessionRef.current) return
+    openingSessionRef.current = true
+    setOpeningSession(true)
     setError(null)
     try {
       const st = await api.createDeskSession({
@@ -439,6 +448,26 @@ export default function Desk() {
       setShowCorrection(false)
     } catch (e: any) {
       setError(e?.message || '无法开启伴学会话')
+    } finally {
+      openingSessionRef.current = false
+      setOpeningSession(false)
+    }
+  }
+
+  const handleRefreshPairCode = async () => {
+    if (!session?.session_id || refreshingPairRef.current) return
+    const sid = session.session_id
+    refreshingPairRef.current = true
+    setRefreshingPair(true)
+    setError(null)
+    try {
+      const st = await api.refreshDeskPairCode(sid)
+      setSession((prev) => (!prev || prev.session_id === sid ? st : prev))
+    } catch (e: any) {
+      setError(e?.message || '刷新配对码失败')
+    } finally {
+      refreshingPairRef.current = false
+      setRefreshingPair(false)
     }
   }
 
@@ -461,6 +490,9 @@ export default function Desk() {
   }
 
   const handleStartProblem = async () => {
+    if (startingProblemRef.current) return
+    startingProblemRef.current = true
+    setStartingProblem(true)
     setError(null)
     try {
       let current = session
@@ -508,6 +540,9 @@ export default function Desk() {
       }
     } catch (e: any) {
       setError(e?.message || '开题失败')
+    } finally {
+      startingProblemRef.current = false
+      setStartingProblem(false)
     }
   }
 
@@ -1516,10 +1551,11 @@ export default function Desk() {
 
               <button
                 type="button"
+                disabled={startingProblem}
                 onClick={handleStartProblem}
-                className="w-full min-h-14 rounded-2xl bg-[#daf1ce] text-base font-semibold text-[#11392e] transition hover:bg-[#c8e8ba]"
+                className="w-full min-h-14 rounded-2xl bg-[#daf1ce] text-base font-semibold text-[#11392e] transition hover:bg-[#c8e8ba] disabled:opacity-50"
               >
-                开始这一题
+                {startingProblem ? '正在开题…' : '开始这一题'}
               </button>
 
               {/* 整页自动切题 & 本页题目快捷切换条 */}
@@ -1595,10 +1631,11 @@ export default function Desk() {
                     </p>
                     <button
                       type="button"
+                      disabled={openingSession}
                       onClick={handleOpenSession}
-                      className="min-h-11 rounded-2xl border border-[#32685b] bg-[#184138] px-4 text-sm font-medium text-[#e4f3e9] hover:bg-[#205448]"
+                      className="min-h-11 rounded-2xl border border-[#32685b] bg-[#184138] px-4 text-sm font-medium text-[#e4f3e9] hover:bg-[#205448] disabled:opacity-50"
                     >
-                      生成摄像头配对码
+                      {openingSession ? '正在生成配对码…' : '生成摄像头配对码'}
                     </button>
                   </>
                 ) : session.camera_connected ? (
@@ -1718,10 +1755,11 @@ export default function Desk() {
 
                     <button
                       type="button"
-                      onClick={() => void api.refreshDeskPairCode(session.session_id).then(setSession)}
-                      className="text-xs text-[#8fd4b6] underline"
+                      disabled={refreshingPair}
+                      onClick={() => void handleRefreshPairCode()}
+                      className="text-xs text-[#8fd4b6] underline disabled:opacity-50"
                     >
-                      重新生成配对码
+                      {refreshingPair ? '正在刷新配对码…' : '重新生成配对码'}
                     </button>
                   </div>
                 ) : (
@@ -1752,10 +1790,11 @@ export default function Desk() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => void api.refreshDeskPairCode(session.session_id).then(setSession)}
-                        className="min-h-10 rounded-xl border border-[#264b43] px-3 text-xs text-[#a8c5b8]"
+                        disabled={refreshingPair}
+                        onClick={() => void handleRefreshPairCode()}
+                        className="min-h-10 rounded-xl border border-[#264b43] px-3 text-xs text-[#a8c5b8] disabled:opacity-50"
                       >
-                        刷新
+                        {refreshingPair ? '刷新中…' : '刷新'}
                       </button>
                     </div>
                     {showHwGuide && (

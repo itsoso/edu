@@ -195,11 +195,12 @@ export default function DeskWebLiveView({
     let cancelled = false
     let inFlight = false
     let failCount = 0
+    let emptyTicks = 0
     let timerId: number | null = null
 
     const tick = async () => {
       if (cancelled) return
-      let nextDelayMs = 550
+      let nextDelayMs = emptyTicks >= 15 ? 2000 : 550
       let stopPolling = false
       if (!inFlight && document.visibilityState === 'visible') {
         inFlight = true
@@ -207,19 +208,35 @@ export default function DeskWebLiveView({
           const meta = await api.getDeskLiveFrameMeta(sessionId)
           if (cancelled) return
           failCount = 0
-          setLiveError(null)
           if (meta?.ended) {
             setLiveReady(false)
+            setLiveError(null)
             stopPolling = true
           } else if (meta?.paused) {
             setLiveReady(false)
+            setLiveError(null)
             nextDelayMs = 1500
           } else if (meta?.has_live_frame && meta.live_revision > latestRevRef.current) {
+            emptyTicks = 0
+            setLiveError(null)
             latestRevRef.current = meta.live_revision
             const back: 0 | 1 = frontSlotRef.current === 0 ? 1 : 0
             setSlots((prev) =>
               back === 0 ? [meta.live_revision, prev[1]] : [prev[0], meta.live_revision]
             )
+            nextDelayMs = 550
+          } else if (meta?.has_live_frame) {
+            emptyTicks = 0
+            setLiveError(null)
+            nextDelayMs = 550
+          } else {
+            emptyTicks += 1
+            if (emptyTicks >= 15) {
+              nextDelayMs = 2000
+              setLiveError('等待摄像头画面推流…可点「🔭 看一眼取景」或检查摄像头端提示')
+            } else {
+              setLiveError(null)
+            }
           }
         } catch (err: any) {
           if (cancelled) return
