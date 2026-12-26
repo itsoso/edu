@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
 import { api } from '../api'
+import { MarkdownMathContent } from '../components/MdViewer'
 import { usePolling } from '../hooks/usePolling'
 
 function currentMonth(): string {
@@ -244,7 +243,7 @@ export default function Reports() {
           {report.metrics && <MetricsBar metrics={report.metrics} />}
 
           <div className="bg-white border border-slate-200 rounded-lg p-6 md:p-8 md-content">
-            <ReactMarkdown remarkPlugins={[remarkGfm]}>{report.content_md || ''}</ReactMarkdown>
+            <MarkdownMathContent content={report.content_md || ''} />
           </div>
         </div>
       )}

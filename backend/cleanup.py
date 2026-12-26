@@ -126,6 +126,8 @@ def cleanup_old_signals() -> dict:
 
 
 STUCK_UPLOAD_MINUTES = 5
+STUCK_JOB_MINUTES = 10
+STUCK_JOB_MESSAGE = "任务中断 (可能是服务重启或超时), 请重试"
 
 
 def recover_stuck_uploads() -> dict:
@@ -149,6 +151,113 @@ def recover_stuck_uploads() -> dict:
         logger.warning("recovered %d stuck uploads (extracting/analyzing > %d min)",
                        n, STUCK_UPLOAD_MINUTES)
     return {"recovered": n}
+
+
+def recover_stuck_jobs() -> dict:
+    """全量异步 AI 任务僵尸自愈: 超过 STUCK_JOB_MINUTES 仍停在过渡态的任务自动重置为 failed 并提示重试.
+
+    同时顺手清理过期的 health_sso_pending 一次性登录记录.
+    """
+    cutoff = f"-{STUCK_JOB_MINUTES} minute"
+    recovered: dict[str, int] = {}
+    with db() as conn:
+        specs = [
+            (
+                "essays",
+                """UPDATE essays
+                   SET status = 'failed',
+                       error_message = COALESCE(NULLIF(error_message, ''), ?),
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE status IN ('ocr_processing', 'analyzing')
+                     AND COALESCE(updated_at, created_at) < datetime('now', ?)""",
+                (STUCK_JOB_MESSAGE, cutoff),
+            ),
+            (
+                "practice_sets",
+                """UPDATE practice_sets
+                   SET status = 'failed',
+                       error_message = COALESCE(NULLIF(error_message, ''), ?)
+                   WHERE status = 'generating'
+                     AND created_at < datetime('now', ?)""",
+                (STUCK_JOB_MESSAGE, cutoff),
+            ),
+            (
+                "monthly_reports",
+                """UPDATE monthly_reports
+                   SET status = 'failed',
+                       error_message = COALESCE(NULLIF(error_message, ''), ?)
+                   WHERE status = 'generating'
+                     AND created_at < datetime('now', ?)""",
+                (STUCK_JOB_MESSAGE, cutoff),
+            ),
+            (
+                "coach_reviews",
+                """UPDATE coach_reviews
+                   SET status = 'failed',
+                       error_message = COALESCE(NULLIF(error_message, ''), ?)
+                   WHERE status = 'generating'
+                     AND created_at < datetime('now', ?)""",
+                (STUCK_JOB_MESSAGE, cutoff),
+            ),
+            (
+                "daily_tips",
+                """UPDATE daily_tips
+                   SET status = 'failed',
+                       error_message = COALESCE(NULLIF(error_message, ''), ?)
+                   WHERE status = 'generating'
+                     AND created_at < datetime('now', ?)""",
+                (STUCK_JOB_MESSAGE, cutoff),
+            ),
+            (
+                "scan_solve_jobs",
+                """UPDATE scan_solve_jobs
+                   SET status = 'failed',
+                       error_code = COALESCE(NULLIF(error_code, ''), 'job_interrupted'),
+                       error_message = COALESCE(NULLIF(error_message, ''), ?),
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE status = 'processing'
+                     AND COALESCE(updated_at, created_at) < datetime('now', ?)""",
+                (STUCK_JOB_MESSAGE, cutoff),
+            ),
+            (
+                "essay_model_jobs",
+                """UPDATE essay_model_jobs
+                   SET status = 'failed',
+                       error_code = COALESCE(NULLIF(error_code, ''), 'job_interrupted'),
+                       error_message = COALESCE(NULLIF(error_message, ''), ?),
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE status = 'processing'
+                     AND COALESCE(updated_at, created_at) < datetime('now', ?)""",
+                (STUCK_JOB_MESSAGE, cutoff),
+            ),
+            (
+                "journal_media",
+                """UPDATE journal_media
+                   SET analysis_status = 'failed',
+                       error_message = COALESCE(NULLIF(error_message, ''), ?)
+                   WHERE analysis_status IN ('extracting_frames', 'analyzing')
+                     AND created_at < datetime('now', ?)""",
+                (STUCK_JOB_MESSAGE, cutoff),
+            ),
+        ]
+        for name, sql, params in specs:
+            cur = conn.execute(sql, params)
+            cnt = cur.rowcount or 0
+            if cnt:
+                recovered[name] = cnt
+        expired_sso = conn.execute(
+            "DELETE FROM health_sso_pending WHERE expires_at <= ?",
+            (int(time.time()),),
+        ).rowcount or 0
+    total = sum(recovered.values())
+    if total or expired_sso:
+        logger.warning(
+            "recovered %d stuck async jobs (%s), pruned %d expired health_sso_pending",
+            total,
+            recovered,
+            expired_sso,
+        )
+    return {"recovered_total": total, "by_table": recovered, "expired_sso_pruned": expired_sso}
 
 
 # 画像 build 触发器: 上次成功 build 的日期
@@ -318,6 +427,7 @@ def _cleanup_loop():
             cleanup_old_journal_media()
             cleanup_old_signals()
             recover_stuck_uploads()
+            recover_stuck_jobs()
             maybe_build_profiles()
             maybe_run_tutor()
             maybe_run_curator()

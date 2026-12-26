@@ -4,10 +4,11 @@
  * 当前周 markdown + highlights, 学生本人可重新生成 / 删除, 历史时间轴.
  */
 import { useCallback, useEffect, useState } from 'react'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
 import { api, CoachHistoryEntry, CoachReview } from '../api'
 import { useAuth } from '../auth'
+import MathText from '../components/MathText'
+import { MarkdownMathContent } from '../components/MdViewer'
+import { usePolling } from '../hooks/usePolling'
 
 export default function Coach() {
   const { user } = useAuth()
@@ -85,6 +86,21 @@ export default function Coach() {
   const isDone = review?.exists && review?.status === 'done'
   const isGenerating = review?.exists && review?.status === 'generating'
   const isFailed = review?.exists && review?.status === 'failed'
+
+  usePolling(
+    async () => {
+      const r = activeWeek
+        ? await api.getCoachWeek(activeWeek)
+        : await api.getCoachThisWeek()
+      setReview(r)
+      if (!r?.exists || r.status !== 'generating') {
+        void loadHistory()
+      }
+      return r
+    },
+    (r) => Boolean(r?.exists && r.status === 'generating'),
+    { interval: 3000, enabled: Boolean(isGenerating) }
+  )
 
   return (
     <div className="space-y-6 max-w-3xl">
@@ -169,9 +185,7 @@ export default function Coach() {
 
       {isDone && (
         <div className="bg-white border border-slate-200 rounded-lg p-6 md:p-8 md-content">
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>
-            {review?.content_md || ''}
-          </ReactMarkdown>
+          <MarkdownMathContent content={review?.content_md || ''} />
         </div>
       )}
 
@@ -267,7 +281,7 @@ function HighlightBlock({
       ) : (
         <ul className="text-sm text-slate-800 space-y-1 leading-relaxed">
           {items.map((s, i) => (
-            <li key={i}>• {s}</li>
+            <li key={i}>• <MathText text={s} /></li>
           ))}
         </ul>
       )}
