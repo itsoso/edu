@@ -25,6 +25,7 @@ from flask import Blueprint, Response, g, jsonify, request, stream_with_context
 from auth import get_current_user_id, load_current_user, login_required, student_only
 from background import submit as bg_submit
 from db import db, rows_to_dicts
+from http_utils import json_body
 from desk_knowledge_graph import (
     NODE_BY_ID,
     apply_fire_outcome,
@@ -184,7 +185,7 @@ def _read_uploaded_image_bytes(max_bytes: int = MAX_FRAME_BYTES) -> bytes | None
         if not raw or len(raw) > max_bytes:
             return None
         return raw
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     b64 = payload.get("image_b64") or ""
     if not b64 or not isinstance(b64, str):
         return None
@@ -309,7 +310,7 @@ def desk_config_status():
 @bp.post("/api/desk/sessions")
 @student_only
 def create_desk_session():
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     s = desk_store.create_session(
         owner_user_id=g.owner_id,
         experiment_mode=payload.get("experiment_mode", "A_timer"),
@@ -327,7 +328,7 @@ def post_camera_telemetry(session_id: str):
     s, err = _resolve_camera_or_student_session(session_id)
     if err:
         return err
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     ok = desk_store.update_camera_telemetry(
         s,
         battery_pct=payload.get("battery_pct"),
@@ -344,7 +345,7 @@ def post_camera_telemetry(session_id: str):
 @student_only
 def update_desk_preferences(session_id: str):
     """实时切换会话级偏好（如草稿防呆静默哨兵开关）."""
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     s = desk_store.update_preferences(
         session_id=session_id,
         owner_user_id=g.owner_id,
@@ -398,7 +399,7 @@ def scan_desk_sheet(session_id: str):
     if not s or s.ended:
         return jsonify({"error": "session_not_found"}), 404
 
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     use_sheet_frame = bool(payload.get("use_sheet_frame", False))
     use_preview = bool(payload.get("use_preview", False))
     import_to_plan = bool(payload.get("import_to_plan", True))
@@ -509,7 +510,7 @@ def select_desk_sheet_problem(session_id: str):
     if not sheet_bytes:
         return jsonify({"error": "no_sheet_frame"}), 404
 
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     item_id = str(payload.get("item_id") or "").strip()
     matched = next((it for it in (s.sheet_items or []) if it.get("id") == item_id), None)
 
@@ -614,7 +615,7 @@ def get_desk_session(session_id: str):
 @student_only
 def issue_camera_command(session_id: str):
     """由观测台远程触发摄像头拍照 (capture_clean / capture_draft / capture_preview / capture_sheet)，支持实时画面单题选区直裁."""
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     action = str(payload.get("action", "")).strip()
     if action not in ("capture_clean", "capture_draft", "capture_preview", "capture_sheet"):
         return jsonify({"error": "invalid_camera_action"}), 400
@@ -633,7 +634,7 @@ def issue_camera_command(session_id: str):
 @student_only
 def update_camera_settings(session_id: str):
     """从观测台远程调整摄像头裁切变焦、画面旋转、抗反光曝光、实时预览开关与低亮省电罩."""
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     s = desk_store.update_camera_settings(
         session_id=session_id,
         owner_user_id=g.owner_id,
@@ -761,7 +762,7 @@ def end_desk_session(session_id: str):
 @bp.post("/api/desk/sessions/<session_id>/problem")
 @student_only
 def start_desk_problem(session_id: str):
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     s = desk_store.start_problem(
         session_id=session_id,
         owner_user_id=g.owner_id,
@@ -784,7 +785,7 @@ def start_desk_problem_from_mistake(session_id: str):
     """从已沉淀的错题或微复盘日志一键上灯杆重做（渐进撤脚手架：限 1 条线索或 0 提示独立挑战）."""
     from constants import UPLOAD_DIR
 
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     explicit_mistake_id = _safe_int(payload.get("mistake_id"), 0) or None
     mistake_id = explicit_mistake_id
     review_log_id = _safe_int(payload.get("review_log_id"), 0) or None
@@ -908,7 +909,7 @@ def start_desk_problem_from_mistake(session_id: str):
 @bp.post("/api/desk/sessions/<session_id>/pause")
 @student_only
 def pause_desk_session(session_id: str):
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     paused = bool(payload.get("paused", True))
     s = desk_store.set_paused(session_id, g.owner_id, paused)
     if not s:
@@ -1013,7 +1014,7 @@ def _client_ip() -> str:
 def pair_camera():
     """iPhone 采集端消费一次性 6 位配对码, 换取本会话专属的临时 camera_token (可选同时绑定固定灯杆机位)."""
     ip = _client_ip()
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     code = payload.get("code", "")
     client_kind = payload.get("client", "web")
     remember_device = bool(payload.get("remember_device", False))
@@ -1039,7 +1040,7 @@ def bind_trusted_camera(session_id: str):
     s, err = _resolve_camera_or_student_session(session_id)
     if err:
         return err
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     device_name = str(payload.get("device_name") or "灯杆观察眼").strip()[:40]
     client_type = str(payload.get("client") or s.camera_client or "ios-app").strip()[:24]
     bound = _create_trusted_camera(
@@ -1078,7 +1079,7 @@ def auto_connect_camera():
         device_name = str(row["device_name"])
         client_type = str(row["client_type"] or "ios-app")
 
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     client_kind = str(payload.get("client") or client_type or "ios-app")[:24]
     attached = desk_store.attach_trusted_camera(owner_uid, client_kind=client_kind)
     if not attached:
@@ -1247,7 +1248,7 @@ def retry_desk_presolve(session_id: str):
 @student_only
 def crop_clean_frame(session_id: str):
     """学生在 iPad 框选一页多题中的单道原题，纯内存裁剪后立即重新 T0 识题与预解."""
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     crop_region = payload.get("crop_region")
     if not isinstance(crop_region, dict):
         return jsonify({"error": "invalid_crop_region"}), 400
@@ -1293,7 +1294,7 @@ def upload_draft_frame(session_id: str):
         return jsonify({"error": "invalid_image"}), 400
     has_new_stroke_raw = request.form.get("has_new_stroke")
     if has_new_stroke_raw is None:
-        payload = request.get_json(silent=True) or {}
+        payload = json_body()
         has_new_stroke = bool(payload.get("has_new_stroke", True))
     else:
         has_new_stroke = has_new_stroke_raw not in ("0", "false", "False")
@@ -1315,7 +1316,7 @@ def post_observation(session_id: str):
     s, err = _resolve_camera_or_student_session(session_id)
     if err:
         return err
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     event = str(payload.get("event", "idle_tick")).strip()
     if event not in ("hand_occluded", "paper_moved", "visible", "new_stroke", "repeated_erase", "idle_tick"):
         return jsonify({"error": "invalid_event"}), 400
@@ -1390,7 +1391,7 @@ def request_desk_hint():
     响应严格限定在 {action, question, region, show_clean_diagram, hint_level, hints_used, max_hints, revision, source}.
     绝不返回完整答案、解析或蓝图.
     """
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     session_id = str(payload.get("session_id", "")).strip()
     problem_id = payload.get("problem_id")
     request_seq = max(0, _safe_int(payload.get("request_seq"), 0))
@@ -1774,7 +1775,7 @@ def request_desk_hint():
 def verify_desk_solution(session_id: str):
     """写完后秒核对解答（绝不消耗提示次数，错时只指第一个偏差点、严禁剧透答案）."""
     t_verify_start = time.perf_counter()
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     inline_draft_b64 = payload.get("draft_image_b64")
     inline_draft_bytes: bytes | None = None
     if isinstance(inline_draft_b64, str) and inline_draft_b64.strip():
@@ -1976,7 +1977,7 @@ def _save_mistake_clean_image(raw: bytes | None) -> str | None:
 @student_only
 def finish_desk_problem(session_id: str):
     """结束当前题并记录轻量日志; 仅当 save_to_mistakes=true 时才写入错题本 (沉淀卡壳类型、线索与原题图, 绝不塞入答案或草稿)."""
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     parked = bool(payload.get("parked", False))
     park_note = str(payload.get("park_note") or "").strip()[:240]
     save_to_mistakes = bool(payload.get("save_to_mistakes", False))
@@ -2332,7 +2333,7 @@ def desk_experiment_stats():
 @student_only
 def generate_weekend_drill():
     """周末同类微练闭环: 按近两周最高频卡壳类型出 2-3 道「只写第一步」突破题（支持数学 / 科学筛选）."""
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     days = max(1, min(60, _safe_int(payload.get("days"), 14)))
     count = max(1, min(3, _safe_int(payload.get("count"), 3)))
     focus_reason = str(payload.get("focus_reason") or "").strip()
@@ -2579,7 +2580,7 @@ def desk_yesterday_review():
 @student_only
 def update_transfer_check(log_id: int):
     """次日迁移检验打卡: 盖住旧稿, 记录独立写出第一步 (step1_ok) 或完整做对 (full_ok)."""
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     status = str(payload.get("transfer_status", "")).strip()
     if status not in ("pending", "step1_ok", "full_ok", "skipped"):
         return jsonify({"error": "invalid_transfer_status"}), 400
@@ -2798,7 +2799,7 @@ def get_desk_evening_plan():
 @student_only
 def upsert_desk_evening_plan():
     """创建或更新今晚作业防熬夜编排（支持一键按先易后难排好）."""
-    payload = request.get_json(silent=True) or {}
+    payload = json_body()
     today_str = dt.date.today().isoformat()
     target_time = _sanitize_target_time(payload.get("target_finish_time"))
     items = _sanitize_evening_items(payload.get("items"))

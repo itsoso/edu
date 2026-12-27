@@ -13,6 +13,7 @@ from werkzeug.utils import secure_filename
 
 from db import db, row_to_dict
 from auth import login_required
+from http_utils import json_body
 from llm import (
     get_llm, LLMError,
     EXTRACT_MISTAKES_PROMPT, FULL_ANALYSIS_PROMPT,
@@ -345,7 +346,8 @@ def _is_stuck(row) -> bool:
     try:
         # sqlite CURRENT_TIMESTAMP 是 'YYYY-MM-DD HH:MM:SS' (UTC)
         dt = datetime.datetime.fromisoformat(ts.replace(" ", "T"))
-        return (datetime.datetime.utcnow() - dt).total_seconds() > 300
+        now_utc = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        return (now_utc - dt).total_seconds() > 300
     except Exception:
         return False
 
@@ -395,7 +397,7 @@ def full_analysis_of_upload(upload_id):
 @login_required
 def save_extracted_mistakes(upload_id):
     """把 extract 结果里选中的错题批量写入 mistakes 表."""
-    payload = request.get_json(force=True) or {}
+    payload = json_body()
     indices = payload.get("indices")
     if indices is None:
         return jsonify({"error": "indices required"}), 400

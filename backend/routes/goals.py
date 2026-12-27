@@ -11,6 +11,7 @@ from flask import Blueprint, jsonify, request, abort, g
 
 from db import db, row_to_dict, rows_to_dicts
 from auth import login_required
+from http_utils import json_body
 
 bp = Blueprint("goals", __name__)
 
@@ -57,7 +58,7 @@ def get_weekly_goal(week_start):
 @login_required
 def upsert_weekly_goal():
     """创建/更新本周目标."""
-    payload = request.get_json(force=True) or {}
+    payload = json_body()
     week_start = payload.get("week_start")
     goal_text = (payload.get("goal_text") or "").strip()
     focus_type = payload.get("focus_type")

@@ -84,7 +84,10 @@ def _get_latest_profile(conn, user_id: int) -> tuple[dict, int] | None:
 
 def _get_active_suggestion(conn, user_id: int) -> dict | None:
     """正在 pending 的建议. 已 accept/dismiss 的不算; 24h 前的算过期."""
-    cutoff = (dt.datetime.utcnow() - dt.timedelta(hours=SUGGESTION_TTL_HOURS)).isoformat()
+    cutoff = (
+        dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+        - dt.timedelta(hours=SUGGESTION_TTL_HOURS)
+    ).isoformat()
     row = conn.execute("""
         SELECT * FROM agent_actions
         WHERE owner_user_id = ?
@@ -124,7 +127,10 @@ def _row_to_suggestion(row) -> dict:
 
 def _kind_in_cooldown(conn, user_id: int, kind: str) -> bool:
     cooldown_h = KIND_COOLDOWN_HOURS.get(kind, 24)
-    cutoff = (dt.datetime.utcnow() - dt.timedelta(hours=cooldown_h)).isoformat()
+    cutoff = (
+        dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+        - dt.timedelta(hours=cooldown_h)
+    ).isoformat()
     row = conn.execute("""
         SELECT 1 FROM agent_actions
         WHERE owner_user_id = ?

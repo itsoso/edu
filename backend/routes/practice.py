@@ -11,6 +11,7 @@ from flask import Blueprint, jsonify, request, abort, g
 
 from db import db, row_to_dict, rows_to_dicts
 from auth import login_required
+from http_utils import json_body
 from llm import (
     get_llm, LLMError,
     GENERATE_PRACTICE_PROMPT, GRADE_PRACTICE_PROMPT,
@@ -118,7 +119,7 @@ def list_practice_tags():
 @login_required
 def update_practice_set(set_id):
     """更新 practice_set 标签 (目前仅开放 tags 编辑)."""
-    payload = request.get_json(force=True) or {}
+    payload = json_body()
     raw_tags = payload.get("tags")
     if raw_tags is None:
         return jsonify({"error": "tags_required"}), 400
@@ -222,8 +223,12 @@ def _run_generate_practice_bg(
 @login_required
 def generate_practice_from_mistake(mid):
     """异步创建训练题集. 立即返回占位 set (status=generating) + 空 items."""
-    payload = request.get_json(force=True) or {}
-    count = max(1, min(int(payload.get("count", 3)), 6))
+    payload = json_body()
+    try:
+        raw_count = int(payload.get("count", 3))
+    except (TypeError, ValueError):
+        raw_count = 3
+    count = max(1, min(raw_count, 6))
 
     set_id = _create_practice_set_for_mistake(g.owner_id, mid, count)
     if set_id is None:
@@ -238,7 +243,11 @@ def _create_practice_set_for_mistake(owner_id: int, mid: int, count: int) -> int
     """共享 helper: 给一道错题创建一个 practice_set (status=generating) + 提交后台 LLM 任务.
     返回 set_id 或 None (mistake 不存在/不属本人).
     """
-    count = max(1, min(int(count), 6))
+    try:
+        raw_count = int(count)
+    except (TypeError, ValueError):
+        raw_count = 3
+    count = max(1, min(raw_count, 6))
     with db() as conn:
         mrow = conn.execute(
             "SELECT * FROM mistakes WHERE id = ? AND owner_user_id = ?",
@@ -272,7 +281,7 @@ def _create_practice_set_for_mistake(owner_id: int, mid: int, count: int) -> int
 @bp.post("/api/practice/items/<int:item_id>/grade")
 @login_required
 def grade_practice_item(item_id):
-    payload = request.get_json(force=True) or {}
+    payload = json_body()
     student_answer = (payload.get("student_answer") or "").strip()
     if not student_answer:
         return jsonify({"error": "empty_answer"}), 400
@@ -309,7 +318,12 @@ def grade_practice_item(item_id):
         return jsonify({"error": "llm_error", "detail": str(e)}), 502
 
     is_correct = 1 if data.get("correct") else 0
-    score = int(data.get("score") or (100 if is_correct else 0))
+    raw_score = data.get("score")
+    try:
+        score = int(round(float(raw_score))) if raw_score is not None and raw_score != "" else (100 if is_correct else 0)
+    except (TypeError, ValueError):
+        score = 100 if is_correct else 0
+    score = max(0, min(score, 100))
     feedback = data.get("feedback") or ""
 
     with db() as conn:

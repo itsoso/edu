@@ -15,6 +15,7 @@ from flask import Blueprint, jsonify, request, g
 
 from auth import login_required
 from db import db, rows_to_dicts
+from http_utils import json_body
 
 bp = Blueprint("signals", __name__)
 log = logging.getLogger(__name__)
@@ -128,7 +129,7 @@ def post_signals():
     返回: { ok: true, accepted: N, dropped: N }
     失败的事件不报错 (signals are best-effort), 只记 log.
     """
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     events = body.get("events")
     if not isinstance(events, list):
         return jsonify({"ok": False, "error": "events_must_be_list"}), 400
@@ -228,7 +229,7 @@ def put_profile_settings():
     """更新 opt-out 偏好. 请求体: { signals_enabled, profile_enabled, journal_volume_in_profile }, 任一可选."""
     if not _is_student_self():
         return jsonify({"error": "students_only"}), 403
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     fields = {}
     for k in ("signals_enabled", "profile_enabled", "journal_volume_in_profile"):
         if k in body:

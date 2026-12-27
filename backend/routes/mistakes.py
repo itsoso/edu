@@ -9,6 +9,7 @@ from werkzeug.utils import secure_filename
 
 from db import db, rows_to_dicts
 from auth import login_required
+from http_utils import json_body
 from llm import get_llm, LLMError, SCAN_SOLVE_PROMPT, parse_json_or_retry
 from llm_audit import llm_audit
 from background import submit as bg_submit
@@ -106,7 +107,7 @@ def get_mistake_image(mid: int):
 @bp.post("/api/mistakes")
 @login_required
 def create_mistake():
-    payload = request.get_json(force=True) or {}
+    payload = json_body()
     if not payload.get("subject") or not payload.get("reason"):
         abort(400, "subject and reason required")
     with db() as conn:
@@ -133,7 +134,7 @@ def create_mistake():
 @bp.put("/api/mistakes/<int:mid>")
 @login_required
 def update_mistake(mid):
-    payload = request.get_json(force=True) or {}
+    payload = json_body()
     with db() as conn:
         row = conn.execute(
             "SELECT owner_user_id FROM mistakes WHERE id = ?", (mid,)

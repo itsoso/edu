@@ -402,7 +402,7 @@ def _evaluate(convo: list) -> dict:
 
 
 def _now_iso() -> str:
-    return dt.datetime.utcnow().isoformat() + "Z"
+    return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).isoformat() + "Z"
 
 
 # ============================================================

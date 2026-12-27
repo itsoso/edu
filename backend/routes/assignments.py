@@ -19,6 +19,7 @@ from flask import Blueprint, jsonify, request, abort, g
 
 from db import db, row_to_dict, rows_to_dicts
 from auth import login_required
+from http_utils import json_body
 
 bp = Blueprint("assignments", __name__)
 
@@ -111,7 +112,7 @@ def list_assignments():
 @bp.post("/api/assignments")
 @login_required
 def create_assignment():
-    payload = request.get_json(force=True) or {}
+    payload = json_body()
     title = (payload.get("title") or "").strip()
     if not title:
         return jsonify({"error": "title_required"}), 400
@@ -154,7 +155,7 @@ def update_assignment(aid):
 
     权限: 学生可改自己作为接收方的; 家长可改自己布置的.
     """
-    payload = request.get_json(force=True) or {}
+    payload = json_body()
     me = g.current_user
     with db() as conn:
         row = conn.execute(

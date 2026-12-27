@@ -6,6 +6,7 @@ from flask import Blueprint, jsonify, request, abort, g
 
 from db import db, row_to_dict, rows_to_dicts
 from auth import login_required
+from http_utils import json_body
 from llm import get_llm, LLMError, DAILY_TIP_PROMPT
 from llm_audit import llm_audit
 from background import submit as bg_submit
@@ -101,7 +102,7 @@ def upsert_task_override(task_id):
       "custom_minutes": 30           # 同上
     }
     """
-    payload = request.get_json(force=True) or {}
+    payload = json_body()
     week_start = payload.get("week_start")
     action = payload.get("action")
     if not week_start or len(week_start) != 10:
@@ -206,7 +207,7 @@ def list_checkins():
 @bp.post("/api/checkins")
 @login_required
 def upsert_checkin():
-    payload = request.get_json(force=True) or {}
+    payload = json_body()
     task_id = payload.get("task_id")
     date_str = payload.get("checkin_date")
     if not task_id or not date_str:

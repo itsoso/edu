@@ -7,6 +7,7 @@ from flask import Blueprint, jsonify, request, g
 from auth import login_required
 from constants import SUBJECTS
 from db import db
+from http_utils import json_body
 from agent_feynman import start_session, add_turn, finish_session
 
 bp = Blueprint("feynman", __name__)
@@ -26,7 +27,7 @@ def start():
     - 传 subject + knowledge_point (+ learned_from): 主动声明知识点, source_table 视为 'manual'
     - 全不传: 空 manual session (保留向后兼容)
     """
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     source_table = body.get("source_table")
     source_id = body.get("source_id")
     subject = body.get("subject")
@@ -79,7 +80,7 @@ def start():
 @login_required
 def turn(session_id: int):
     """body: { student_answer }"""
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     answer = body.get("student_answer", "")
     result = add_turn(g.owner_id, session_id, answer)
     if "error" in result:

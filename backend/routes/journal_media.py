@@ -18,6 +18,7 @@ from werkzeug.utils import secure_filename
 
 from db import db, row_to_dict, rows_to_dicts
 from auth import login_required
+from http_utils import json_body
 from llm import get_llm, LLMError, parse_json_or_retry
 from llm_audit import llm_audit
 from background import submit as bg_submit
@@ -223,7 +224,7 @@ def delete_journal_media(mid):
 @bp.post("/api/journal/media/<int:mid>/link")
 @login_required
 def link_journal_media(mid):
-    payload = request.get_json(force=True) or {}
+    payload = json_body()
     reflection_id = payload.get("reflection_id")
     with db() as conn:
         row = conn.execute(
@@ -323,7 +324,7 @@ def _run_video_analysis_bg(media_id: int, file_path_str: str,
 @login_required
 def analyze_journal_media(mid):
     """触发 AI 分析视频. 要求 body 里有 prompt. 异步 202."""
-    payload = request.get_json(force=True) or {}
+    payload = json_body()
     prompt = (payload.get("prompt") or "").strip()
     if not prompt:
         return jsonify({"error": "prompt_required"}), 400

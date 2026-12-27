@@ -15,6 +15,7 @@ from werkzeug.utils import secure_filename
 
 from db import db, row_to_dict, rows_to_dicts
 from auth import login_required
+from http_utils import json_body
 from llm import (
     get_llm, LLMError,
     ESSAY_OCR_PROMPT, ESSAY_OCR_MULTI_PROMPT, ESSAY_ANALYSIS_PROMPT,
@@ -196,7 +197,7 @@ def _create_from_file():
 
 
 def _create_from_text():
-    payload = request.get_json(force=True) or {}
+    payload = json_body()
     content = (payload.get("content") or "").strip()
     if not content:
         return jsonify({"error": "empty_content"}), 400
@@ -313,7 +314,7 @@ def get_essay_file(eid):
 @bp.put("/api/essays/<int:eid>")
 @login_required
 def update_essay(eid):
-    payload = request.get_json(force=True) or {}
+    payload = json_body()
     with db() as conn:
         row = conn.execute(
             "SELECT owner_user_id FROM essays WHERE id = ?", (eid,)

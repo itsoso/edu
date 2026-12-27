@@ -237,3 +237,59 @@ def test_auth_login_and_join_code_rate_limiting(client, helpers):
     )
     assert ok.status_code == 200
     assert "no-store" in (ok.headers.get("Cache-Control") or "")
+
+
+def test_malformed_and_non_dict_json_bodies_never_500_and_api_errors_are_json(client, helpers, monkeypatch):
+    """非 JSON 体、JSON 数组/标量体以及 /api/* 404/400 均必须返回结构化 JSON，绝不抛 500 或 HTML。"""
+    import routes.practice as practice_route
+    from db import db
+
+    # 畸形非 JSON 与 JSON 数组发给登录接口 -> 401 JSON (绝不 500 或 HTML 400)
+    r_bad = client.post("/api/auth/login", data="not-json{{{", content_type="application/json")
+    assert r_bad.status_code == 401
+    assert r_bad.is_json
+
+    r_arr = client.post("/api/auth/login", data="[1, 2, 3]", content_type="application/json")
+    assert r_arr.status_code == 401
+    assert r_arr.is_json
+
+    # /api/* 404 返回 JSON 而非 Werkzeug HTML 页
+    r_404 = client.get("/api/does-not-exist-xyz")
+    assert r_404.status_code == 404
+    assert r_404.is_json and "error" in r_404.get_json()
+
+    # 登录后对写接口发送非 dict JSON & 非法 count/score 均不 500
+    alice = helpers.register_student(client, username="alice")
+    r_exam = client.post("/api/exams", data="[1, 2]", content_type="application/json")
+    assert r_exam.status_code == 400
+    assert r_exam.is_json
+
+    m = client.post(
+        "/api/mistakes",
+        json={"subject": "数学", "reason": "计算错", "question_text": "1+1=?"},
+    ).get_json()
+    monkeypatch.setattr(practice_route, "bg_submit", lambda *a, **kw: None)
+    r_gen = client.post(f"/api/mistakes/{m['id']}/generate-practice", json={"count": "invalid"})
+    assert r_gen.status_code == 202
+
+    # 批改接口当 LLM 返回非数字 score 时回退而不 500
+    with db() as conn:
+        pset = conn.execute(
+            "INSERT INTO practice_sets (owner_user_id, title, subject, status) VALUES (?, 't', '数学', 'done')",
+            (alice["id"],),
+        ).lastrowid
+        item_id = conn.execute(
+            "INSERT INTO practice_items (set_id, question_text, expected_answer) VALUES (?, '1+1=?', '2')",
+            (pset,),
+        ).lastrowid
+
+    class FakeLLM:
+        model = "fake"
+        def chat(self, *a, **kw):
+            return json.dumps({"correct": True, "score": "满分", "feedback": "很好"})
+
+    monkeypatch.setattr(practice_route, "get_llm", lambda: FakeLLM())
+    r_grade = client.post(f"/api/practice/items/{item_id}/grade", json={"student_answer": "2"})
+    assert r_grade.status_code == 200
+    assert r_grade.get_json()["score"] == 100
+

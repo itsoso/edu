@@ -9,6 +9,7 @@ from flask import Blueprint, jsonify, request, g
 
 from auth import login_required
 from db import db, row_to_dict, rows_to_dicts
+from http_utils import json_body
 from profile_builder import build_for_user, build_for_all_users
 
 bp = Blueprint("profile", __name__)
@@ -133,7 +134,7 @@ def post_correction():
     if not _is_student_self():
         return jsonify({"error": "students_only"}), 403
 
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     field_path = body.get("field_path")
     action = body.get("action")
     reason = (body.get("reason") or "").strip()[:200]

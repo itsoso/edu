@@ -3,6 +3,7 @@ from flask import Blueprint, jsonify, request, abort, g
 
 from db import db, row_to_dict
 from auth import login_required
+from http_utils import json_body
 from constants import FULL_MARKS
 from exam_insights import build_latest_exam_insight
 
@@ -67,7 +68,7 @@ def list_exams():
 @bp.post("/api/exams")
 @login_required
 def create_exam():
-    payload = request.get_json(force=True) or {}
+    payload = json_body()
     name = payload.get("exam_name")
     if not name:
         abort(400, "exam_name required")

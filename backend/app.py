@@ -14,6 +14,7 @@ import os
 
 from flask import Flask, request, jsonify
 from flask_cors import CORS
+from werkzeug.exceptions import HTTPException
 
 # 生产环境 gunicorn 把 stdout/stderr 捕获到 /var/log/edu/backend.{log,err}
 # 这里统一配 basicConfig 让各模块的 logger 都能输出到那里
@@ -128,6 +129,12 @@ def create_app() -> Flask:
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
         response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
         return response
+
+    @app.errorhandler(HTTPException)
+    def handle_api_http_exception(exc: HTTPException):
+        if request.path.startswith("/api/"):
+            return jsonify({"error": exc.description or exc.name.lower()}), exc.code
+        return exc
 
     # 注册 blueprints
     for bp in (auth_bp, health_sso_bp, exams_bp, tasks_bp, mistakes_bp,

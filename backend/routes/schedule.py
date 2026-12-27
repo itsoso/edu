@@ -11,6 +11,7 @@ from flask import Blueprint, jsonify, request, g
 
 from db import db, row_to_dict, rows_to_dicts
 from auth import login_required
+from http_utils import json_body
 
 bp = Blueprint("schedule", __name__)
 
@@ -134,7 +135,7 @@ def list_children():
 @bp.post("/api/schedule/courses")
 @login_required
 def create_course():
-    p = request.get_json(force=True) or {}
+    p = json_body()
     fields, err = _payload(p)
     if err:
         return jsonify({"error": err}), 400
@@ -156,7 +157,7 @@ def create_course():
 @bp.put("/api/schedule/courses/<int:cid>")
 @login_required
 def update_course(cid):
-    p = request.get_json(force=True) or {}
+    p = json_body()
     fields, err = _payload(p)
     if err:
         return jsonify({"error": err}), 400

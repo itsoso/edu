@@ -7,6 +7,7 @@ from flask import Blueprint, jsonify, request, g
 
 from auth import login_required
 from db import db, rows_to_dicts
+from http_utils import json_body
 from exam_insights import build_latest_exam_insight
 from agent_tutor import (
     maybe_generate_for_user,
@@ -280,7 +281,7 @@ def dismiss_suggestion(action_id: int):
     """记 user_response='dismissed' + 可选 reason."""
     if not _is_student_self():
         return jsonify({"error": "students_only"}), 403
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     reason = (body.get("reason") or "").strip()[:200]
 
     with db() as conn:
@@ -310,7 +311,7 @@ def snooze_agent():
     """暂停 agent N 天. body: { days: 7 } 0=取消暂停."""
     if not _is_student_self():
         return jsonify({"error": "students_only"}), 403
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     days = body.get("days", 7)
     try:
         days = int(days)

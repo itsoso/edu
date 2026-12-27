@@ -6,6 +6,7 @@ import time
 from flask import Blueprint, jsonify, request, abort, session, g
 
 from db import db
+from http_utils import json_body
 from auth import (
     authenticate, create_student, create_parent,
     load_current_user, public_user, login_required, issue_token,
@@ -99,7 +100,7 @@ def health():
 @bp.post("/api/auth/register")
 def register():
     ip = _auth_client_ip()
-    data = request.get_json(force=True) or {}
+    data = json_body()
     role = data.get("role")
     username = (data.get("username") or "").strip().lower()
     password = data.get("password") or ""
@@ -141,7 +142,7 @@ def login():
     ip = _auth_client_ip()
     if _is_auth_rate_limited("login", ip):
         return _rate_limited_response()
-    data = request.get_json(force=True) or {}
+    data = json_body()
     username = (data.get("username") or "").strip().lower()
     password = data.get("password") or ""
     with db() as conn:
@@ -168,7 +169,7 @@ def token_login():
     Token 有效期 30 天, 客户端应存在 expo-secure-store.
     """
     ip = _auth_client_ip()
-    data = request.get_json(force=True) or {}
+    data = json_body()
     import health_sso
     if health_sso.enabled():
         if not isinstance(data, dict):
@@ -204,7 +205,7 @@ def token_login():
 def token_register():
     """移动端注册, 成功后直接返回 token (等同 register + token-login)."""
     ip = _auth_client_ip()
-    data = request.get_json(force=True) or {}
+    data = json_body()
     role = data.get("role")
     username = (data.get("username") or "").strip().lower()
     password = data.get("password") or ""
@@ -250,7 +251,7 @@ def delete_me():
     要求在 body 里附带 {"password": "当前密码"} 二次确认.
     学生账号被删后, 绑定它的家长账号变成孤立 (student_id → NULL).
     """
-    data = request.get_json(force=True) or {}
+    data = json_body()
     password = data.get("password") or ""
     username = g.current_user["username"]
 

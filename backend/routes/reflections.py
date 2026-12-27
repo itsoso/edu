@@ -18,6 +18,7 @@ from flask import Blueprint, jsonify, request, abort, g
 
 from db import db, row_to_dict, rows_to_dicts
 from auth import login_required
+from http_utils import json_body
 
 bp = Blueprint("reflections", __name__)
 
@@ -88,7 +89,7 @@ def upsert_reflection():
       "content": "..."
     }
     """
-    payload = request.get_json(force=True) or {}
+    payload = json_body()
     kind = payload.get("kind")
     content = (payload.get("content") or "").strip()
 

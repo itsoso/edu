@@ -8,6 +8,7 @@ import logging
 from flask import Blueprint, jsonify, request, g
 
 from auth import login_required
+from http_utils import json_body
 from agent_reflector import generate_question
 
 bp = Blueprint("reflector", __name__)
@@ -22,7 +23,7 @@ def post_question():
     """body: { source_table, source_id }
     返回: { question, trigger, source_table, source_id, llm }
     """
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     source_table = body.get("source_table")
     source_id = body.get("source_id")
 
