@@ -1002,12 +1002,10 @@ def stream_desk_events(session_id: str):
 # ---------------------------------------------------------------------------
 
 def _client_ip() -> str:
+    # 生产由 Nginx 无条件覆写 X-Real-IP；避免直接信任客户端可任意伪造的 X-Forwarded-For 绕过配对限流
     real_ip = (request.headers.get("X-Real-IP") or "").strip()
     if real_ip:
         return real_ip
-    fwd = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    if fwd:
-        return fwd
     return request.remote_addr or "unknown"
 
 

@@ -189,7 +189,9 @@ def get_journal_media_file(mid):
     p = JOURNAL_UPLOAD_DIR / row["file_path"]
     if not p.exists():
         abort(404)
-    return send_from_directory(JOURNAL_UPLOAD_DIR, row["file_path"])
+    resp = send_from_directory(JOURNAL_UPLOAD_DIR, row["file_path"])
+    resp.headers["Cache-Control"] = "private, no-store"
+    return resp
 
 
 @bp.delete("/api/journal/media/<int:mid>")

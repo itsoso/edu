@@ -18,6 +18,14 @@ bp = Blueprint("agent", __name__)
 log = logging.getLogger(__name__)
 
 
+def _is_student_self() -> bool:
+    return (
+        not getattr(g, "read_only", False)
+        and getattr(g, "current_user", None) is not None
+        and g.current_user.get("role") == "student"
+    )
+
+
 def _build_next_mistake_action(conn, owner_id: int):
     row = conn.execute(
         """SELECT
@@ -212,6 +220,8 @@ def get_today_suggestion():
 @login_required
 def refresh_suggestion():
     """主动触发一次 — 让用户能手动 "再来一条"."""
+    if not _is_student_self():
+        return jsonify({"error": "students_only"}), 403
     # 先把现有的 mark expired (用户主动放弃)
     with db() as conn:
         existing = _get_active_suggestion(conn, g.owner_id)
@@ -233,6 +243,8 @@ def accept_suggestion(action_id: int):
 
     返回 { ok, action_result } — frontend 据此跳转或刷新.
     """
+    if not _is_student_self():
+        return jsonify({"error": "students_only"}), 403
     with db() as conn:
         row = conn.execute(
             "SELECT * FROM agent_actions WHERE id = ?", (action_id,),
@@ -266,6 +278,8 @@ def accept_suggestion(action_id: int):
 @login_required
 def dismiss_suggestion(action_id: int):
     """记 user_response='dismissed' + 可选 reason."""
+    if not _is_student_self():
+        return jsonify({"error": "students_only"}), 403
     body = request.get_json(silent=True) or {}
     reason = (body.get("reason") or "").strip()[:200]
 
@@ -294,6 +308,8 @@ def dismiss_suggestion(action_id: int):
 @login_required
 def snooze_agent():
     """暂停 agent N 天. body: { days: 7 } 0=取消暂停."""
+    if not _is_student_self():
+        return jsonify({"error": "students_only"}), 403
     body = request.get_json(silent=True) or {}
     days = body.get("days", 7)
     try:

@@ -287,9 +287,14 @@ def _bound_parent_id(conn, student_id: int) -> int | None:
 
 
 def scan_for_user(student_id: int) -> dict:
-    """跑所有 detector, 命中的写 alert (双视角各一)."""
-    written = []
-    parent_id = None
+    """跑所有 detector, 命中的写 alert (双视角各一).
+
+    分 3 阶段：短读事务检测异常 -> 释放连接后调用 LLM 润色文案 -> 短写事务落库，
+    避免在 SQLite 写锁期间阻塞于外部 LLM 网络请求。
+    """
+    pending: list[tuple[str, int, dict]] = []
+
+    # Phase 1: 短读事务跑 detectors 与去重检查
     with db() as conn:
         parent_id = _bound_parent_id(conn, student_id)
         for det in DETECTORS:
@@ -301,34 +306,39 @@ def scan_for_user(student_id: int) -> dict:
             if not hit:
                 continue
             cat = hit["category"]
-
-            # 学生视角
             if not _has_recent_alert(conn, student_id, "student", cat):
-                msg = _generate_wording(cat, "student", hit["evidence"])
-                expires = (dt.date.today() + dt.timedelta(days=ALERT_TTL_DAYS)).isoformat()
-                conn.execute("""
-                    INSERT INTO guardian_alerts
-                        (owner_user_id, target_user_id, severity, category,
-                         title, message, evidence_json, audience, expires_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'student', ?)
-                """, (student_id, student_id, hit["severity"], cat,
-                      ALERT_TITLES.get(cat, cat), msg,
-                      json.dumps(hit["evidence"], ensure_ascii=False), expires))
-                written.append({"audience": "student", "category": cat})
-
-            # 家长视角
+                pending.append(("student", student_id, hit))
             if parent_id and not _has_recent_alert(conn, student_id, "parent", cat):
-                msg = _generate_wording(cat, "parent", hit["evidence"])
-                expires = (dt.date.today() + dt.timedelta(days=ALERT_TTL_DAYS)).isoformat()
-                conn.execute("""
-                    INSERT INTO guardian_alerts
-                        (owner_user_id, target_user_id, severity, category,
-                         title, message, evidence_json, audience, expires_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'parent', ?)
-                """, (student_id, parent_id, hit["severity"], cat,
-                      ALERT_TITLES.get(cat, cat), msg,
-                      json.dumps(hit["evidence"], ensure_ascii=False), expires))
-                written.append({"audience": "parent", "category": cat})
+                pending.append(("parent", parent_id, hit))
+
+    if not pending:
+        return {"written": [], "count": 0}
+
+    # Phase 2: 无 DB 连接状态下生成文案 (可能调用外部 LLM)
+    expires = (dt.date.today() + dt.timedelta(days=ALERT_TTL_DAYS)).isoformat()
+    prepared: list[tuple[str, int, dict, str]] = []
+    for audience, target_uid, hit in pending:
+        msg = _generate_wording(hit["category"], audience, hit["evidence"])
+        prepared.append((audience, target_uid, hit, msg))
+
+    # Phase 3: 短写事务二次去重后落库
+    written = []
+    with db() as conn:
+        for audience, target_uid, hit, msg in prepared:
+            cat = hit["category"]
+            if _has_recent_alert(conn, student_id, audience, cat):
+                continue
+            conn.execute("""
+                INSERT INTO guardian_alerts
+                    (owner_user_id, target_user_id, severity, category,
+                     title, message, evidence_json, audience, expires_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                student_id, target_uid, hit["severity"], cat,
+                ALERT_TITLES.get(cat, cat), msg,
+                json.dumps(hit["evidence"], ensure_ascii=False), audience, expires,
+            ))
+            written.append({"audience": audience, "category": cat})
     return {"written": written, "count": len(written)}
 
 

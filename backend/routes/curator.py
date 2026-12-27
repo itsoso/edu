@@ -11,6 +11,14 @@ bp = Blueprint("curator", __name__)
 log = logging.getLogger(__name__)
 
 
+def _is_student_self() -> bool:
+    return (
+        not getattr(g, "read_only", False)
+        and getattr(g, "current_user", None) is not None
+        and g.current_user.get("role") == "student"
+    )
+
+
 @bp.get("/api/curator/today")
 @login_required
 def get_today():
@@ -36,6 +44,8 @@ def get_today():
 @login_required
 def refresh_today():
     """强制重新生成今日 (清掉 pending, 已 complete/dismiss 的保留)."""
+    if not _is_student_self():
+        return jsonify({"error": "students_only"}), 403
     result = curate_for_user(g.owner_id, force=True)
     return jsonify(result)
 
@@ -43,6 +53,8 @@ def refresh_today():
 @bp.post("/api/curator/items/<int:item_id>/complete")
 @login_required
 def mark_complete(item_id: int):
+    if not _is_student_self():
+        return jsonify({"error": "students_only"}), 403
     with db() as conn:
         row = conn.execute(
             "SELECT owner_user_id, status FROM curated_items WHERE id = ?",
@@ -65,6 +77,8 @@ def mark_complete(item_id: int):
 @bp.post("/api/curator/items/<int:item_id>/dismiss")
 @login_required
 def mark_dismiss(item_id: int):
+    if not _is_student_self():
+        return jsonify({"error": "students_only"}), 403
     with db() as conn:
         row = conn.execute(
             "SELECT owner_user_id, status FROM curated_items WHERE id = ?",

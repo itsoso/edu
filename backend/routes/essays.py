@@ -290,6 +290,8 @@ def get_essay_file(eid):
         idx = int(request.args.get("idx", 0))
     except (TypeError, ValueError):
         idx = 0
+    if idx < 0:
+        abort(404)
     if idx == 0:
         rel = row["file_path"]
     else:
@@ -303,7 +305,9 @@ def get_essay_file(eid):
     p = ESSAY_UPLOAD_DIR / rel
     if not p.exists():
         abort(404)
-    return send_from_directory(ESSAY_UPLOAD_DIR, rel)
+    resp = send_from_directory(ESSAY_UPLOAD_DIR, rel)
+    resp.headers["Cache-Control"] = "private, no-store"
+    return resp
 
 
 @bp.put("/api/essays/<int:eid>")

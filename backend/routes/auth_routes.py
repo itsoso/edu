@@ -1,4 +1,8 @@
 """Auth + health check endpoints."""
+from collections import defaultdict, deque
+import threading
+import time
+
 from flask import Blueprint, jsonify, request, abort, session, g
 
 from db import db
@@ -9,6 +13,71 @@ from auth import (
 from plan_template import install_plan_for_student
 
 bp = Blueprint("auth", __name__)
+
+_AUTH_FAIL_WINDOW_SEC = 300
+_AUTH_FAIL_MAX = 15
+_auth_fail_lock = threading.Lock()
+_auth_failures: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+
+
+def _auth_client_ip() -> str:
+    # Nginx 生产配置无条件覆写 X-Real-IP；未经过反代时回退到 remote_addr，不信任可伪造的 X-Forwarded-For
+    real_ip = (request.headers.get("X-Real-IP") or "").strip()
+    if real_ip:
+        return real_ip
+    return request.remote_addr or "unknown"
+
+
+def _prune_failures(q: deque[float], now: float) -> None:
+    cutoff = now - _AUTH_FAIL_WINDOW_SEC
+    while q and q[0] < cutoff:
+        q.popleft()
+
+
+def _is_auth_rate_limited(bucket: str, ip: str) -> bool:
+    now = time.monotonic()
+    key = (bucket, ip)
+    with _auth_fail_lock:
+        q = _auth_failures.get(key)
+        if not q:
+            return False
+        _prune_failures(q, now)
+        if not q:
+            _auth_failures.pop(key, None)
+            return False
+        return len(q) >= _AUTH_FAIL_MAX
+
+
+def _record_auth_failure(bucket: str, ip: str) -> None:
+    now = time.monotonic()
+    key = (bucket, ip)
+    with _auth_fail_lock:
+        q = _auth_failures[key]
+        _prune_failures(q, now)
+        q.append(now)
+
+
+def _clear_auth_failures(bucket: str, ip: str) -> None:
+    with _auth_fail_lock:
+        _auth_failures.pop((bucket, ip), None)
+
+
+def reset_auth_rate_limit() -> None:
+    with _auth_fail_lock:
+        _auth_failures.clear()
+
+
+def _rate_limited_response():
+    resp = jsonify({"error": "too_many_attempts"})
+    resp.headers["Retry-After"] = str(_AUTH_FAIL_WINDOW_SEC)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp, 429
+
+
+def _no_store_json(payload: dict, status: int = 200):
+    resp = jsonify(payload)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp, status
 
 @bp.before_request
 def enforce_health_authentication():
@@ -29,6 +98,7 @@ def health():
 
 @bp.post("/api/auth/register")
 def register():
+    ip = _auth_client_ip()
     data = request.get_json(force=True) or {}
     role = data.get("role")
     username = (data.get("username") or "").strip().lower()
@@ -38,6 +108,8 @@ def register():
         abort(400, "missing fields")
     if len(password) < 6:
         return jsonify({"error": "password_too_short"}), 400
+    if role == "parent" and _is_auth_rate_limited("join_code", ip):
+        return _rate_limited_response()
     try:
         with db() as conn:
             if role == "student":
@@ -54,24 +126,32 @@ def register():
                 if not code:
                     return jsonify({"error": "join_code_required"}), 400
                 info = create_parent(conn, username, password, display_name, code)
+                _clear_auth_failures("join_code", ip)
                 session["user_id"] = info["id"]
                 user = load_current_user(conn)
-        return jsonify({"user": public_user(user)})
+        return _no_store_json({"user": public_user(user)})
     except ValueError as e:
+        if str(e) == "invalid_join_code":
+            _record_auth_failure("join_code", ip)
         return jsonify({"error": str(e)}), 400
 
 
 @bp.post("/api/auth/login")
 def login():
+    ip = _auth_client_ip()
+    if _is_auth_rate_limited("login", ip):
+        return _rate_limited_response()
     data = request.get_json(force=True) or {}
     username = (data.get("username") or "").strip().lower()
     password = data.get("password") or ""
     with db() as conn:
         user = authenticate(conn, username, password)
     if not user:
+        _record_auth_failure("login", ip)
         return jsonify({"error": "invalid_credentials"}), 401
+    _clear_auth_failures("login", ip)
     session["user_id"] = user["id"]
-    return jsonify({"user": public_user(user)})
+    return _no_store_json({"user": public_user(user)})
 
 
 @bp.post("/api/auth/logout")
@@ -87,6 +167,7 @@ def token_login():
     客户端用 Authorization: Bearer <token> 访问后续 API.
     Token 有效期 30 天, 客户端应存在 expo-secure-store.
     """
+    ip = _auth_client_ip()
     data = request.get_json(force=True) or {}
     import health_sso
     if health_sso.enabled():
@@ -105,19 +186,24 @@ def token_login():
         response = jsonify(user=public_user(user), token=issue_health_token(cfg))
         response.headers['Cache-Control'] = 'no-store'
         return response
+    if _is_auth_rate_limited("login", ip):
+        return _rate_limited_response()
     username = (data.get("username") or "").strip().lower()
     password = data.get("password") or ""
     with db() as conn:
         user = authenticate(conn, username, password)
     if not user:
+        _record_auth_failure("login", ip)
         return jsonify({"error": "invalid_credentials"}), 401
+    _clear_auth_failures("login", ip)
     token = issue_token(user["id"])
-    return jsonify({"user": public_user(user), "token": token})
+    return _no_store_json({"user": public_user(user), "token": token})
 
 
 @bp.post("/api/auth/token-register")
 def token_register():
     """移动端注册, 成功后直接返回 token (等同 register + token-login)."""
+    ip = _auth_client_ip()
     data = request.get_json(force=True) or {}
     role = data.get("role")
     username = (data.get("username") or "").strip().lower()
@@ -127,6 +213,8 @@ def token_register():
         abort(400, "missing fields")
     if len(password) < 6:
         return jsonify({"error": "password_too_short"}), 400
+    if role == "parent" and _is_auth_rate_limited("join_code", ip):
+        return _rate_limited_response()
     try:
         with db() as conn:
             if role == "student":
@@ -141,13 +229,16 @@ def token_register():
                 if not code:
                     return jsonify({"error": "join_code_required"}), 400
                 info = create_parent(conn, username, password, display_name, code)
+                _clear_auth_failures("join_code", ip)
                 user_id = info["id"]
             user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
             from db import row_to_dict
             user = row_to_dict(user_row)
         token = issue_token(user_id)
-        return jsonify({"user": public_user(user), "token": token})
+        return _no_store_json({"user": public_user(user), "token": token})
     except ValueError as e:
+        if str(e) == "invalid_join_code":
+            _record_auth_failure("join_code", ip)
         return jsonify({"error": str(e)}), 400
 
 

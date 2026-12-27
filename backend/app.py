@@ -122,6 +122,13 @@ def create_app() -> Flask:
             return jsonify(error='invalid_request_origin'), 403
         return None
 
+    @app.after_request
+    def add_security_headers(response):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        return response
+
     # 注册 blueprints
     for bp in (auth_bp, health_sso_bp, exams_bp, tasks_bp, mistakes_bp,
                uploads_bp, practice_bp, reports_bp, content_bp,

@@ -510,13 +510,19 @@ def get_daily_tip():
         if not get_llm().configured():
             return jsonify({"exists": False, "skipped": True, "reason": "llm_not_configured"})
 
-        # 创建占位
+        # 创建占位（INSERT OR IGNORE 防止并发首刷碰撞 UNIQUE(owner_user_id, tip_date) 抛 500）
         context = _collect_tip_context(conn, g.owner_id)
         cur = conn.execute(
-            """INSERT INTO daily_tips (owner_user_id, tip_date, content, status)
+            """INSERT OR IGNORE INTO daily_tips (owner_user_id, tip_date, content, status)
                VALUES (?, ?, '', 'generating')""",
             (g.owner_id, today_str),
         )
+        if cur.rowcount == 0:
+            existing = conn.execute(
+                "SELECT * FROM daily_tips WHERE owner_user_id = ? AND tip_date = ?",
+                (g.owner_id, today_str),
+            ).fetchone()
+            return jsonify(row_to_dict(existing)), 200
         tip_id = cur.lastrowid
         row = conn.execute("SELECT * FROM daily_tips WHERE id = ?", (tip_id,)).fetchone()
 

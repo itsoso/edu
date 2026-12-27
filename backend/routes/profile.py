@@ -240,12 +240,12 @@ def wipe_profile():
     return jsonify({"ok": True, "deleted_profiles": n1, "deleted_corrections": n2})
 
 
-# ---------- admin ----------
+# ---------- admin / self-diagnostics ----------
 
 @bp.get("/api/admin/profile-stats")
 @login_required
 def admin_profile_stats():
-    """监控用. 任何登录用户都能看 (本系统就你们一家三口)."""
+    """仅返回当前归属学生本人的画像统计（严格租户隔离，不暴露其他账号数据）."""
     with db() as conn:
         rows = conn.execute("""
             SELECT
@@ -256,14 +256,18 @@ def admin_profile_stats():
                 AVG(build_cost_usd) AS avg_cost_usd,
                 AVG(build_duration_ms) AS avg_duration_ms
             FROM student_profile
+            WHERE owner_user_id = ?
             GROUP BY owner_user_id
-        """).fetchall()
+        """, (g.owner_id,)).fetchall()
     return jsonify(rows_to_dicts(rows))
 
 
 @bp.post("/api/admin/profile/build-all")
 @login_required
 def admin_build_all():
-    """手动触发全员 build (调试用)."""
-    results = build_for_all_users()
-    return jsonify({"results": results})
+    """仅允许学生本人触发自己的画像重建（防止跨租户越权与全库 LLM 放大 DoS）."""
+    if not _is_student_self():
+        return jsonify({"error": "students_only"}), 403
+    r = build_for_user(g.owner_id, build_method="manual_rebuild")
+    r["user_id"] = g.owner_id
+    return jsonify({"results": [r]})

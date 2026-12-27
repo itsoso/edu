@@ -400,6 +400,7 @@ def maybe_generate_for_user(user_id: int, force: bool = False) -> dict:
 
     返回: {generated: bool, reason?: str, suggestion?: {...}}
     """
+    # Phase 1: 短读事务做规则判定，LLM 之前释放 DB 连接
     with db() as conn:
         settings = _get_settings(conn, user_id)
         if not settings["agent_enabled"]:
@@ -427,18 +428,23 @@ def maybe_generate_for_user(user_id: int, force: bool = False) -> dict:
         if not decision:
             return {"generated": False, "reason": "no_eligible_kind"}
 
-        wording = _generate_wording(decision)
-        accept_action = _build_accept_action(decision)
-        suggestion_id = uuid.uuid4().hex
+    # Phase 2: 无 DB 连接状态下调用 LLM 生成温和措辞
+    wording = _generate_wording(decision)
+    accept_action = _build_accept_action(decision)
+    suggestion_id = uuid.uuid4().hex
 
-        rationale = f"{decision['kind']}: " + json.dumps(decision["evidence"], ensure_ascii=False)[:200]
-        payload = {
-            "kind": decision["kind"],
-            "wording": wording,
-            "evidence_refs": decision["evidence"],
-            "accept_action": accept_action,
-        }
+    rationale = f"{decision['kind']}: " + json.dumps(decision["evidence"], ensure_ascii=False)[:200]
+    payload = {
+        "kind": decision["kind"],
+        "wording": wording,
+        "evidence_refs": decision["evidence"],
+        "accept_action": accept_action,
+    }
 
+    # Phase 3: 短写事务落库
+    with db() as conn:
+        if not force and _get_active_suggestion(conn, user_id):
+            return {"generated": False, "reason": "active_suggestion_exists"}
         cur = conn.execute("""
             INSERT INTO agent_actions
                 (owner_user_id, agent_name, action_type, suggestion_id,
@@ -453,7 +459,7 @@ def maybe_generate_for_user(user_id: int, force: bool = False) -> dict:
 
         # 返回完整 suggestion 给 caller
         row = conn.execute("SELECT * FROM agent_actions WHERE id = ?", (new_id,)).fetchone()
-        return {"generated": True, "suggestion": _row_to_suggestion(row)}
+    return {"generated": True, "suggestion": _row_to_suggestion(row)}
 
 
 def maybe_generate_for_all_users() -> list[dict]:

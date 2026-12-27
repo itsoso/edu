@@ -205,7 +205,9 @@ def get_upload_file(upload_id):
     p = UPLOAD_DIR / row["file_path"]
     if not p.exists():
         abort(404)
-    return send_from_directory(UPLOAD_DIR, row["file_path"])
+    resp = send_from_directory(UPLOAD_DIR, row["file_path"])
+    resp.headers["Cache-Control"] = "private, no-store"
+    return resp
 
 
 @bp.get("/api/uploads/<int:upload_id>/preview")
@@ -223,7 +225,9 @@ def get_upload_preview(upload_id):
     p = UPLOAD_DIR / rel
     if not p.exists():
         abort(404)
-    return send_from_directory(UPLOAD_DIR, rel)
+    resp = send_from_directory(UPLOAD_DIR, rel)
+    resp.headers["Cache-Control"] = "private, no-store"
+    return resp
 
 
 @bp.delete("/api/uploads/<int:upload_id>")

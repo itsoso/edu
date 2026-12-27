@@ -83,6 +83,14 @@ FORBIDDEN_PAYLOAD_KEYS = {
 VALID_CLIENTS = {"web", "mobile-ios", "mobile-android", "unknown"}
 
 
+def _is_student_self() -> bool:
+    return (
+        not getattr(g, "read_only", False)
+        and getattr(g, "current_user", None) is not None
+        and g.current_user.get("role") == "student"
+    )
+
+
 def _signals_enabled(conn, user_id: int) -> bool:
     """User-level opt-out. 默认开."""
     row = conn.execute(
@@ -126,6 +134,15 @@ def post_signals():
         return jsonify({"ok": False, "error": "events_must_be_list"}), 400
     if len(events) > 200:
         return jsonify({"ok": False, "error": "too_many_events"}), 400
+
+    # 家长浏览行为绝不写入学生 owner_id，避免污染孩子的专注时段与会话时长画像
+    if not _is_student_self():
+        return jsonify({
+            "ok": True,
+            "accepted": 0,
+            "dropped": len(events),
+            "ignored_role": g.current_user.get("role", "unknown"),
+        })
 
     accepted = 0
     dropped = 0
@@ -209,6 +226,8 @@ def get_profile_settings():
 @login_required
 def put_profile_settings():
     """更新 opt-out 偏好. 请求体: { signals_enabled, profile_enabled, journal_volume_in_profile }, 任一可选."""
+    if not _is_student_self():
+        return jsonify({"error": "students_only"}), 403
     body = request.get_json(silent=True) or {}
     fields = {}
     for k in ("signals_enabled", "profile_enabled", "journal_volume_in_profile"):
@@ -242,6 +261,8 @@ def put_profile_settings():
 @login_required
 def wipe_signals():
     """用户主动清除自己所有 signals (在设置里"清除我的行为数据"按钮)."""
+    if not _is_student_self():
+        return jsonify({"error": "students_only"}), 403
     with db() as conn:
         cur = conn.execute(
             "DELETE FROM interaction_signals WHERE owner_user_id = ?",
