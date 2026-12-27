@@ -319,7 +319,8 @@ describe('Desk (下一笔 iPad 副屏)', () => {
     )
 
     await waitFor(() => {
-      expect(screen.getByText('⚠️ 原题偏糊或被遮挡 · 建议重拍')).toBeInTheDocument()
+      expect(screen.getByText('⚠️ 原题偏糊或方向不正 · 可旋转或重拍')).toBeInTheDocument()
+      expect(screen.getByText('🔄 旋转原题')).toBeInTheDocument()
       expect(screen.getByText('核对已识题干')).toBeInTheDocument()
     })
 
@@ -1442,6 +1443,169 @@ describe('Desk (下一笔 iPad 副屏)', () => {
     resolveRefresh({ ...createdSess, pair_code: 'CC44DD' })
     await waitFor(() => {
       expect(screen.getByText('CC44DD')).toBeInTheDocument()
+    })
+  })
+
+  it('Build 48: 昨晚复盘为空时展示错题本待攻克一键重做，并在题干抽屉支持点图框选单题重识', async () => {
+    vi.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen4-max',
+      solver_configured: true,
+      solver_model: 'qwen4-max',
+      hint_model: 'qwen4-max',
+      solver_protocol: 'openai',
+    })
+    vi.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: null })
+    vi.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    vi.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+    })
+    vi.spyOn(api, 'getDeskYesterdayReview').mockResolvedValue({
+      total_pending: 0,
+      fire_compressed_count: 0,
+      items: [],
+      errorbook_suggestions: [
+        {
+          mistake_id: 88,
+          subject: '科学',
+          title: '滑轮组机械效率压轴题',
+          reason: '未计入动滑轮重力',
+        },
+      ],
+    })
+    vi.spyOn(api, 'getDeskEveningPlan').mockResolvedValue({
+      study_date: '2026-12-28',
+      plan: null,
+      pacing: {
+        total_count: 0,
+        done_count: 0,
+        parked_count: 0,
+        remaining_count: 0,
+        remaining_est_min: 0,
+        remaining_hard_count: 0,
+        remaining_base_count: 0,
+        target_finish_time: '22:30',
+        projected_finish_time: '22:00',
+        buffer_min: 30,
+        recommended_hard_budget_min: 12,
+        needs_easy_first_sort: false,
+        tone: 'empty',
+        message: '',
+      },
+    })
+    vi.spyOn(api, 'listDeskTrustedCameras').mockResolvedValue([])
+
+    const baseSess = {
+      session_id: 'desk_web_48',
+      experiment_mode: 'B_vision' as const,
+      default_subject: '科学' as const,
+      sleep_guard_enabled: true,
+      sleep_guard_hour: 22,
+      sleep_guard_active: false,
+      pair_code: 'EB48XY',
+      pair_code_expires_in: 600,
+      camera_connected: false,
+      camera_client: '',
+      paused: false,
+      occluded: false,
+      ended: false,
+      problem: null,
+    }
+    const redoSess = {
+      ...baseSess,
+      problem: {
+        problem_id: 'p_eb_88',
+        label: '错题重做 · 滑轮组',
+        subject: '科学' as const,
+        preset: 'standard' as const,
+        early_min: 5,
+        late_min: 10,
+        effective_late_min: 10,
+        elapsed_sec: 12,
+        has_clean_frame: true,
+        clean_revision: 1,
+        draft_frame_count: 0,
+        draft_revision: 0,
+        blueprint_status: 'solving' as const,
+        problem_extract: {
+          topic_tag: '滑轮组机械效率',
+          difficulty_tier: 'medium',
+          problem_text: '如图所示滑轮组提起 300N 重物',
+          given_conditions: ['G=300N'],
+          target_question: '求机械效率',
+          condition_regions: [],
+          legible: true,
+        },
+        hints_given: [],
+        hints_used: 0,
+        max_hints: 1,
+        redo_mode: 'fading_1' as const,
+        misread_count: 0,
+        pending_invite: null,
+        late_reminded: false,
+      },
+    }
+
+    vi.spyOn(api, 'createDeskSession').mockResolvedValue(baseSess)
+    const startMistakeSpy = vi
+      .spyOn(api, 'startDeskProblemFromMistake')
+      .mockResolvedValue(redoSess)
+    const cropSpy = vi
+      .spyOn(api, 'cropDeskCleanFrame')
+      .mockResolvedValue({
+        ok: true,
+        problem_id: 'p_eb_88',
+        revision: 2,
+        clean_revision: 2,
+        blueprint_status: 'extracting',
+      })
+    vi.spyOn(api, 'getDeskSession').mockResolvedValue(redoSess)
+
+    render(
+      <MemoryRouter>
+        <Desk />
+      </MemoryRouter>
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText(/错题本待攻克/)).toBeInTheDocument()
+      expect(screen.getByText('滑轮组机械效率压轴题')).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByText('上灯杆重做'))
+    await waitFor(() => {
+      expect(startMistakeSpy).toHaveBeenCalledWith('desk_web_48', {
+        mistake_id: 88,
+        redo_mode: 'fading_1',
+        preset: 'standard',
+      })
+      expect(screen.getByText('✓ 题干已识 · 可随时求助')).toBeInTheDocument()
+    })
+
+    // 打开核对题干抽屉 -> 点击原题缩略图框选 -> 触发 cropDeskCleanFrame
+    fireEvent.click(screen.getByText('核对已识题干'))
+    const img = await screen.findByAltText('已定格原题预览')
+    const wrapper = img.parentElement!
+    Object.defineProperty(wrapper, 'getBoundingClientRect', {
+      value: () => ({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300 }),
+    })
+    fireEvent.click(wrapper, { clientX: 200, clientY: 150 })
+    const confirmCropBtn = await screen.findByText('✂️ 只裁出框中这题重识')
+    fireEvent.click(confirmCropBtn)
+
+    await waitFor(() => {
+      expect(cropSpy).toHaveBeenCalledWith(
+        'desk_web_48',
+        expect.objectContaining({
+          x1: expect.any(Number),
+          y1: expect.any(Number),
+          x2: expect.any(Number),
+          y2: expect.any(Number),
+        })
+      )
     })
   })
 })

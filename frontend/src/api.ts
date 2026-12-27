@@ -1175,6 +1175,20 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ degrees }),
     }),
+  cropDeskCleanFrame: (
+    sessionId: string,
+    cropRegion: { x1: number; y1: number; x2: number; y2: number }
+  ) =>
+    request<{
+      ok: boolean
+      problem_id: string
+      revision: number
+      clean_revision: number
+      blueprint_status: string
+    }>(`/desk/sessions/${sessionId}/clean-frame/crop`, {
+      method: 'POST',
+      body: JSON.stringify({ crop_region: cropRegion }),
+    }),
   refreshDeskPairCode: (sessionId: string) =>
     request<DeskSessionState>(`/desk/sessions/${sessionId}/pair-code`, {
       method: 'POST',

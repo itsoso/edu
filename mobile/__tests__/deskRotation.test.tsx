@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, jest } from '@jest/globals'
 import React from 'react'
 import { Pressable, Text } from 'react-native'
 import renderer, { act } from 'react-test-renderer'
+import DeskCleanCropModal from '../src/components/DeskCleanCropModal'
 import DeskLiveCameraView from '../src/components/DeskLiveCameraView'
+import DeskLiveStatusStrip from '../src/components/DeskLiveStatusStrip'
 import DeskYesterdayReviewCard from '../src/components/DeskYesterdayReviewCard'
 import ImageLightboxModal from '../src/components/ImageLightboxModal'
 import { api, deskImageSource } from '../src/lib/api'
@@ -16,7 +18,8 @@ function extractText(node: renderer.ReactTestInstance): string {
 }
 
 function findPressableWithText(root: renderer.ReactTestInstance, substr: string) {
-  const found = root.findAllByType(Pressable).find((p) => extractText(p).includes(substr))
+  const matches = root.findAllByType(Pressable).filter((p) => extractText(p).includes(substr))
+  const found = matches[matches.length - 1]
   if (!found) {
     throw new Error(`Pressable containing "${substr}" not found`)
   }
@@ -135,6 +138,85 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
       findPressableWithText(tree.root, '上灯杆重做').props.onPress()
     })
     expect(onRedoErrorbook).toHaveBeenCalledWith(45, 'fading_1')
+    act(() => tree.unmount())
+  })
+
+  it('DeskCleanCropModal 支持竖屏点图框选单题并确认裁剪，且 DeskLiveStatusStrip 暴露选单题入口与已识题状态', () => {
+    const onConfirmCrop = jest.fn()
+    const onRotateClean = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskCleanCropModal
+          visible
+          source={{ uri: 'https://edu.executor.life/api/desk/sessions/s1/clean-frame?rev=2' }}
+          onConfirmCrop={onConfirmCrop}
+          onRotateClean={onRotateClean}
+          onClose={jest.fn()}
+        />
+      )
+    })
+
+    // 旋转原题按钮
+    act(() => {
+      findPressableWithText(tree.root, '🔄 旋转 90°').props.onPress()
+    })
+    expect(onRotateClean).toHaveBeenCalledWith(90)
+
+    // 模拟舞台尺寸布局并轻点中下方位置，再切大题含图档并确认裁剪
+    const stagePressable = tree.root
+      .findAllByType(Pressable)
+      .find((p) => typeof p.props.onLayout === 'function')
+    expect(stagePressable).toBeDefined()
+    act(() => {
+      stagePressable!.props.onLayout({ nativeEvent: { layout: { width: 400, height: 300 } } })
+    })
+    act(() => {
+      stagePressable!.props.onPress({ nativeEvent: { locationX: 200, locationY: 180 } })
+    })
+    act(() => {
+      findPressableWithText(tree.root, '大题含图').props.onPress()
+    })
+    act(() => {
+      findPressableWithText(tree.root, '✂️ 只裁出框中这题并重识').props.onPress()
+    })
+    expect(onConfirmCrop).toHaveBeenCalledTimes(1)
+    const box = onConfirmCrop.mock.calls[0][0] as { x1: number; y1: number; x2: number; y2: number }
+    expect(box.x1).toBeGreaterThanOrEqual(0)
+    expect(box.x2).toBeLessThanOrEqual(1)
+    expect(box.x2 - box.x1).toBeGreaterThanOrEqual(0.7)
+    act(() => tree.unmount())
+
+    // DeskLiveStatusStrip 展示「✓ 已识题·可求助」与「✂️ 选单题」按钮
+    const onOpenCropClean = jest.fn()
+    act(() => {
+      tree = renderer.create(
+        <DeskLiveStatusStrip
+          hasCleanFrame
+          blueprintStatus="solving"
+          legible
+          draftFrameCount={0}
+          draftAnalysisWarm={false}
+          hintsUsed={0}
+          maxHints={2}
+          paused={false}
+          occluded={false}
+          cameraConnected
+          showThumbnails
+          cleanImgSource={{ uri: 'https://edu.executor.life/api/desk/sessions/s_strip/clean-frame?rev=1' }}
+          cleanThumbSource={{ uri: 'https://edu.executor.life/api/desk/sessions/s_strip/clean-frame?rev=1&thumb=1' }}
+          onOpenImage={jest.fn()}
+          onOpenCropClean={onOpenCropClean}
+        />
+      )
+    })
+
+    const stripText = extractText(tree.root)
+    expect(stripText).toContain('✓ 已识题·可求助')
+    act(() => {
+      findPressableWithText(tree.root, '✂️ 选单题').props.onPress({ stopPropagation: () => {} })
+    })
+    expect(onOpenCropClean).toHaveBeenCalledTimes(1)
     act(() => tree.unmount())
   })
 })

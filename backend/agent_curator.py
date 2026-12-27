@@ -280,15 +280,15 @@ def _kind_dismiss_too_high(profile: dict, kind: str) -> bool:
 
 
 def curate_for_user(user_id: int, force: bool = False) -> dict:
-    """对某用户生成今天的 curated_items.
+    """对某用户生成今天的 curated_items（三段式 Read -> LLM -> Write，避免 LLM 期间持有 SQLite 事务）.
 
     - 如果今天已经有 items 且 force=False → skip
     - force=True 时清掉今日所有 pending, 重新生成
     - Procedural memory: 历史 dismiss_rate 高的 kind 自动跳过
     """
     today_str = _today_str()
+    # Phase 1: 短读事务挑选候选（LLM 前立刻释放数据库连接）
     with db() as conn:
-        # 已存在?
         if not force:
             existing = conn.execute(
                 "SELECT COUNT(*) AS n FROM curated_items "
@@ -336,18 +336,26 @@ def curate_for_user(user_id: int, force: bool = False) -> dict:
         deduped.sort(key=lambda x: x["priority"])
         chosen = deduped[:MAX_ITEMS_PER_DAY]
 
-        # 生成 rationale (LLM)
-        for item in chosen:
-            item["rationale"] = _generate_rationale(item)
+    # Phase 2: 脱离数据库连接调用 LLM 生成温和推荐理由
+    for item in chosen:
+        item["rationale"] = _generate_rationale(item)
 
-        # 如果 force, 清掉旧的 pending
-        if force:
+    # Phase 3: 短写事务落库（并发幂等再校验）
+    with db() as conn:
+        if not force:
+            existing = conn.execute(
+                "SELECT COUNT(*) AS n FROM curated_items "
+                "WHERE owner_user_id = ? AND date = ?",
+                (user_id, today_str),
+            ).fetchone()
+            if existing and existing["n"] > 0:
+                return {"skipped": True, "reason": "already_curated", "date": today_str}
+        else:
             conn.execute("""
                 DELETE FROM curated_items
                 WHERE owner_user_id = ? AND date = ? AND status = 'pending'
             """, (user_id, today_str))
 
-        # 写库
         ids = []
         for item in chosen:
             cur = conn.execute("""

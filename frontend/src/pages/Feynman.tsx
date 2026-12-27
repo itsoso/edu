@@ -244,7 +244,25 @@ export default function Feynman() {
 
       {/* 底部输入 */}
       {!finished && (
-        <div className="sticky bottom-0 border-t border-slate-200 bg-white pt-3">
+        <div className="sticky bottom-0 border-t border-slate-200 bg-white pt-3 space-y-2">
+          {messages.length <= 1 && !draft.trim() && (
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                '这道题的已知条件是：',
+                '解题最关键的一步是：',
+                '我上次容易错的地方在：',
+              ].map((starter) => (
+                <button
+                  key={starter}
+                  type="button"
+                  onClick={() => setDraft(starter)}
+                  className="rounded-full border border-purple-200 bg-purple-50 px-3 py-1 text-xs font-medium text-purple-800 hover:bg-purple-100"
+                >
+                  💡 {starter}
+                </button>
+              ))}
+            </div>
+          )}
           <textarea
             value={draft}
             onChange={(e) => setDraft(e.target.value)}

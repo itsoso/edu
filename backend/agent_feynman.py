@@ -162,6 +162,36 @@ def start_session(
     作为 mastery 信号读取.
     """
     with db() as conn:
+        # 复用 10 分钟内针对同一道错题/练习题且尚未发言 (turn_count=0) 的活跃会话，避免连点生成重复空壳
+        if source_table in ("mistakes", "practice_items") and source_id is not None:
+            existing = conn.execute(
+                """SELECT id, topic_seed, conversation_json
+                   FROM feynman_sessions
+                   WHERE owner_user_id = ?
+                     AND source_table = ?
+                     AND source_id = ?
+                     AND status = 'in_progress'
+                     AND turn_count = 0
+                     AND created_at >= datetime('now', '-10 minutes')
+                   ORDER BY id DESC LIMIT 1""",
+                (owner_id, source_table, source_id),
+            ).fetchone()
+            if existing:
+                opening_cached = ""
+                try:
+                    convo_cached = json.loads(existing["conversation_json"] or "[]")
+                    if convo_cached and isinstance(convo_cached[0], dict):
+                        opening_cached = str(convo_cached[0].get("content") or "")
+                except json.JSONDecodeError:
+                    opening_cached = ""
+                if opening_cached:
+                    return {
+                        "session_id": existing["id"],
+                        "opening_question": opening_cached,
+                        "topic_seed": existing["topic_seed"] or "学习",
+                        "max_turns": MAX_STUDENT_TURNS,
+                        "reused": True,
+                    }
         ctx = _load_source_context(
             conn, owner_id, source_table, source_id,
             manual_subject=subject,

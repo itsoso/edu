@@ -204,3 +204,88 @@ def test_coach_generate_for_all_users_skips_completed_week(client, helpers, monk
     res_force = agent_coach.generate_for_all_users(week_start="2026-12-21", force=True)
     assert uid in called
     assert any(r.get("user_id") == uid and r.get("ok") is True for r in res_force)
+
+
+def test_curator_three_phase_releases_db_lock_during_llm(client, helpers, monkeypatch):
+    import json
+    import agent_curator
+    import db as db_mod
+
+    helpers.register_student(client, username="curator_lock_kid")
+    with db_mod.db() as conn:
+        uid = conn.execute("SELECT id FROM users WHERE username = 'curator_lock_kid'").fetchone()["id"]
+        conn.execute(
+            """INSERT INTO student_profile (owner_user_id, version, profile_json, build_method, is_monthly_snapshot)
+               VALUES (?, 1, ?, 'manual_rebuild', 0)""",
+            (uid, json.dumps({"engagement": {"score_7d": 0.95}, "knowledge": {}})),
+        )
+
+    llm_calls = []
+
+    def fake_rationale(item):
+        import sqlite3
+
+        llm_calls.append(item["kind"])
+        # Phase 2 期间应已释放 SQLite 事务：短超时独立连接立即可获取写锁，不会报 database is locked
+        probe = sqlite3.connect(str(db_mod.DB_PATH), timeout=0.05)
+        try:
+            probe.execute("BEGIN IMMEDIATE")
+            probe.execute("ROLLBACK")
+        finally:
+            probe.close()
+        return "最近打卡很稳，今天适当留白歇一下。"
+
+    monkeypatch.setattr(agent_curator, "_generate_rationale", fake_rationale)
+
+    res = agent_curator.curate_for_user(uid)
+    assert res["generated"] >= 1
+    assert llm_calls == ["rest_recommended"]
+
+    # 二次调用幂等跳过，不再触发 LLM
+    res2 = agent_curator.curate_for_user(uid)
+    assert res2["skipped"] is True
+    assert res2["reason"] == "already_curated"
+    assert len(llm_calls) == 1
+
+
+def test_feynman_start_session_reuses_recent_empty_session(client, helpers, monkeypatch):
+    import agent_feynman
+    import db as db_mod
+
+    helpers.register_student(client, username="feynman_reuse_kid")
+    with db_mod.db() as conn:
+        uid = conn.execute("SELECT id FROM users WHERE username = 'feynman_reuse_kid'").fetchone()["id"]
+        cur = conn.execute(
+            """INSERT INTO mistakes (owner_user_id, subject, question_text, reason, knowledge_point, mastered)
+               VALUES (?, '数学', '已知二次函数顶点在 x 轴上', '思路卡壳', '二次函数', 0)""",
+            (uid,),
+        )
+        mid = cur.lastrowid
+
+    opening_calls = []
+
+    def fake_opening(ctx):
+        opening_calls.append(ctx.get("kind"))
+        return "这道二次函数题你打算先从哪个条件讲起？"
+
+    monkeypatch.setattr(agent_feynman, "_generate_opening", fake_opening)
+
+    s1 = agent_feynman.start_session(uid, "mistakes", mid)
+    assert s1.get("reused") is not True
+    assert len(opening_calls) == 1
+
+    # 10 分钟内同题且 turn_count=0 再次进入 -> 直接复用，不再重复建空壳也不多调 LLM
+    s2 = agent_feynman.start_session(uid, "mistakes", mid)
+    assert s2["session_id"] == s1["session_id"]
+    assert s2["reused"] is True
+    assert s2["opening_question"] == s1["opening_question"]
+    assert len(opening_calls) == 1
+
+    # 学生一旦发过言 (turn_count > 0)，再点新开则正常创建新会话
+    with db_mod.db() as conn:
+        conn.execute("UPDATE feynman_sessions SET turn_count = 1 WHERE id = ?", (s1["session_id"],))
+
+    s3 = agent_feynman.start_session(uid, "mistakes", mid)
+    assert s3["session_id"] != s1["session_id"]
+    assert s3.get("reused") is not True
+    assert len(opening_calls) == 2

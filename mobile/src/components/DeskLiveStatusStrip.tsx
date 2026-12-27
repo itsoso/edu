@@ -31,6 +31,7 @@ type Props = {
   ) => void
   onTriggerCaptureClean?: () => void
   onTriggerCaptureDraft?: () => void
+  onOpenCropClean?: () => void
   onRetryPresolve?: () => void
   retryPresolveBusy?: boolean
   remoteBusy?: boolean
@@ -129,6 +130,7 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
   onOpenImage,
   onTriggerCaptureClean,
   onTriggerCaptureDraft,
+  onOpenCropClean,
   onRetryPresolve,
   retryPresolveBusy = false,
   remoteBusy = false,
@@ -145,8 +147,8 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
     s2Tone = 'active'
     s2Text = '识题中…'
   } else if (blueprintStatus === 'solving') {
-    s2Tone = 'active'
-    s2Text = '预解蓝图中…'
+    s2Tone = 'done'
+    s2Text = '✓ 已识题·可求助'
   } else if (blueprintStatus === 'failed') {
     s2Tone = canRetryPresolve && retryPresolveBusy ? 'active' : 'warn'
     s2Text = canRetryPresolve
@@ -246,15 +248,28 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
           >
             <View style={styles.thumbHeader}>
               <Text style={styles.thumbLabel}>📄 干净原题 (T0)</Text>
-              <Text style={cleanHighlightRegion ? styles.thumbHintAmber : styles.thumbHint}>
-                {cleanImgSource
-                  ? cleanHighlightRegion
-                    ? '🎯 已标条件·放大'
-                    : '🔍 放大'
-                  : cameraConnected
-                    ? '点击拍摄'
-                    : '未定格'}
-              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                {cleanImgSource && !paused && onOpenCropClean ? (
+                  <Pressable
+                    onPress={(e) => {
+                      e.stopPropagation?.()
+                      onOpenCropClean()
+                    }}
+                    style={({ pressed }) => [styles.cropMiniBtn, pressed && styles.pressed]}
+                  >
+                    <Text style={styles.cropMiniText}>✂️ 选单题</Text>
+                  </Pressable>
+                ) : null}
+                <Text style={cleanHighlightRegion ? styles.thumbHintAmber : styles.thumbHint}>
+                  {cleanImgSource
+                    ? cleanHighlightRegion
+                      ? '🎯 已标条件·放大'
+                      : '🔍 放大'
+                    : cameraConnected
+                      ? '点击拍摄'
+                      : '未定格'}
+                </Text>
+              </View>
             </View>
             {cleanImgSource ? (
               <Image
@@ -450,6 +465,19 @@ const styles = StyleSheet.create({
   },
   thumbHintAmber: {
     color: '#fcd34d',
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  cropMiniBtn: {
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: '#357362',
+    backgroundColor: '#14382f',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+  },
+  cropMiniText: {
+    color: '#daf1ce',
     fontSize: 10,
     fontWeight: '700',
   },

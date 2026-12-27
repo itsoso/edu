@@ -5,6 +5,7 @@ import {
   DeskCameraExposure,
   DeskCameraSettings,
   DeskConfig,
+  DeskErrorbookSuggestion,
   DeskEveningPacing,
   DeskEveningPlan,
   DeskEveningPlanItem,
@@ -33,6 +34,35 @@ import QrCodeSvg from '../components/QrCodeSvg'
 import { isWebSpeechSupported, speakDeskText, stopDeskSpeech } from '../lib/deskSpeech'
 
 type FocusBox = { x1: number; y1: number; x2: number; y2: number }
+type WebCleanCropPreset = 'compact' | 'standard' | 'tall'
+
+const WEB_CLEAN_CROP_PRESETS: Record<
+  WebCleanCropPreset,
+  { label: string; w: number; h: number }
+> = {
+  compact: { label: '紧凑', w: 0.76, h: 0.28 },
+  standard: { label: '标准', w: 0.9, h: 0.44 },
+  tall: { label: '大题含图', w: 0.96, h: 0.62 },
+}
+
+function computeWebCleanCropBox(
+  center: { x: number; y: number },
+  preset: WebCleanCropPreset
+): [number, number, number, number] {
+  const { w, h } = WEB_CLEAN_CROP_PRESETS[preset]
+  let x1 = Math.max(0, Math.min(1 - w, center.x - w / 2))
+  let y1 = Math.max(0, Math.min(1 - h, center.y - h / 2))
+  const x2 = Math.min(1, x1 + w)
+  const y2 = Math.min(1, y1 + h)
+  x1 = Math.max(0, x2 - w)
+  y1 = Math.max(0, y2 - h)
+  return [
+    Number(x1.toFixed(4)),
+    Number(y1.toFixed(4)),
+    Number(x2.toFixed(4)),
+    Number(y2.toFixed(4)),
+  ]
+}
 
 const WEB_EXPOSURE_LABELS: Record<DeskCameraExposure, string> = {
   anti_glare: '🌑 抗反光',
@@ -71,6 +101,7 @@ export default function Desk() {
   const [showStats, setShowStats] = useState(false)
   const [yesterdayReview, setYesterdayReview] = useState<DeskYesterdayReviewResponse | null>(null)
   const [reviewBusyId, setReviewBusyId] = useState<number | null>(null)
+  const [errorbookBusyId, setErrorbookBusyId] = useState<number | null>(null)
   const [historySubject, setHistorySubject] = useState<'all' | DeskSubject>('all')
   const [weekendDrill, setWeekendDrill] = useState<DeskWeekendDrillResponse | null>(null)
   const [weekendDrillBusy, setWeekendDrillBusy] = useState(false)
@@ -135,6 +166,9 @@ export default function Desk() {
   const [subQuestionFocus, setSubQuestionFocus] = useState<'' | '第(1)问' | '第(2)问' | '第(3)问'>('')
   const [remoteShutterBusy, setRemoteShutterBusy] = useState(false)
   const [rotateCleanBusy, setRotateCleanBusy] = useState(false)
+  const [cropCleanBusy, setCropCleanBusy] = useState(false)
+  const [cleanCropCenter, setCleanCropCenter] = useState<{ x: number; y: number } | null>(null)
+  const [cleanCropPreset, setCleanCropPreset] = useState<WebCleanCropPreset>('standard')
   const [openingSession, setOpeningSession] = useState(false)
   const [startingProblem, setStartingProblem] = useState(false)
   const [refreshingPair, setRefreshingPair] = useState(false)
@@ -703,6 +737,44 @@ export default function Desk() {
     }
   }
 
+  const handleStartRedoFromErrorbook = async (
+    item: DeskErrorbookSuggestion,
+    redoMode: 'fading_1' | 'solo_0'
+  ) => {
+    if (errorbookBusyId !== null) return
+    setError(null)
+    setErrorbookBusyId(item.mistake_id)
+    try {
+      const targetSub: DeskSubject = item.subject === '科学' ? '科学' : '数学'
+      let current = session
+      if (!current || current.ended) {
+        current = await api.createDeskSession({
+          experiment_mode: experimentMode,
+          sleep_guard_enabled: sleepGuard,
+          sleep_guard_hour: 22,
+          default_subject: targetSub,
+        })
+      }
+      const st = await api.startDeskProblemFromMistake(current.session_id, {
+        mistake_id: item.mistake_id,
+        redo_mode: redoMode,
+        preset,
+      })
+      setSession(st)
+      resetProblemScopedUi()
+      setStatusNotice(
+        redoMode === 'solo_0'
+          ? '🏆 已开启错题零提示挑战（做对自动标掌握）'
+          : '已从错题本上灯杆重做，本题最多 1 条线索'
+      )
+      window.setTimeout(() => setStatusNotice(null), 3200)
+    } catch (e: any) {
+      setError(e?.message || '启动错题重做失败，请稍后重试')
+    } finally {
+      setErrorbookBusyId(null)
+    }
+  }
+
   const handleGenerateWeekendDrill = async () => {
     if (weekendDrillBusy) return
     setWeekendDrillBusy(true)
@@ -763,6 +835,7 @@ export default function Desk() {
     setShowDraftHintOverlay(false)
     setShowSlipDraftOverlay(false)
     setShowExtractPreview(false)
+    setCleanCropCenter(null)
     setShowCorrection(false)
     setFocusBox(null)
     setCorrectionNote('')
@@ -1041,12 +1114,43 @@ export default function Desk() {
         setSession(res.state)
       }
       setActiveHint(null)
+      setCleanCropCenter(null)
       setStatusNotice('🔄 已旋转原题图，正在重新识题与后台预解…')
       window.setTimeout(() => setStatusNotice(null), 3200)
     } catch (e: any) {
       setError(e?.message || '旋转原题失败，请稍后重试')
     } finally {
       setRotateCleanBusy(false)
+    }
+  }
+
+  const handleCropCleanProblem = async () => {
+    if (
+      !session?.session_id ||
+      !session.problem?.has_clean_frame ||
+      session.paused ||
+      !cleanCropCenter ||
+      cropCleanBusy
+    ) {
+      return
+    }
+    const [x1, y1, x2, y2] = computeWebCleanCropBox(cleanCropCenter, cleanCropPreset)
+    setCropCleanBusy(true)
+    setError(null)
+    try {
+      await api.cropDeskCleanFrame(session.session_id, { x1, y1, x2, y2 })
+      const st = await api.getDeskSession(session.session_id).catch(() => null)
+      if (st) {
+        setSession(st)
+      }
+      setActiveHint(null)
+      setCleanCropCenter(null)
+      setStatusNotice('✂️ 已按框选裁出单题，正在重新识题与后台预解…')
+      window.setTimeout(() => setStatusNotice(null), 3200)
+    } catch (e: any) {
+      setError(e?.message || '框选裁题失败，请稍后重试')
+    } finally {
+      setCropCleanBusy(false)
     }
   }
 
@@ -1944,7 +2048,9 @@ export default function Desk() {
                   <span className="animate-pulse text-xs text-amber-200">识题中…</span>
                 )}
                 {problem.blueprint_status === 'solving' && (
-                  <span className="animate-pulse text-xs text-emerald-200">后台预解中…</span>
+                  <span className="animate-pulse text-xs text-emerald-200">
+                    ✓ 题干已识 · 可随时求助
+                  </span>
                 )}
                 {problem.blueprint_status === 'ready' && problem.problem_extract?.legible !== false && (
                   <span className="text-xs text-emerald-300">
@@ -1954,8 +2060,18 @@ export default function Desk() {
                 {(problem.blueprint_status === 'failed' || problem.problem_extract?.legible === false) && (
                   <span className="inline-flex flex-wrap items-center gap-2">
                     <span className="rounded-full border border-amber-500/40 bg-amber-950/60 px-2.5 py-0.5 text-xs text-amber-200">
-                      ⚠️ 原题偏糊或被遮挡 · 建议重拍
+                      ⚠️ 原题偏糊或方向不正 · 可旋转或重拍
                     </span>
+                    {problem.has_clean_frame && !session?.paused && (
+                      <button
+                        type="button"
+                        disabled={rotateCleanBusy}
+                        onClick={() => void handleRotateCleanProblem(90)}
+                        className="rounded-xl border border-amber-400/45 bg-amber-900/40 px-2.5 py-0.5 text-xs text-amber-100 hover:bg-amber-900/60 disabled:opacity-50"
+                      >
+                        {rotateCleanBusy ? '旋转中…' : '🔄 旋转原题'}
+                      </button>
+                    )}
                     {problem.blueprint_status === 'failed' &&
                       problem.has_clean_frame &&
                       !session?.paused && (
@@ -2207,13 +2323,81 @@ export default function Desk() {
                       ))}
                     </div>
                   )}
-                {problem.has_clean_frame && (
-                  <img
-                    src={`/api/desk/sessions/${session?.session_id}/clean-frame?rev=${problem.clean_revision ?? problem.draft_revision}`}
-                    alt="已定格原题预览"
-                    className="max-h-44 rounded-xl border border-[#244a41] object-contain bg-black/40"
-                  />
-                )}
+                {problem.has_clean_frame && (() => {
+                  const cropBox = cleanCropCenter
+                    ? computeWebCleanCropBox(cleanCropCenter, cleanCropPreset)
+                    : null
+                  return (
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8eb8a7]">
+                        <span>✂️ 整页有多题时，轻点原题图上对应题目即可框选单题重识</span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {(['compact', 'standard', 'tall'] as const).map((k) => (
+                            <button
+                              key={k}
+                              type="button"
+                              onClick={() => setCleanCropPreset(k)}
+                              className={`rounded-lg px-2 py-0.5 text-[11px] transition ${
+                                cleanCropPreset === k
+                                  ? 'bg-[#daf1ce] font-semibold text-[#11392e]'
+                                  : 'border border-[#2b584d] text-[#a7ccb9] hover:bg-[#173c33]'
+                              }`}
+                            >
+                              {WEB_CLEAN_CROP_PRESETS[k].label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div
+                        onClick={(e) => {
+                          if (session?.paused) return
+                          const rect = e.currentTarget.getBoundingClientRect()
+                          if (!rect.width || !rect.height) return
+                          const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
+                          const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height))
+                          setCleanCropCenter({ x, y })
+                        }}
+                        className="relative inline-block max-w-full cursor-crosshair overflow-hidden rounded-xl border border-[#244a41] bg-black/40"
+                      >
+                        <img
+                          src={`/api/desk/sessions/${session?.session_id}/clean-frame?rev=${problem.clean_revision ?? problem.draft_revision}&thumb=1`}
+                          alt="已定格原题预览"
+                          className="block max-h-60 w-auto max-w-full select-none object-contain"
+                        />
+                        {cropBox && (
+                          <div
+                            style={{
+                              left: `${cropBox[0] * 100}%`,
+                              top: `${cropBox[1] * 100}%`,
+                              width: `${(cropBox[2] - cropBox[0]) * 100}%`,
+                              height: `${(cropBox[3] - cropBox[1]) * 100}%`,
+                            }}
+                            className="pointer-events-none absolute rounded-lg border-2 border-emerald-300 bg-emerald-400/15 shadow-[0_0_16px_rgba(52,211,153,0.4)]"
+                          />
+                        )}
+                      </div>
+                      {cropBox && !session?.paused && (
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <button
+                            type="button"
+                            disabled={cropCleanBusy}
+                            onClick={() => void handleCropCleanProblem()}
+                            className="rounded-xl bg-[#daf1ce] px-3 py-1.5 font-semibold text-[#11392e] disabled:opacity-50"
+                          >
+                            {cropCleanBusy ? '裁剪重识中…' : '✂️ 只裁出框中这题重识'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setCleanCropCenter(null)}
+                            className="rounded-xl border border-[#2d5b4f] px-2.5 py-1.5 text-[#b5d4c5] hover:bg-[#173c33]"
+                          >
+                            取消框选
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )
+                })()}
               </div>
             )}
 
@@ -2819,92 +3003,155 @@ export default function Desk() {
           </div>
         )}
 
-        {/* 昨晚 2 分钟微复盘（支持一键上灯杆重做与零提示挑战） */}
-        {!problem && yesterdayReview && yesterdayReview.items.length > 0 && (
-          <section className="rounded-3xl border border-[#28564a] bg-[#112c26] p-6 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-base font-semibold text-[#eaf5ee]">
-                  🌙 昨晚 2 分钟微复盘（待巩固 {yesterdayReview.total_pending} 题）
-                </h2>
-                <p className="text-xs text-[#8cb4a3]">
-                  盖住旧稿独立写出第一步
-                  {(yesterdayReview.fire_compressed_count || 0) > 0
-                    ? ` · FIRe 已合并免练 ${yesterdayReview.fire_compressed_count} 道基础前驱题`
-                    : ''}
-                </p>
-              </div>
-            </div>
-            <div className="space-y-3">
-              {yesterdayReview.items.map((item) => {
-                const isBusy = reviewBusyId === item.id
-                return (
-                  <div
-                    key={item.id}
-                    className="rounded-2xl border border-[#1f483e] bg-[#0d221d] p-4 space-y-2.5"
-                  >
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="font-semibold text-[#eef6f0]">
-                        {item.subject === '科学' ? '🔬 ' : ''}
-                        {item.problem_label}
-                      </span>
-                      {item.topic_tag && (
-                        <span className="rounded-lg bg-[#193f36] px-2 py-0.5 text-[#a9d1be]">
-                          {item.topic_tag}
-                        </span>
-                      )}
-                      {item.stuck_reason_label && (
-                        <span className="rounded-lg bg-amber-950/60 px-2 py-0.5 text-amber-200">
-                          {item.stuck_reason_label}
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-sm text-[#e6f3ea]">
-                      <MathText text={item.transfer_prompt} />
-                    </div>
-                    {item.park_note && (
-                      <div className="text-xs text-[#a5c5b8]">
-                        <MathText text={`昨晚记号：${item.park_note}`} />
-                      </div>
-                    )}
-                    <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleStartRedoFromMistake(item, 'fading_1')}
-                        className="rounded-xl bg-[#daf1ce] px-3 py-1.5 font-semibold text-[#11392e] disabled:opacity-50"
-                      >
-                        上灯杆重做
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleStartRedoFromMistake(item, 'solo_0')}
-                        className="rounded-xl border border-amber-400/45 bg-amber-950/35 px-3 py-1.5 text-amber-100 disabled:opacity-50"
-                      >
-                        零提示挑战
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleTransferUpdate(item.id, 'step1_ok')}
-                        className="rounded-xl border border-[#2c5e52] px-2.5 py-1.5 text-[#cde6d8] hover:bg-[#194339] disabled:opacity-50"
-                      >
-                        第一步独立 ✓
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleTransferUpdate(item.id, 'full_ok')}
-                        className="rounded-xl border border-[#3c7465] px-2.5 py-1.5 text-[#c8edd9] hover:bg-[#194339] disabled:opacity-50"
-                      >
-                        整题做对 ✓
-                      </button>
-                    </div>
+        {/* 昨晚 2 分钟微复盘 & 错题本待攻克（支持一键上灯杆重做与零提示挑战） */}
+        {!problem &&
+          yesterdayReview &&
+          (yesterdayReview.items.length > 0 ||
+            (yesterdayReview.errorbook_suggestions?.length || 0) > 0) && (
+          <section className="rounded-3xl border border-[#28564a] bg-[#112c26] p-6 space-y-5">
+            {yesterdayReview.items.length > 0 && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-semibold text-[#eaf5ee]">
+                      🌙 昨晚 2 分钟微复盘（待巩固 {yesterdayReview.total_pending} 题）
+                    </h2>
+                    <p className="text-xs text-[#8cb4a3]">
+                      盖住旧稿独立写出第一步
+                      {(yesterdayReview.fire_compressed_count || 0) > 0
+                        ? ` · FIRe 已合并免练 ${yesterdayReview.fire_compressed_count} 道基础前驱题`
+                        : ''}
+                    </p>
                   </div>
-                )
-              })}
-            </div>
+                </div>
+                <div className="space-y-3">
+                  {yesterdayReview.items.map((item) => {
+                    const isBusy = reviewBusyId === item.id
+                    return (
+                      <div
+                        key={item.id}
+                        className="rounded-2xl border border-[#1f483e] bg-[#0d221d] p-4 space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="font-semibold text-[#eef6f0]">
+                            {item.subject === '科学' ? '🔬 ' : ''}
+                            {item.problem_label}
+                          </span>
+                          {item.topic_tag && (
+                            <span className="rounded-lg bg-[#193f36] px-2 py-0.5 text-[#a9d1be]">
+                              {item.topic_tag}
+                            </span>
+                          )}
+                          {item.stuck_reason_label && (
+                            <span className="rounded-lg bg-amber-950/60 px-2 py-0.5 text-amber-200">
+                              {item.stuck_reason_label}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-sm text-[#e6f3ea]">
+                          <MathText text={item.transfer_prompt} />
+                        </div>
+                        {item.park_note && (
+                          <div className="text-xs text-[#a5c5b8]">
+                            <MathText text={`昨晚记号：${item.park_note}`} />
+                          </div>
+                        )}
+                        <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleStartRedoFromMistake(item, 'fading_1')}
+                            className="rounded-xl bg-[#daf1ce] px-3 py-1.5 font-semibold text-[#11392e] disabled:opacity-50"
+                          >
+                            上灯杆重做
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleStartRedoFromMistake(item, 'solo_0')}
+                            className="rounded-xl border border-amber-400/45 bg-amber-950/35 px-3 py-1.5 text-amber-100 disabled:opacity-50"
+                          >
+                            零提示挑战
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleTransferUpdate(item.id, 'step1_ok')}
+                            className="rounded-xl border border-[#2c5e52] px-2.5 py-1.5 text-[#cde6d8] hover:bg-[#194339] disabled:opacity-50"
+                          >
+                            第一步独立 ✓
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleTransferUpdate(item.id, 'full_ok')}
+                            className="rounded-xl border border-[#3c7465] px-2.5 py-1.5 text-[#c8edd9] hover:bg-[#194339] disabled:opacity-50"
+                          >
+                            整题做对 ✓
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+
+            {(yesterdayReview.errorbook_suggestions?.length || 0) > 0 && (
+              <div className="space-y-3">
+                <div>
+                  <h2 className="text-base font-semibold text-[#eaf5ee]">
+                    🔥 错题本待攻克（一键上灯杆重做，做对自动标掌握）
+                  </h2>
+                  <p className="text-xs text-[#8cb4a3]">
+                    直接从历史未掌握错题挑 1 题在纸上独立攻克，做对后自动同步标记已掌握
+                  </p>
+                </div>
+                <div className="space-y-2.5">
+                  {yesterdayReview.errorbook_suggestions!.map((eb) => {
+                    const isBusy = errorbookBusyId === eb.mistake_id
+                    return (
+                      <div
+                        key={eb.mistake_id}
+                        className="rounded-2xl border border-[#245246] bg-[#0d221d] p-4 space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="rounded-lg bg-[#193f36] px-2 py-0.5 text-[#b7decb]">
+                            {eb.subject === '科学' ? '🔬 科学' : `📐 ${eb.subject || '数学'}`}
+                          </span>
+                          <span className="font-semibold text-[#eef6f0]">
+                            <MathText text={eb.title} />
+                          </span>
+                        </div>
+                        {eb.reason && (
+                          <div className="text-xs text-[#9ac0b0]">
+                            <MathText text={eb.reason} />
+                          </div>
+                        )}
+                        <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleStartRedoFromErrorbook(eb, 'fading_1')}
+                            className="rounded-xl bg-[#daf1ce] px-3 py-1.5 font-semibold text-[#11392e] disabled:opacity-50"
+                          >
+                            {isBusy ? '启动中…' : '上灯杆重做'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleStartRedoFromErrorbook(eb, 'solo_0')}
+                            className="rounded-xl border border-amber-400/45 bg-amber-950/35 px-3 py-1.5 text-amber-100 disabled:opacity-50"
+                          >
+                            零提示挑战
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
           </section>
         )}
 

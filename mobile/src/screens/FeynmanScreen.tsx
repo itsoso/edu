@@ -26,7 +26,14 @@ import {
 } from '../lib/api'
 import { colors } from '../lib/theme'
 import { useResponsive } from '../lib/responsive'
+import { deskVoiceNative } from '../lib/deskVoice'
 import MathText from '../components/MathText'
+
+const FEYNMAN_STARTER_CHIPS = [
+  '这道题的已知条件是：',
+  '解题最关键的一步是：',
+  '我上次容易错的地方在：',
+] as const
 
 type RouteParams = {
   source_table?: string
@@ -58,9 +65,55 @@ export default function FeynmanScreen() {
   const [bootstrapping, setBootstrapping] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [finishing, setFinishing] = useState(false)
+  const [voiceListening, setVoiceListening] = useState(false)
   const [error, setError] = useState('')
 
   const scrollRef = useRef<ScrollView | null>(null)
+  const voiceBaseRef = useRef('')
+
+  useEffect(() => {
+    if (!deskVoiceNative.isSupported) return
+    const unsub = deskVoiceNative.subscribe((ev) => {
+      if (ev.type === 'partial' && ev.text) {
+        const prefix = voiceBaseRef.current ? `${voiceBaseRef.current} ` : ''
+        setAnswer(`${prefix}${ev.text}`)
+      } else if (ev.type === 'final') {
+        setVoiceListening(false)
+        if (ev.text) {
+          const prefix = voiceBaseRef.current ? `${voiceBaseRef.current} ` : ''
+          setAnswer(`${prefix}${ev.text}`)
+        }
+      } else if (ev.type === 'error' || ev.type === 'listening_stop') {
+        setVoiceListening(false)
+      }
+    })
+    return () => {
+      unsub()
+      deskVoiceNative.stopListening()
+    }
+  }, [])
+
+  const toggleVoiceExplain = useCallback(async () => {
+    if (!deskVoiceNative.isSupported) return
+    if (voiceListening) {
+      deskVoiceNative.stopListening()
+      setVoiceListening(false)
+      return
+    }
+    setError('')
+    voiceBaseRef.current = answer.trim()
+    try {
+      await deskVoiceNative.startListening({
+        mode: 'oneshot',
+        silenceTimeoutMs: 2500,
+        maxDurationMs: 25000,
+      })
+      setVoiceListening(true)
+    } catch (e: any) {
+      setVoiceListening(false)
+      setError(e?.message || '语音识别暂不可用，可直接打字讲解')
+    }
+  }, [voiceListening, answer])
 
   // 启动 / 加载已有 session
   useEffect(() => {
@@ -315,6 +368,19 @@ export default function FeynmanScreen() {
             ]}
           >
             <View style={contentMaxStyle}>
+              {turnCount === 0 && !answer.trim() ? (
+                <View style={styles.starterRow}>
+                  {FEYNMAN_STARTER_CHIPS.map((starter) => (
+                    <Pressable
+                      key={starter}
+                      onPress={() => setAnswer(starter)}
+                      style={styles.starterChip}
+                    >
+                      <Text style={styles.starterChipText}>💡 {starter}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+              ) : null}
               <TextInput
                 value={answer}
                 onChangeText={setAnswer}
@@ -345,6 +411,21 @@ export default function FeynmanScreen() {
                       : '继续讲'}
                   </Text>
                 </Pressable>
+                {deskVoiceNative.isSupported ? (
+                  <Pressable
+                    onPress={() => void toggleVoiceExplain()}
+                    disabled={submitting || finishing}
+                    style={[
+                      styles.voiceBtn,
+                      voiceListening && styles.voiceBtnActive,
+                      (submitting || finishing) && { opacity: 0.5 },
+                    ]}
+                  >
+                    <Text style={[styles.voiceBtnText, voiceListening && styles.voiceBtnTextActive]}>
+                      {voiceListening ? '⏹ 说完了' : '🎙️ 语音讲题'}
+                    </Text>
+                  </Pressable>
+                ) : null}
                 <Pressable
                   onPress={finishNow}
                   disabled={submitting || finishing}
@@ -545,6 +626,21 @@ const styles = StyleSheet.create({
     paddingTop: 8,
     paddingBottom: 8,
   },
+  starterRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+    marginBottom: 8,
+  },
+  starterChip: {
+    backgroundColor: '#f5f3ff',
+    borderWidth: 1,
+    borderColor: '#ddd6fe',
+    borderRadius: 99,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  starterChipText: { color: '#5b21b6', fontSize: 12, fontWeight: '500' },
   input: {
     borderWidth: 1,
     borderColor: colors.border,
@@ -559,6 +655,7 @@ const styles = StyleSheet.create({
   },
   actionRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 8,
     marginTop: 8,
     alignItems: 'center',
@@ -570,6 +667,20 @@ const styles = StyleSheet.create({
     borderRadius: 6,
   },
   sendBtnText: { color: '#fff', fontSize: 14, fontWeight: '600' },
+  voiceBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: '#c4b5fd',
+    backgroundColor: '#f5f3ff',
+  },
+  voiceBtnActive: {
+    borderColor: '#dc2626',
+    backgroundColor: '#fef2f2',
+  },
+  voiceBtnText: { color: '#6d28d9', fontSize: 13, fontWeight: '600' },
+  voiceBtnTextActive: { color: '#b91c1c' },
   finishBtn: {
     paddingHorizontal: 14,
     paddingVertical: 10,

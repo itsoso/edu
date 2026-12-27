@@ -76,6 +76,7 @@ import {
   saveDeskVoicePrefs,
 } from '../lib/deskVoice'
 import DeskCameraPairingPanel from '../components/DeskCameraPairingPanel'
+import DeskCleanCropModal from '../components/DeskCleanCropModal'
 import DeskEveningPlanCard from '../components/DeskEveningPlanCard'
 import DeskFinishSummaryCard from '../components/DeskFinishSummaryCard'
 import DeskFirstStepDrillModal from '../components/DeskFirstStepDrillModal'
@@ -181,6 +182,7 @@ export default function DeskScreen({ navigation, route }: any) {
   const [hintLoading, setHintLoading] = useState(false)
   const [hintStatusText, setHintStatusText] = useState('')
   const [showCleanOverlay, setShowCleanOverlay] = useState(false)
+  const [cleanCropModalOpen, setCleanCropModalOpen] = useState(false)
   const [showExtractPreview, setShowExtractPreview] = useState(false)
   const [showMidCalibration, setShowMidCalibration] = useState(false)
   const [showSplitRail, setShowSplitRail] = useState(true)
@@ -2543,18 +2545,22 @@ export default function DeskScreen({ navigation, route }: any) {
     [handleTransferUpdate]
   )
 
-  const handleCropCleanProblem = async () => {
-    if (!session?.session_id || !railFocusBox || cropBusy) return
+  const handleCropCleanProblem = async (explicitBox?: FocusBox) => {
+    const targetBox = explicitBox ?? railFocusBox
+    if (!session?.session_id || !targetBox || cropBusy) return
     setCropBusy(true)
     setError(null)
     try {
-      const cropBox = expandBoxToProblemCrop(railFocusBox)
+      const cropBox = explicitBox ? explicitBox : expandBoxToProblemCrop(targetBox)
       await api.cropDeskCleanFrame(session.session_id, cropBox)
       setRailFocusBox(null)
+      setCleanCropModalOpen(false)
       setActiveHint(null)
       const st = await api.getDeskSession(session.session_id)
       setSession(st)
       lastDraftRevRef.current = st.problem?.draft_revision || lastDraftRevRef.current
+      fastPollUntilRef.current = Date.now() + 8000
+      triggerPollNowRef.current?.()
       showToastNotice('✂️ 已裁出单题区域，正在重新识题与后台预解…', 3500)
     } catch (e: any) {
       setError(e?.message || '裁剪原题失败，请扩大或重新轻点题干区域')
@@ -2962,7 +2968,7 @@ export default function DeskScreen({ navigation, route }: any) {
                     <Text style={styles.amberText}>识题中…</Text>
                   )}
                   {problem.blueprint_status === 'solving' && (
-                    <Text style={styles.emeraldText}>后台预解中…</Text>
+                    <Text style={styles.emeraldText}>✓ 题干已识 · 可随时求助</Text>
                   )}
                   {problem.blueprint_status === 'ready' &&
                     problem.problem_extract?.legible !== false && (
@@ -3148,6 +3154,7 @@ export default function DeskScreen({ navigation, route }: any) {
               onOpenImage={openLightboxSource}
               onTriggerCaptureClean={triggerCaptureCleanFromStrip}
               onTriggerCaptureDraft={triggerCaptureDraftFromStrip}
+              onOpenCropClean={() => setCleanCropModalOpen(true)}
               onRetryPresolve={handleRetryPresolve}
               retryPresolveBusy={retryPresolveBusy}
               remoteBusy={remoteShutterBusy}
@@ -3224,15 +3231,24 @@ export default function DeskScreen({ navigation, route }: any) {
                   <Text style={styles.mutedSmall}>已识别原题（仅核对是否拍清，不含解答）</Text>
                   <View style={styles.zoomRow}>
                     {problem.has_clean_frame && !session?.paused && (
-                      <Pressable
-                        disabled={rotateCleanBusy}
-                        onPress={() => void handleRotateCleanProblem(90)}
-                        style={[styles.outlineChip, rotateCleanBusy && { opacity: 0.5 }]}
-                      >
-                        <Text style={styles.outlineChipText}>
-                          {rotateCleanBusy ? '旋转重识中…' : '🔄 旋转原题 90°'}
-                        </Text>
-                      </Pressable>
+                      <>
+                        <Pressable
+                          disabled={cropBusy}
+                          onPress={() => setCleanCropModalOpen(true)}
+                          style={[styles.outlineChip, cropBusy && { opacity: 0.5 }]}
+                        >
+                          <Text style={styles.outlineChipText}>✂️ 框选单题重识</Text>
+                        </Pressable>
+                        <Pressable
+                          disabled={rotateCleanBusy}
+                          onPress={() => void handleRotateCleanProblem(90)}
+                          style={[styles.outlineChip, rotateCleanBusy && { opacity: 0.5 }]}
+                        >
+                          <Text style={styles.outlineChipText}>
+                            {rotateCleanBusy ? '旋转重识中…' : '🔄 旋转原题 90°'}
+                          </Text>
+                        </Pressable>
+                      </>
                     )}
                     {session?.camera_connected && (
                       <Pressable
@@ -4052,6 +4068,17 @@ export default function DeskScreen({ navigation, route }: any) {
         onClose={() => setSheetMapOpen(false)}
         onSelectItem={(item) => void handleSelectSheetItem(item)}
         onSelectCustomBox={(bbox) => void handleSelectCustomSheetBox(bbox)}
+      />
+
+      {/* 竖屏 iPad / iPhone 框选单题重识弹窗（支持一页多题点选裁题 + 原地旋转） */}
+      <DeskCleanCropModal
+        visible={cleanCropModalOpen && Boolean(cleanImgSource) && !session?.paused}
+        source={cleanImgSource}
+        cropBusy={cropBusy}
+        rotateBusy={rotateCleanBusy}
+        onConfirmCrop={(box) => void handleCropCleanProblem(box)}
+        onRotateClean={(deg) => void handleRotateCleanProblem(deg)}
+        onClose={() => setCleanCropModalOpen(false)}
       />
 
       {/* 全屏暗色原图/草稿/错题放大查看器（支持无剧透柔光聚焦框） */}
