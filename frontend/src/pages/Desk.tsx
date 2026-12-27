@@ -896,9 +896,11 @@ export default function Desk() {
     studentNote?: string
     focusRegion?: FocusBox
     skipMicroCheck?: boolean
+    forceHint?: boolean
     microCheckChoice?: string
+    _autoRetried?: boolean
   }) => {
-    if (!session?.problem || hintLoading) return
+    if (!session?.problem || (hintLoading && !opts?._autoRetried)) return
     setError(null)
     setHintLoading(true)
     const seq = ++reqSeqRef.current
@@ -915,12 +917,17 @@ export default function Desk() {
         student_note: composedNote,
         focus_region: opts?.focusRegion,
         ...(opts?.skipMicroCheck ? { skip_micro_check: true } : {}),
+        ...(opts?.forceHint ? { force_hint: true } : {}),
         ...(opts?.microCheckChoice ? { micro_check_choice: opts.microCheckChoice } : {}),
       })
       if (seq !== reqSeqRef.current) return
       if (res.action === 'stale_discarded') {
-        setStatusNotice('检测到新笔迹，旧提示已自动退场')
-        window.setTimeout(() => setStatusNotice(null), 2500)
+        if (!opts?._autoRetried) {
+          await handleRequestHint({ ...opts, _autoRetried: true })
+          return
+        }
+        setStatusNotice('检测到你刚落了新笔迹，旧提示已自动退场，需要时再轻点求助')
+        window.setTimeout(() => setStatusNotice(null), 3000)
       } else {
         hintShownAtRef.current = Date.now()
         setActiveHint(res)
@@ -944,7 +951,20 @@ export default function Desk() {
       }
     } catch (e: any) {
       if (seq === reqSeqRef.current) {
-        setError(e?.message || '获取提示失败，稍后再试')
+        const msg = String(e?.message || '')
+        const isStale409 =
+          e?.status === 409 &&
+          (msg.includes('stale_discarded') || msg.includes('draft_or_problem_changed'))
+        if (isStale409 && !opts?._autoRetried) {
+          await handleRequestHint({ ...opts, _autoRetried: true })
+          return
+        }
+        if (isStale409) {
+          setStatusNotice('检测到你刚写了新步骤，旧提示已自动退场，需要时再轻点求助')
+          window.setTimeout(() => setStatusNotice(null), 3200)
+        } else {
+          setError(msg || '获取提示失败，稍后再试')
+        }
       }
     } finally {
       if (seq === reqSeqRef.current) {
@@ -2013,6 +2033,31 @@ export default function Desk() {
               </div>
             )}
 
+            {/* 镜头草稿看不清提示条（防止横拍/反光导致连续识别失败无反馈） */}
+            {problem.draft_legible === false && !session?.paused && (
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-400/45 bg-amber-950/35 px-4 py-2.5 text-left text-xs text-amber-100">
+                <span>
+                  ⚠️ 当前镜头画面偏斜或偏暗，AI 暂时看不清草稿；可先旋转画面或把当前题移到镜头中央
+                </span>
+                {session?.camera_connected && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cur = session.camera_settings?.rotation ?? 0
+                      const next = (((cur + 90) % 360) as 0 | 90 | 180 | 270)
+                      void handleUpdateCameraSettings(
+                        { rotation: next },
+                        !session.camera_settings?.live_view
+                      )
+                    }}
+                    className="rounded-lg border border-amber-400/45 bg-amber-900/40 px-2.5 py-1 font-medium text-amber-100 hover:bg-amber-900/60"
+                  >
+                    🔄 旋转画面
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* 草稿防呆静默哨兵顶部轻胶囊（仅抓高置信度低级算错/抄错，不占提示次数） */}
             {problem.slip_alert && !session?.paused && (
               <div className="mt-4 rounded-2xl border border-amber-400/45 bg-amber-950/35 px-4 py-3 text-left space-y-2">
@@ -2292,13 +2337,30 @@ export default function Desk() {
                       </button>
                     </div>
                   ) : (
-                    <h2 className="text-2xl sm:text-3xl font-semibold leading-relaxed text-[#f7f8f0]">
-                      {activeHint.action === 'hold' ? (
-                        '方向已经对了，最后一步留给你自己写完。'
-                      ) : (
-                        <MathText text={activeHint.question || ''} />
+                    <div className="space-y-3">
+                      <h2 className="text-2xl sm:text-3xl font-semibold leading-relaxed text-[#f7f8f0]">
+                        {activeHint.action === 'hold' ? (
+                          '方向已经对了，最后一步留给你自己写完。'
+                        ) : (
+                          <MathText text={activeHint.question || ''} />
+                        )}
+                      </h2>
+                      {activeHint.action === 'hold' && hintsUsed < maxHints && (
+                        <button
+                          type="button"
+                          disabled={hintLoading}
+                          onClick={() =>
+                            void handleRequestHint({
+                              forceHint: true,
+                              studentNote: '我其实还没做出来，卡住了',
+                            })
+                          }
+                          className="text-xs text-[#a5c5b8] underline hover:text-[#dcf1e5] disabled:opacity-50"
+                        >
+                          我其实还卡着，请给我一句提示 →
+                        </button>
                       )}
-                    </h2>
+                    </div>
                   )}
 
                   {/* SVG 动态示意微板书 */}

@@ -40,6 +40,7 @@ from desk_models import (
     deterministic_spoiler_check,
     get_desk_solver,
     get_desk_vision,
+    make_jpeg_thumbnail,
     pick_best_fallback_hint,
     pick_fallback_hint,
     rotate_jpeg_bytes,
@@ -1029,20 +1030,28 @@ def report_misread(session_id: str):
 @bp.get("/api/desk/sessions/<session_id>/clean-frame")
 @student_only
 def get_clean_frame(session_id: str):
-    """仅限学生本人获取内存中的干净原题帧 (用于线索 2 高亮遗漏条件)."""
+    """仅限学生本人获取内存中的干净原题帧 (支持 ?thumb=1 轻量化缩略图，全屏放大读取原图)."""
     raw = desk_store.get_clean_frame_bytes(session_id, g.owner_id)
     if not raw:
         return jsonify({"error": "no_clean_frame"}), 404
+    if request.args.get("thumb") in ("1", "true", "True"):
+        thumb = make_jpeg_thumbnail(raw, max_edge=540, quality=72)
+        if thumb:
+            raw = thumb
     return _jpeg_frame_response(raw)
 
 
 @bp.get("/api/desk/sessions/<session_id>/draft-frame")
 @student_only
 def get_draft_frame(session_id: str):
-    """仅限学生本人获取内存中的最新草稿帧 (用于点“看错了”后局部框选重点行)."""
+    """仅限学生本人获取内存中的最新草稿帧 (支持 ?thumb=1 轻量化缩略图，点图纠偏/全屏读取原图)."""
     raw = desk_store.get_latest_draft_frame_bytes(session_id, g.owner_id)
     if not raw:
         return jsonify({"error": "no_draft_frame"}), 404
+    if request.args.get("thumb") in ("1", "true", "True"):
+        thumb = make_jpeg_thumbnail(raw, max_edge=540, quality=72)
+        if thumb:
+            raw = thumb
     return _jpeg_frame_response(raw)
 
 
@@ -1455,6 +1464,8 @@ def post_observation(session_id: str):
     if event not in ("hand_occluded", "paper_moved", "visible", "new_stroke", "repeated_erase", "idle_tick"):
         return jsonify({"error": "invalid_event"}), 400
     outcome = desk_store.record_observation(s, event)
+    if request.args.get("slim") in ("1", "true", "True"):
+        return jsonify({"ok": True, "outcome": outcome})
     fresh = desk_store.get_session_for_student(s.session_id, s.owner_user_id) or s
     return jsonify({"outcome": outcome, "state": fresh.public_state()})
 
@@ -1533,6 +1544,7 @@ def request_desk_hint():
     focus_region = payload.get("focus_region") if isinstance(payload.get("focus_region"), dict) else None
     enable_micro_check = bool(payload.get("enable_micro_check", False))
     skip_micro_check = bool(payload.get("skip_micro_check", False))
+    force_hint = bool(payload.get("force_hint", False))
     micro_check_choice = str(payload.get("micro_check_choice") or "").strip()[:48]
 
     # 允许前端单机模式直接随请求附带一张草稿图 (可选)
@@ -1640,6 +1652,17 @@ def request_desk_hint():
     vision_cache_hit = False
 
     if (
+        not snap.get("cached_draft_analysis")
+        and not inline_draft_bytes
+        and not focus_region
+    ):
+        fresh_cached = desk_store.get_fresh_cached_draft_analysis(
+            session_id, g.owner_id, snap["problem_id"], snap["draft_revision"]
+        )
+        if fresh_cached:
+            snap["cached_draft_analysis"] = fresh_cached
+
+    if (
         snap.get("cached_draft_analysis")
         and not inline_draft_bytes
         and not focus_region
@@ -1713,8 +1736,12 @@ def request_desk_hint():
         )
         return jsonify(committed), (200 if fresh else 409)
 
-    # Step 2: 若已接近完成只剩最后算术, 直接 hold 把最后一步留给她
-    if draft_analysis.get("progress_state") == "near_done":
+    # Step 2: 若已接近完成只剩最后算术, 直接 hold 把最后一步留给她；
+    # 若学生显式补充说明/框选卡点/主动点“我其实还卡着”(force_hint)，则绝不误拦，继续生成启发问句
+    explicit_help_override = bool(
+        force_hint or student_note or focus_region or micro_check_choice or skip_micro_check
+    )
+    if draft_analysis.get("progress_state") == "near_done" and not explicit_help_override:
         result = {
             "action": "hold",
             "question": "",
@@ -2225,11 +2252,18 @@ def finish_desk_problem(session_id: str):
                 else "pending"
             )
             prob_subject = str(snap.get("subject") or "数学")
-            kg_node = resolve_knowledge_node(
-                topic_tag=str(snap.get("topic_tag") or ""),
-                problem_text=str(snap.get("problem_text") or snap.get("problem_label") or ""),
-                stuck_reason=stuck_reason,
-                subject=prob_subject,
+            raw_topic_tag = str(snap.get("topic_tag") or "").strip()
+            raw_problem_text = str(snap.get("problem_text") or "").strip()
+            has_problem_signal = bool(raw_topic_tag or raw_problem_text or park_note.strip() or stuck_reason)
+            kg_node = (
+                resolve_knowledge_node(
+                    topic_tag=raw_topic_tag,
+                    problem_text=raw_problem_text or str(snap.get("problem_label") or ""),
+                    stuck_reason=stuck_reason,
+                    subject=prob_subject,
+                )
+                if has_problem_signal
+                else None
             )
             cur_l = conn.execute(
                 """INSERT INTO desk_problem_logs
@@ -2254,19 +2288,27 @@ def finish_desk_problem(session_id: str):
                     snap["transfer_prompt"],
                     new_log_transfer,
                     saved_mistake_id,
-                    kg_node.id,
-                    serialize_prereq_ids(kg_node),
+                    kg_node.id if kg_node else "",
+                    serialize_prereq_ids(kg_node) if kg_node else "[]",
                 ),
             )
             log_id = cur_l.lastrowid
 
-            # 运行 FIRe 分层隐式间隔复习：0 提示独立做出时自动给前驱知识点续命并压缩待复盘队列
-            fire_outcome = apply_fire_outcome(
-                conn,
-                g.owner_id,
-                kg_node.id,
-                independent_pass=(not parked and int(snap["hints_count"] or 0) == 0),
-            )
+            # 仅在有有效题目信号时运行 FIRe 隐式间隔复习，避免未识题/秒退空题污染知识掌握度
+            if kg_node is not None:
+                fire_outcome = apply_fire_outcome(
+                    conn,
+                    g.owner_id,
+                    kg_node.id,
+                    independent_pass=(not parked and int(snap["hints_count"] or 0) == 0),
+                )
+            else:
+                fire_outcome = {
+                    "updated": False,
+                    "node_id": "",
+                    "credited_prereqs": [],
+                    "compressed_review_count": 0,
+                }
 
             if plan_item_id:
                 desk_store.mark_sheet_item_status(
@@ -2326,13 +2368,17 @@ def finish_desk_problem(session_id: str):
             "auto_mastered_mistake_id": auto_mastered_mistake_id,
             "evening_plan": evening_plan_out,
             "evening_pacing": evening_pacing_out,
-            "knowledge_node": {
-                "id": kg_node.id,
-                "name": kg_node.name,
-                "grade": kg_node.grade,
-                "category": kg_node.category,
-                "prereqs": get_prereq_summary(kg_node.id),
-            },
+            "knowledge_node": (
+                {
+                    "id": kg_node.id,
+                    "name": kg_node.name,
+                    "grade": kg_node.grade,
+                    "category": kg_node.category,
+                    "prereqs": get_prereq_summary(kg_node.id),
+                }
+                if kg_node is not None
+                else None
+            ),
             "fire_outcome": fire_outcome,
             "clean_image_url": (
                 f"/api/mistakes/{saved_mistake_id}/image"
@@ -2689,7 +2735,36 @@ def desk_yesterday_review():
                ORDER BY id DESC LIMIT 40""",
             (g.owner_id, gap_cutoff),
         ).fetchall()
+        errbook_rows = conn.execute(
+            """SELECT id, subject, knowledge_point, question_text, reason, image_path, created_at
+               FROM mistakes
+               WHERE owner_user_id = ?
+                 AND mastered = 0
+                 AND subject IN ('数学', '科学')
+               ORDER BY id DESC LIMIT 6""",
+            (g.owner_id,),
+        ).fetchall()
     items = rows_to_dicts(rows)
+    seen_mids = {int(it["saved_mistake_id"]) for it in items if it.get("saved_mistake_id")}
+    errorbook_suggestions: list[dict[str, Any]] = []
+    for mr in errbook_rows:
+        mid = int(mr["id"])
+        if mid in seen_mids:
+            continue
+        kp = str(mr["knowledge_point"] or "").strip()
+        qtxt = str(mr["question_text"] or "").strip()
+        title = kp[:28] if kp else (qtxt[:28] if qtxt else f"{mr['subject']}错题 #{mid}")
+        errorbook_suggestions.append(
+            {
+                "mistake_id": mid,
+                "subject": str(mr["subject"] or "数学"),
+                "title": title,
+                "reason": str(mr["reason"] or ""),
+                "clean_image_url": f"/api/mistakes/{mid}/image" if mr["image_path"] else None,
+            }
+        )
+        if len(errorbook_suggestions) >= 3:
+            break
     for it in items:
         r = str(it.get("stuck_reason") or "")
         it["stuck_reason_label"] = STUCK_REASON_LABELS.get(r, "")
@@ -2706,6 +2781,7 @@ def desk_yesterday_review():
             "total_pending": int(total_row["cnt"]) if total_row else len(items),
             "fire_compressed_count": int(compressed_row["cnt"]) if compressed_row else 0,
             "top_prereq_gaps": trace_prerequisite_gaps(rows_to_dicts(gap_rows), limit=2),
+            "errorbook_suggestions": errorbook_suggestions,
         }
     )
 

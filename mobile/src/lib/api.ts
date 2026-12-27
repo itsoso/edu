@@ -1484,6 +1484,7 @@ export const api = {
     focus_region?: { x1: number; y1: number; x2: number; y2: number }
     enable_micro_check?: boolean
     skip_micro_check?: boolean
+    force_hint?: boolean
     micro_check_choice?: string
   }) =>
     request<DeskHintResponse>('/api/desk/hint', {
@@ -1561,9 +1562,10 @@ export const api = {
     cameraToken?: string
   ) =>
     request<{
+      ok?: boolean
       outcome: { action: string; kind?: string; reason?: string }
-      state: DeskSessionState
-    }>(`/api/desk/sessions/${sessionId}/observe`, {
+      state?: DeskSessionState
+    }>(`/api/desk/sessions/${sessionId}/observe${cameraToken ? '?slim=1' : ''}`, {
       method: 'POST',
       skipAuth: Boolean(cameraToken),
       timeoutMs: 7000,
@@ -1987,10 +1989,12 @@ export function deskImageSource(
   sessionId: string,
   kind: 'clean-frame' | 'draft-frame' | 'preview-frame' | 'sheet-frame' | 'live-frame',
   rev: number,
-  authToken: string | null
+  authToken: string | null,
+  opts?: { thumb?: boolean }
 ) {
+  const thumbQs = opts?.thumb ? '&thumb=1' : ''
   return {
-    uri: `${API_BASE_URL}/api/desk/sessions/${sessionId}/${kind}?rev=${rev}`,
+    uri: `${API_BASE_URL}/api/desk/sessions/${sessionId}/${kind}?rev=${rev}${thumbQs}`,
     headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
   }
 }
@@ -2339,11 +2343,20 @@ export type DeskFireOutcome = {
   compressed_review_count: number
 }
 
+export type DeskErrorbookSuggestion = {
+  mistake_id: number
+  subject: DeskSubject | string
+  title: string
+  reason?: string
+  clean_image_url?: string | null
+}
+
 export type DeskYesterdayReviewResponse = {
   items: DeskYesterdayReviewItem[]
   total_pending: number
   fire_compressed_count?: number
   top_prereq_gaps?: DeskPrereqGap[]
+  errorbook_suggestions?: DeskErrorbookSuggestion[]
 }
 
 export type DeskMicroCheck = {
@@ -2446,6 +2459,7 @@ export type DeskProblemState = {
   draft_frame_count: number
   draft_revision: number
   draft_analysis_warm?: boolean
+  draft_legible?: boolean
   blueprint_status: 'idle' | 'extracting' | 'solving' | 'ready' | 'failed'
   problem_extract: DeskProblemExtract | null
   hints_given: DeskHintItem[]

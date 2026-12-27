@@ -3,8 +3,9 @@ import React from 'react'
 import { Pressable, Text } from 'react-native'
 import renderer, { act } from 'react-test-renderer'
 import DeskLiveCameraView from '../src/components/DeskLiveCameraView'
+import DeskYesterdayReviewCard from '../src/components/DeskYesterdayReviewCard'
 import ImageLightboxModal from '../src/components/ImageLightboxModal'
-import { api } from '../src/lib/api'
+import { api, deskImageSource } from '../src/lib/api'
 
 function extractText(node: renderer.ReactTestInstance): string {
   return node.findAllByType(Text).map((t) => {
@@ -102,6 +103,38 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
       )
     })
     expect(extractText(tree.root)).not.toContain('270°')
+    act(() => tree.unmount())
+  })
+
+  it('deskImageSource 支持 thumb 轻量化参数，且 DeskYesterdayReviewCard 在昨晚记录为空时展示错题本待攻克卡片', () => {
+    const thumbSrc = deskImageSource('sid_1', 'draft-frame', 7, 'tok', { thumb: true })
+    expect(thumbSrc.uri).toContain('/draft-frame?rev=7&thumb=1')
+    const fullSrc = deskImageSource('sid_1', 'draft-frame', 7, 'tok')
+    expect(fullSrc.uri).toContain('/draft-frame?rev=7')
+    expect(fullSrc.uri).not.toContain('thumb=1')
+
+    const onRedoErrorbook = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskYesterdayReviewCard
+          items={[]}
+          totalPending={0}
+          errorbookSuggestions={[
+            { mistake_id: 45, subject: '科学', title: '滑轮组机械效率', reason: '计算错' },
+          ]}
+          onMarkTransfer={jest.fn()}
+          onRedoErrorbook={onRedoErrorbook}
+        />
+      )
+    })
+
+    expect(extractText(tree.root)).toContain('错题本待攻克')
+    expect(extractText(tree.root)).toContain('滑轮组机械效率')
+    act(() => {
+      findPressableWithText(tree.root, '上灯杆重做').props.onPress()
+    })
+    expect(onRedoErrorbook).toHaveBeenCalledWith(45, 'fading_1')
     act(() => tree.unmount())
   })
 })

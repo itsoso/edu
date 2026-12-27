@@ -101,6 +101,7 @@ export default function DeskCameraScreen({ navigation }: any) {
   const rotationRef = useRef<RotationDeg>(0)
   const captureInFlightRef = useRef(false)
   const livePushInFlightRef = useRef(false)
+  const lastAutoDraftUploadTsRef = useRef(0)
   const thermalLevelRef = useRef<'nominal' | 'fair' | 'serious' | 'critical'>('nominal')
   const netDegradedRef = useRef(false)
   const statusPollInFlightRef = useRef(false)
@@ -845,7 +846,12 @@ export default function DeskCameraScreen({ navigation }: any) {
           .catch(() => {})
         void handleCaptureDraft(false)
       } else if (ev.type === 'settled_stroke') {
-        void handleCaptureDraft(true)
+        const now = Date.now()
+        // 自动落笔同步至少间隔 12 秒，防止高频刷帧与学生求助时的 draft_revision 撞车
+        if (now - lastAutoDraftUploadTsRef.current >= 12000) {
+          lastAutoDraftUploadTsRef.current = now
+          void handleCaptureDraft(true)
+        }
       } else if (ev.type === 'low_sharpness') {
         setStatusText('⚠️ 画面略偏糊，建议稳定灯杆或调整纸面反光')
       } else if (ev.type === 'thermal_state') {

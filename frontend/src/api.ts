@@ -1251,6 +1251,7 @@ export const api = {
     focus_region?: { x1: number; y1: number; x2: number; y2: number }
     enable_micro_check?: boolean
     skip_micro_check?: boolean
+    force_hint?: boolean
     micro_check_choice?: string
   }) =>
     request<DeskHintResponse>('/desk/hint', {
@@ -1262,14 +1263,15 @@ export const api = {
     event: 'hand_occluded' | 'paper_moved' | 'visible' | 'new_stroke' | 'repeated_erase' | 'idle_tick',
     cameraToken?: string
   ) =>
-    request<{ outcome: { action: string; kind?: string; reason?: string }; state: DeskSessionState }>(
-      `/desk/sessions/${sessionId}/observe`,
-      {
-        method: 'POST',
-        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
-        body: JSON.stringify({ event }),
-      }
-    ),
+    request<{
+      ok?: boolean
+      outcome: { action: string; kind?: string; reason?: string }
+      state?: DeskSessionState
+    }>(`/desk/sessions/${sessionId}/observe${cameraToken ? '?slim=1' : ''}`, {
+      method: 'POST',
+      headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+      body: JSON.stringify({ event }),
+    }),
   finishDeskProblem: (
     sessionId: string,
     payload: { parked: boolean; park_note?: string; save_to_mistakes?: boolean }
@@ -1906,11 +1908,20 @@ export type DeskYesterdayReviewItem = {
   prereq_nodes?: DeskPrereqNode[]
 }
 
+export type DeskErrorbookSuggestion = {
+  mistake_id: number
+  subject: DeskSubject | string
+  title: string
+  reason?: string
+  clean_image_url?: string | null
+}
+
 export type DeskYesterdayReviewResponse = {
   items: DeskYesterdayReviewItem[]
   total_pending: number
   fire_compressed_count?: number
   top_prereq_gaps?: DeskPrereqGap[]
+  errorbook_suggestions?: DeskErrorbookSuggestion[]
 }
 
 export type DeskWeekendDrillItem = {
@@ -1988,6 +1999,7 @@ export type DeskProblemState = {
   draft_frame_count: number
   draft_revision: number
   draft_analysis_warm?: boolean
+  draft_legible?: boolean
   blueprint_status: 'idle' | 'extracting' | 'solving' | 'ready' | 'failed'
   problem_extract: DeskProblemExtract | null
   hints_given: DeskHintItem[]

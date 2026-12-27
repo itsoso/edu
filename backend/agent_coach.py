@@ -331,19 +331,29 @@ def generate_for_user(user_id: int, week_start: str | None = None,
         return {"ok": False, "error": str(e)}
 
 
-def generate_for_all_users(week_start: str | None = None) -> list[dict]:
-    """cron 入口."""
+def generate_for_all_users(week_start: str | None = None, force: bool = False) -> list[dict]:
+    """cron 入口：默认跳过本周已生成完成 (status='done') 的用户，避免周日重启重复消耗 LLM."""
+    target_week = week_start or _current_week_start()
     with db() as conn:
         users = conn.execute(
             "SELECT id FROM users WHERE role = 'student'"
         ).fetchall()
+        done_rows = conn.execute(
+            "SELECT owner_user_id FROM coach_reviews WHERE week_start = ? AND status = 'done'",
+            (target_week,),
+        ).fetchall()
+    done_ids = {int(r["owner_user_id"]) for r in done_rows}
     out = []
     for u in users:
+        uid = int(u["id"])
+        if not force and uid in done_ids:
+            out.append({"user_id": uid, "ok": True, "skipped": True, "week_start": target_week})
+            continue
         try:
-            r = generate_for_user(u["id"], week_start)
-            r["user_id"] = u["id"]
+            r = generate_for_user(uid, target_week)
+            r["user_id"] = uid
             out.append(r)
         except Exception as e:
-            log.exception("coach failed for user %s", u["id"])
-            out.append({"user_id": u["id"], "error": str(e)})
+            log.exception("coach failed for user %s", uid)
+            out.append({"user_id": uid, "error": str(e)})
     return out

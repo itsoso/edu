@@ -238,6 +238,7 @@ export function isDeskSessionVisuallyEqual(
     pp.draft_frame_count !== np.draft_frame_count ||
     pp.draft_revision !== np.draft_revision ||
     Boolean(pp.draft_analysis_warm) !== Boolean(np.draft_analysis_warm) ||
+    (pp.draft_legible !== false) !== (np.draft_legible !== false) ||
     pp.blueprint_status !== np.blueprint_status ||
     pp.hints_used !== np.hints_used ||
     pp.max_hints !== np.max_hints ||

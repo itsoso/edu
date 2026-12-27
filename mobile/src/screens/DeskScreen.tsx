@@ -22,6 +22,7 @@ import {
   authedImageSource,
   DeskCameraSettings,
   DeskConfig,
+  DeskErrorbookSuggestion,
   DeskEveningPacing,
   DeskEveningPlan,
   DeskEveningPlanItem,
@@ -122,6 +123,7 @@ export default function DeskScreen({ navigation, route }: any) {
   const [yesterdayPendingTotal, setYesterdayPendingTotal] = useState(0)
   const [yesterdayFireCompressed, setYesterdayFireCompressed] = useState(0)
   const [yesterdayPrereqGaps, setYesterdayPrereqGaps] = useState<DeskPrereqGap[]>([])
+  const [errorbookSuggestions, setErrorbookSuggestions] = useState<DeskErrorbookSuggestion[]>([])
   const [reviewBusyId, setReviewBusyId] = useState<number | null>(null)
   const [eveningPlan, setEveningPlan] = useState<DeskEveningPlan | null>(null)
   const [eveningPacing, setEveningPacing] = useState<DeskEveningPacing | null>(null)
@@ -301,6 +303,7 @@ export default function DeskScreen({ navigation, route }: any) {
         setYesterdayPendingTotal(rev.total_pending || 0)
         setYesterdayFireCompressed(rev.fire_compressed_count || 0)
         setYesterdayPrereqGaps(rev.top_prereq_gaps || [])
+        setErrorbookSuggestions(rev.errorbook_suggestions || [])
       }
     } catch {
       /* ignore */
@@ -378,6 +381,7 @@ export default function DeskScreen({ navigation, route }: any) {
         setYesterdayPendingTotal(rev?.total_pending || 0)
         setYesterdayFireCompressed(rev?.fire_compressed_count || 0)
         setYesterdayPrereqGaps(rev?.top_prereq_gaps || [])
+        setErrorbookSuggestions(rev?.errorbook_suggestions || [])
       })
       .catch(() => {})
     if (typeof api.getDeskEveningPlan === 'function') {
@@ -858,6 +862,22 @@ export default function DeskScreen({ navigation, route }: any) {
     authToken,
   ])
 
+  const cleanThumbSource = useMemo(() => {
+    if (!authToken || !session?.session_id || !session?.problem?.has_clean_frame) return undefined
+    return deskImageSource(
+      session.session_id,
+      'clean-frame',
+      session.problem.clean_revision ?? 0,
+      authToken,
+      { thumb: true }
+    )
+  }, [
+    session?.session_id,
+    session?.problem?.has_clean_frame,
+    session?.problem?.clean_revision,
+    authToken,
+  ])
+
   const draftImgSource = useMemo(() => {
     if (!authToken || !session?.session_id || !(session?.problem?.draft_frame_count || 0))
       return undefined
@@ -866,6 +886,23 @@ export default function DeskScreen({ navigation, route }: any) {
       'draft-frame',
       session.problem?.draft_revision || 0,
       authToken
+    )
+  }, [
+    session?.session_id,
+    session?.problem?.draft_frame_count,
+    session?.problem?.draft_revision,
+    authToken,
+  ])
+
+  const draftThumbSource = useMemo(() => {
+    if (!authToken || !session?.session_id || !(session?.problem?.draft_frame_count || 0))
+      return undefined
+    return deskImageSource(
+      session.session_id,
+      'draft-frame',
+      session.problem?.draft_revision || 0,
+      authToken,
+      { thumb: true }
     )
   }, [
     session?.session_id,
@@ -2037,44 +2074,60 @@ export default function DeskScreen({ navigation, route }: any) {
     [handleStartRedoProblem]
   )
 
+  const handleRedoFromErrorbook = useCallback(
+    (mistakeId: number, mode: 'fading_1' | 'solo_0') => {
+      handleStartRedoProblem({
+        mistakeId,
+        scaffoldMode: mode,
+      })
+    },
+    [handleStartRedoProblem]
+  )
+
   const handleRequestHint = async (opts?: {
     inlineDraftB64?: string
     studentNote?: string
     focusRegion?: FocusBox
     microCheckChoice?: string
     skipMicroCheck?: boolean
+    forceHint?: boolean
+    _skipPreCapture?: boolean
+    _autoRetried?: boolean
   }) => {
-    if (!session?.problem || hintLoading) return
+    const curSession = sessionRef.current ?? session
+    if (!curSession?.problem || (hintLoading && !opts?._autoRetried)) return
     setError(null)
     setHintLoading(true)
     const seq = ++reqSeqRef.current
     try {
       const effectiveFocus = opts?.focusRegion || railFocusBox || undefined
       const camFresh =
-        session.camera_connected &&
-        !session.paused &&
+        curSession.camera_connected &&
+        !curSession.paused &&
         latestCameraAgeRef.current <= 45
       const draftStale =
-        session.problem.draft_frame_count === 0 ||
+        curSession.problem.draft_frame_count === 0 ||
         Date.now() - lastDraftSyncedAtRef.current > 10000
 
       // 求助前若连着头顶相机且草稿已超过 10 秒未同步，自动静默拉一帧最新草稿（最多等 3.5 秒）
       if (
         camFresh &&
         draftStale &&
+        !opts?._skipPreCapture &&
         !opts?.inlineDraftB64 &&
         !opts?.focusRegion &&
         !opts?.microCheckChoice &&
-        !opts?.skipMicroCheck
+        !opts?.skipMicroCheck &&
+        !opts?.forceHint
       ) {
         setHintStatusText('正在拍你刚写的一步草稿…')
-        const prevRev = session.problem.draft_revision || 0
+        const prevRev = curSession.problem.draft_revision || 0
         try {
-          await api.sendDeskCameraCommand(session.session_id, 'capture_draft')
+          await api.sendDeskCameraCommand(curSession.session_id, 'capture_draft')
           const deadline = Date.now() + 3500
           while (Date.now() < deadline && seq === reqSeqRef.current) {
             await new Promise((r) => setTimeout(r, 500))
-            const polled = await api.getDeskSession(session.session_id).catch(() => null)
+            const polled = await api.getDeskSession(curSession.session_id).catch(() => null)
             if (polled && seq === reqSeqRef.current) {
               setSession(polled)
               const revNow = polled.problem?.draft_revision || 0
@@ -2090,13 +2143,17 @@ export default function DeskScreen({ navigation, route }: any) {
         }
       }
       if (seq !== reqSeqRef.current) return
+      const activeSess = sessionRef.current ?? curSession
+      const activeProb = activeSess.problem ?? curSession.problem
       setHintStatusText(
-        session.problem.draft_analysis_warm
-          ? '已命中草稿缓存 · 快速拟一句提示…'
-          : '正在轻声读你刚写的一步…'
+        opts?._autoRetried
+          ? '刚捕获到新笔迹，正在基于最新草稿拟提示…'
+          : activeProb.draft_analysis_warm
+            ? '已命中草稿缓存 · 快速拟一句提示…'
+            : '正在轻声读你刚写的一步…'
       )
 
-      const nextLevel = (session.problem.hints_used >= 1 ? 2 : 1) as 1 | 2
+      const nextLevel = (activeProb.hints_used >= 1 ? 2 : 1) as 1 | 2
       const composedNote =
         opts?.studentNote ||
         (railFocusBox
@@ -2108,11 +2165,12 @@ export default function DeskScreen({ navigation, route }: any) {
         nextLevel >= 2 &&
         !opts?.microCheckChoice &&
         !opts?.skipMicroCheck &&
+        !opts?.forceHint &&
         !composedNote &&
         !opts?.inlineDraftB64
       const res = await api.requestDeskHint({
-        session_id: session.session_id,
-        problem_id: session.problem.problem_id,
+        session_id: activeSess.session_id,
+        problem_id: activeProb.problem_id,
         hint_level: nextLevel,
         request_seq: seq,
         draft_image_b64: opts?.inlineDraftB64,
@@ -2120,11 +2178,16 @@ export default function DeskScreen({ navigation, route }: any) {
         focus_region: effectiveFocus,
         enable_micro_check: shouldAskMicroCheck || undefined,
         skip_micro_check: opts?.skipMicroCheck || undefined,
+        force_hint: opts?.forceHint || undefined,
         micro_check_choice: opts?.microCheckChoice || undefined,
       })
       if (seq !== reqSeqRef.current) return
       if (res.action === 'stale_discarded') {
-        showToastNotice('检测到新笔迹，旧提示已自动退场', 2500)
+        if (!opts?._autoRetried) {
+          await handleRequestHint({ ...opts, _skipPreCapture: true, _autoRetried: true })
+          return
+        }
+        showToastNotice('检测到你刚落了新笔迹，已自动暂缓旧提示，需要时再轻点求助', 3000)
       } else {
         hintShownAtRef.current = Date.now()
         setActiveHint(res)
@@ -2144,11 +2207,23 @@ export default function DeskScreen({ navigation, route }: any) {
           }
         }
       }
-      const st = await api.getDeskSession(session.session_id)
+      const st = await api.getDeskSession(activeSess.session_id)
       if (seq === reqSeqRef.current) setSession(st)
     } catch (e: any) {
       if (seq === reqSeqRef.current) {
-        setError(e?.message || '获取提示失败，稍后再试')
+        const msg = String(e?.message || '')
+        const isStale409 =
+          e?.status === 409 &&
+          (msg.includes('stale_discarded') || msg.includes('draft_or_problem_changed'))
+        if (isStale409 && !opts?._autoRetried) {
+          await handleRequestHint({ ...opts, _skipPreCapture: true, _autoRetried: true })
+          return
+        }
+        if (isStale409) {
+          showToastNotice('检测到你刚写了新步骤，旧提示已自动退场，需要时再轻点求助', 3200)
+        } else {
+          setError(msg || '获取提示失败，稍后再试')
+        }
       }
     } finally {
       if (seq === reqSeqRef.current) {
@@ -2797,10 +2872,12 @@ export default function DeskScreen({ navigation, route }: any) {
               totalPending={yesterdayPendingTotal}
               fireCompressedCount={yesterdayFireCompressed}
               topPrereqGaps={yesterdayPrereqGaps}
+              errorbookSuggestions={errorbookSuggestions}
               busyId={reviewBusyId}
               authToken={authToken}
               onMarkTransfer={handleReviewCardMark}
               onRedo={handleRedoFromReviewCard}
+              onRedoErrorbook={handleRedoFromErrorbook}
               onOpenImage={openLightboxUrl}
             />
             <DeskEveningPlanCard
@@ -2895,12 +2972,27 @@ export default function DeskScreen({ navigation, route }: any) {
                     )}
                   {(problem.blueprint_status === 'failed' ||
                     problem.problem_extract?.legible === false) && (
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
                       <Text style={styles.amberText}>
                         {problem.blueprint_status === 'failed'
                           ? '⚠️ 识题波动'
-                          : '⚠️ 原题偏糊 · 建议重拍'}
+                          : '⚠️ 原题偏斜或偏糊 · 可旋转/重拍'}
                       </Text>
+                      {problem.has_clean_frame && !session?.paused && (
+                        <Pressable
+                          disabled={rotateCleanBusy}
+                          onPress={() => void handleRotateCleanProblem(90)}
+                          style={({ pressed }) => [
+                            styles.outlineChip,
+                            rotateCleanBusy && { opacity: 0.5 },
+                            pressed && styles.btnPressed,
+                          ]}
+                        >
+                          <Text style={styles.outlineChipText}>
+                            {rotateCleanBusy ? '旋转中…' : '🔄 旋转原题'}
+                          </Text>
+                        </Pressable>
+                      )}
                       {problem.blueprint_status === 'failed' &&
                         problem.has_clean_frame &&
                         !session?.paused && (
@@ -3048,6 +3140,8 @@ export default function DeskScreen({ navigation, route }: any) {
               showThumbnails={!(isWideSplit && showSplitRail)}
               cleanImgSource={cleanImgSource}
               draftImgSource={draftImgSource}
+              cleanThumbSource={cleanThumbSource}
+              draftThumbSource={draftThumbSource}
               previewImgSource={previewImgSource}
               cleanHighlightRegion={activeHint?.region ?? null}
               draftHighlightRegion={effectiveDraftHighlight}
@@ -3058,6 +3152,29 @@ export default function DeskScreen({ navigation, route }: any) {
               retryPresolveBusy={retryPresolveBusy}
               remoteBusy={remoteShutterBusy}
             />
+
+            {/* 镜头草稿看不清提示条（防止横拍/反光导致连续多次草稿识别失败却毫无提示） */}
+            {problem.draft_legible === false && !session?.paused && (
+              <View style={styles.slipCapsule}>
+                <View style={{ flex: 1, minWidth: 180 }}>
+                  <Text style={styles.slipCapsuleText}>
+                    ⚠️ 当前镜头画面偏斜或偏暗，AI 暂时看不清草稿；可先旋转画面或把当前题移到镜头中央
+                  </Text>
+                </View>
+                {session?.camera_connected && (
+                  <Pressable
+                    onPress={() => {
+                      const cur = session.camera_settings?.rotation ?? 0
+                      const next = (((cur + 90) % 360) as 0 | 90 | 180 | 270)
+                      void handleUpdateCameraSettings({ rotation: next }, !session.camera_settings?.live_view)
+                    }}
+                    style={({ pressed }) => [styles.slipFocusBtn, pressed && styles.btnPressed]}
+                  >
+                    <Text style={styles.slipFocusBtnText}>🔄 旋转画面</Text>
+                  </Pressable>
+                )}
+              </View>
+            )}
 
             {/* 草稿防呆静默哨兵顶部轻胶囊（仅抓高置信度低级算错/抄错，不打断思路、不占提示次数） */}
             {problem.slip_alert && !session?.paused && (
@@ -3318,9 +3435,27 @@ export default function DeskScreen({ navigation, route }: any) {
                       </Pressable>
                     </View>
                   ) : activeHint.action === 'hold' ? (
-                    <Text style={styles.bigHeadline}>
-                      方向已经对了，最后一步留给你自己写完。
-                    </Text>
+                    <View style={{ alignItems: 'center', gap: 10 }}>
+                      <Text style={styles.bigHeadline}>
+                        方向已经对了，最后一步留给你自己写完。
+                      </Text>
+                      {hintsUsed < maxHints && (
+                        <Pressable
+                          disabled={hintLoading}
+                          onPress={() =>
+                            void handleRequestHint({
+                              forceHint: true,
+                              studentNote: '我其实还没做出来，卡住了',
+                            })
+                          }
+                          style={({ pressed }) => [styles.microCheckSkip, pressed && styles.btnPressed]}
+                        >
+                          <Text style={styles.microCheckSkipText}>
+                            我其实还卡着，请给我一句提示 →
+                          </Text>
+                        </Pressable>
+                      )}
+                    </View>
                   ) : (
                     <MathText
                       text={activeHint.question || ''}

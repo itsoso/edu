@@ -17,6 +17,8 @@ type Props = {
   showThumbnails: boolean
   cleanImgSource?: ImageSourcePropType
   draftImgSource?: ImageSourcePropType
+  cleanThumbSource?: ImageSourcePropType
+  draftThumbSource?: ImageSourcePropType
   previewImgSource?: ImageSourcePropType
   cleanHighlightRegion?: DeskRegion | null
   draftHighlightRegion?: DeskRegion | null
@@ -119,6 +121,8 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
   showThumbnails,
   cleanImgSource,
   draftImgSource,
+  cleanThumbSource,
+  draftThumbSource,
   previewImgSource,
   cleanHighlightRegion = null,
   draftHighlightRegion = null,
@@ -185,6 +189,7 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
   }
 
   const liveSecondarySource = draftImgSource || previewImgSource
+  const liveSecondaryThumb = draftThumbSource || draftImgSource || previewImgSource
   const liveSecondaryTitle = draftImgSource ? '最新纸面草稿 (Tn)' : '实时机位取景'
 
   return (
@@ -252,7 +257,11 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
               </Text>
             </View>
             {cleanImgSource ? (
-              <Image source={cleanImgSource} style={styles.thumbImg} resizeMode="contain" />
+              <Image
+                source={cleanThumbSource || cleanImgSource}
+                style={styles.thumbImg}
+                resizeMode="contain"
+              />
             ) : (
               <View style={styles.thumbEmpty}>
                 <Text style={styles.thumbEmptyText}>
@@ -305,7 +314,11 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
               </Text>
             </View>
             {liveSecondarySource ? (
-              <Image source={liveSecondarySource} style={styles.thumbImg} resizeMode="contain" />
+              <Image
+                source={liveSecondaryThumb}
+                style={styles.thumbImg}
+                resizeMode="contain"
+              />
             ) : (
               <View style={styles.thumbEmpty}>
                 <Text style={styles.thumbEmptyText}>

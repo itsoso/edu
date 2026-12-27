@@ -2,6 +2,7 @@ import React, { useState } from 'react'
 import { Image, Pressable, StyleSheet, Text, View } from 'react-native'
 import {
   authedImageSource,
+  type DeskErrorbookSuggestion,
   type DeskPrereqGap,
   type DeskYesterdayReviewItem,
 } from '../lib/api'
@@ -12,10 +13,12 @@ type Props = {
   totalPending: number
   fireCompressedCount?: number
   topPrereqGaps?: DeskPrereqGap[]
+  errorbookSuggestions?: DeskErrorbookSuggestion[]
   busyId?: number | null
   authToken?: string | null
   onMarkTransfer: (logId: number, status: 'step1_ok' | 'full_ok' | 'skipped') => void
   onRedo?: (item: DeskYesterdayReviewItem, mode: 'fading_1' | 'solo_0') => void
+  onRedoErrorbook?: (mistakeId: number, mode: 'fading_1' | 'solo_0') => void
   onOpenImage?: (url: string, title: string, subtitle?: string) => void
 }
 
@@ -24,25 +27,33 @@ const DeskYesterdayReviewCard = React.memo(function DeskYesterdayReviewCard({
   totalPending,
   fireCompressedCount = 0,
   topPrereqGaps = [],
+  errorbookSuggestions = [],
   busyId = null,
   authToken = null,
   onMarkTransfer,
   onRedo,
+  onRedoErrorbook,
   onOpenImage,
 }: Props) {
   const [collapsed, setCollapsed] = useState(false)
 
-  if (!items || items.length === 0) return null
+  const hasYesterday = Boolean(items && items.length > 0)
+  const hasErrorbook = Boolean(errorbookSuggestions && errorbookSuggestions.length > 0)
+  if (!hasYesterday && !hasErrorbook) return null
 
   return (
     <View style={styles.card}>
       <View style={styles.header}>
         <View style={{ flex: 1, gap: 2 }}>
           <Text style={styles.title}>
-            🌙 昨晚 2 分钟微复盘（待巩固 {Math.max(totalPending, items.length)} 题）
+            {hasYesterday
+              ? `🌙 昨晚 2 分钟微复盘（待巩固 ${Math.max(totalPending, items.length)} 题）`
+              : `🔥 错题本待攻克（${errorbookSuggestions.length} 题可一键上灯杆重做）`}
           </Text>
           <Text style={styles.sub}>
-            盖住旧草稿，先花 2 分钟试着独立写出第一步（不看答案），再开始今晚作业。
+            {hasYesterday
+              ? '盖住旧草稿，先花 2 分钟试着独立写出第一步（不看答案），再开始今晚作业。'
+              : '从已有未掌握错题挑一题开练，独立做对后系统会自动打卡掌握。'}
           </Text>
         </View>
         <Pressable
@@ -207,6 +218,45 @@ const DeskYesterdayReviewCard = React.memo(function DeskYesterdayReviewCard({
               </View>
             )
           })}
+          {hasErrorbook && onRedoErrorbook ? (
+            <View style={styles.errbookWrap}>
+              {hasYesterday ? (
+                <Text style={styles.errbookHeading}>🔥 错题本待攻克（独立做对自动标掌握）</Text>
+              ) : null}
+              {errorbookSuggestions.map((m) => (
+                <View key={`eb_${m.mistake_id}`} style={styles.row}>
+                  <View style={styles.metaRow}>
+                    <Text style={styles.label}>
+                      {m.subject === '科学' ? '🔬 ' : '📐 '}
+                      {m.title}
+                    </Text>
+                    <View style={styles.chip}>
+                      <Text style={styles.chipText}>{m.subject}</Text>
+                    </View>
+                    {m.reason ? (
+                      <View style={styles.warnChip}>
+                        <Text style={styles.warnChipText}>{m.reason}</Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  <View style={styles.actions}>
+                    <Pressable
+                      onPress={() => onRedoErrorbook(m.mistake_id, 'fading_1')}
+                      style={({ pressed }) => [styles.redoChip, pressed && styles.pressed]}
+                    >
+                      <Text style={styles.redoChipText}>🔁 上灯杆重做 (限1线索)</Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => onRedoErrorbook(m.mistake_id, 'solo_0')}
+                      style={({ pressed }) => [styles.soloChip, pressed && styles.pressed]}
+                    >
+                      <Text style={styles.soloChipText}>🏆 零提示挑战</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ))}
+            </View>
+          ) : null}
         </View>
       )}
     </View>
@@ -239,6 +289,15 @@ const styles = StyleSheet.create({
     color: '#8fb4a4',
     fontSize: 12,
     lineHeight: 18,
+  },
+  errbookWrap: {
+    gap: 8,
+  },
+  errbookHeading: {
+    color: '#fcd34d',
+    fontSize: 12,
+    fontWeight: '700',
+    marginTop: 4,
   },
   toggleBtn: {
     paddingHorizontal: 10,

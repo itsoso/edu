@@ -352,6 +352,12 @@ class DeskSession:
             "draft_analysis_warm": (
                 p.last_draft_analysis is not None and p.cached_draft_revision == p.draft_revision
             ),
+            "draft_legible": (
+                bool(p.last_draft_analysis.get("legible", True))
+                and not bool(p.last_draft_analysis.get("occluded", False))
+                if isinstance(p.last_draft_analysis, dict)
+                else True
+            ),
             "blueprint_status": p.blueprint_status,
             "problem_extract": extract_pub,
             "hints_given": list(p.hints_given),
@@ -2028,6 +2034,24 @@ class DeskSessionStore:
                 dict(p.problem_extract) if p.problem_extract else {},
                 dict(p.blueprint) if p.blueprint else None,
             )
+
+    def get_fresh_cached_draft_analysis(
+        self, session_id: str, owner_user_id: int, problem_id: str, expected_revision: int
+    ) -> dict[str, Any] | None:
+        """在等待 T0 期间若后台草稿预分析恰好落盘，供求助链路二次命中缓存，省去重复视觉调用."""
+        with self._tx(write=False) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended or s.paused or not s.problem:
+                return None
+            p = s.problem
+            if (
+                p.problem_id == problem_id
+                and p.draft_revision == expected_revision
+                and p.last_draft_analysis is not None
+                and p.cached_draft_revision == expected_revision
+            ):
+                return dict(p.last_draft_analysis)
+            return None
 
     def commit_hint_if_fresh(
         self,
