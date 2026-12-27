@@ -69,4 +69,37 @@ describe('web api resilience', () => {
     expect(err.message).toContain('超时')
     expect(global.fetch).toHaveBeenCalledTimes(2)
   })
+
+  it('retries listMistakesPaged on 503 and extracts JSON error + fires unauthorized listener on 401', async () => {
+    const hdrs = { get: (k: string) => (k === 'X-Total-Count' ? '2' : null) }
+    vi.mocked(global.fetch)
+      .mockResolvedValueOnce(jsonRes({ error: 'busy' }, 503))
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: hdrs,
+        json: async () => [{ id: 1 }],
+        text: async () => '[{"id":1}]',
+      } as unknown as Response)
+
+    const page = await api.listMistakesPaged({ subject: '数学', limit: 10, offset: 0 })
+    expect(page.total).toBe(2)
+    expect(page.items).toHaveLength(1)
+    expect(global.fetch).toHaveBeenCalledTimes(2)
+
+    vi.mocked(global.fetch).mockReset()
+    const { onUnauthorized } = await import('./api')
+    const unauthSpy = vi.fn()
+    const off = onUnauthorized(unauthSpy)
+    vi.mocked(global.fetch).mockResolvedValueOnce(jsonRes({ error: 'session_expired' }, 401))
+    try {
+      await expect(api.listEssays({ q: '春游' })).rejects.toMatchObject({
+        status: 401,
+        message: 'session_expired',
+      })
+      expect(unauthSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      off()
+    }
+  })
 })

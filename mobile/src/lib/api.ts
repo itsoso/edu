@@ -282,6 +282,40 @@ async function requestConditional<T>(
   return { notModified: false, data, etag: nextEtag }
 }
 
+async function requestPaged<T>(path: string): Promise<{ items: T[]; total: number }> {
+  const token = await loadToken()
+  const headers: Record<string, string> = {}
+  if (token) headers['Authorization'] = `Bearer ${token}`
+  const res = await fetchWithResilience(
+    `${API_BASE_URL}${path}`,
+    { method: 'GET', headers },
+    DEFAULT_TIMEOUT_MS,
+    1
+  )
+  if (!res.ok) {
+    maybeNotifyUnauthorized(res.status, path, headers, false)
+    let text = ''
+    try {
+      text = await res.text()
+    } catch {
+      /* ignore */
+    }
+    let msg = text
+    if (text) {
+      try {
+        const j = JSON.parse(text)
+        msg = j.error || j.message || text
+      } catch {
+        /* ignore */
+      }
+    }
+    throw new ApiError(res.status, msg || `HTTP ${res.status}`)
+  }
+  const items: T[] = await res.json()
+  const total = parseInt(res.headers?.get?.('X-Total-Count') || '0', 10)
+  return { items, total }
+}
+
 // --- multipart ---
 async function requestForm<T>(
   path: string,
@@ -751,17 +785,7 @@ export const api = {
       limit: params.limit ?? 50,
       offset: params.offset ?? 0,
     })
-    const token = await loadToken()
-    const headers: Record<string, string> = {}
-    if (token) headers['Authorization'] = `Bearer ${token}`
-    const res = await fetch(`${API_BASE_URL}/api/mistakes${qs}`, { headers })
-    if (!res.ok) {
-      maybeNotifyUnauthorized(res.status, '/api/mistakes', headers, false)
-      throw new ApiError(res.status, await res.text())
-    }
-    const items: Mistake[] = await res.json()
-    const total = parseInt(res.headers.get('X-Total-Count') || '0', 10)
-    return { items, total }
+    return requestPaged<Mistake>(`/api/mistakes${qs}`)
   },
   createMistake: (data: any) =>
     request<{ id: number }>('/api/mistakes', {
@@ -881,17 +905,7 @@ export const api = {
       limit: params.limit ?? 50,
       offset: params.offset ?? 0,
     })
-    const token = await loadToken()
-    const headers: Record<string, string> = {}
-    if (token) headers['Authorization'] = `Bearer ${token}`
-    const res = await fetch(`${API_BASE_URL}/api/essays${qs}`, { headers })
-    if (!res.ok) {
-      maybeNotifyUnauthorized(res.status, '/api/essays', headers, false)
-      throw new ApiError(res.status, await res.text())
-    }
-    const items: Essay[] = await res.json()
-    const total = parseInt(res.headers.get('X-Total-Count') || '0', 10)
-    return { items, total }
+    return requestPaged<Essay>(`/api/essays${qs}`)
   },
   getEssay: (id: number) => request<Essay>(`/api/essays/${id}`),
   createEssayFromText: (data: {

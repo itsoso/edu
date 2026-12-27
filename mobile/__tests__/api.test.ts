@@ -200,4 +200,23 @@ describe('mobile API compatibility', () => {
     const [, init2] = jest.mocked(global.fetch).mock.calls[1];
     expect((init2?.headers as Record<string, string>)['If-None-Match']).toBe('"sv-5-0-0-0-0"');
   });
+
+  it('retries paged mistake queries on transient 503 and reads X-Total-Count', async () => {
+    const hdrs = {get: (k: string) => (k === 'X-Total-Count' ? '12' : null)};
+    jest
+      .mocked(global.fetch)
+      .mockResolvedValueOnce(jsonResponse({error: 'busy'}, 503))
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: hdrs as any,
+        text: async () => JSON.stringify([{id: 7}]),
+        json: async () => [{id: 7}],
+      } as Response);
+
+    const res = await api.listMistakesPaged({subject: '数学', limit: 20, offset: 0});
+    expect(res.total).toBe(12);
+    expect(res.items).toHaveLength(1);
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
 });

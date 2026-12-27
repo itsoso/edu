@@ -266,20 +266,50 @@ def token_register():
 @bp.delete("/api/auth/me")
 @login_required
 def delete_me():
-    """删除当前账号 + 级联删除所有数据.
+    """删除当前账号 + 级联删除所有数据库记录与磁盘上传文件.
 
     要求在 body 里附带 {"password": "当前密码"} 二次确认.
     学生账号被删后, 绑定它的家长账号变成孤立 (student_id → NULL).
     """
+    import shutil
+    import constants
+
     data = json_body()
     password = data.get("password") or ""
     username = g.current_user["username"]
 
+    mistake_images: list[str] = []
+    deleted_uid: int | None = None
     with db() as conn:
         user = authenticate(conn, username, password)
         if not user or user["id"] != g.current_user["id"]:
             return jsonify({"error": "wrong_password"}), 401
-        conn.execute("DELETE FROM users WHERE id = ?", (user["id"],))
+        deleted_uid = int(user["id"])
+        if user.get("role") == "student":
+            rows = conn.execute(
+                "SELECT image_path FROM mistakes WHERE owner_user_id = ? AND image_path IS NOT NULL",
+                (deleted_uid,),
+            ).fetchall()
+            mistake_images = [r["image_path"] for r in rows if r["image_path"]]
+        conn.execute("DELETE FROM users WHERE id = ?", (deleted_uid,))
+
+    # 同步清理该账号在磁盘上的全部私有上传文件（试卷原图、作文照片、日记音视频、错题原图）
+    if deleted_uid is not None:
+        for d in (
+            constants.UPLOAD_DIR / str(deleted_uid),
+            constants.ESSAY_UPLOAD_DIR / str(deleted_uid),
+            constants.JOURNAL_UPLOAD_DIR / str(deleted_uid),
+        ):
+            if d.exists():
+                shutil.rmtree(d, ignore_errors=True)
+        mistakes_base = (constants.UPLOAD_DIR / "mistakes").resolve()
+        for rel in mistake_images:
+            try:
+                full = (constants.UPLOAD_DIR / rel).resolve()
+                if mistakes_base in full.parents and full.is_file():
+                    full.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     session.clear()
     return {"ok": True}

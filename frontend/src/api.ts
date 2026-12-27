@@ -114,6 +114,26 @@ async function fetchWithResilience(
   throw lastErr
 }
 
+async function parseErrorMessage(res: Response): Promise<string> {
+  // 一些 fetch 实现不允许 body 被读两次, 先 text() 再尝试解析 JSON.
+  let text = ''
+  try {
+    text = await res.text()
+  } catch {
+    /* ignore */
+  }
+  let msg = text
+  if (text) {
+    try {
+      const j = JSON.parse(text)
+      msg = j.error || j.message || text
+    } catch {
+      /* not JSON */
+    }
+  }
+  return msg || `HTTP ${res.status}`
+}
+
 async function request<T>(path: string, opts: ResilientRequestInit = {}): Promise<T> {
   const { timeoutMs, retries, ...fetchOpts } = opts
   const method = (fetchOpts.method || 'GET').toUpperCase()
@@ -136,27 +156,41 @@ async function request<T>(path: string, opts: ResilientRequestInit = {}): Promis
   )
   if (!res.ok) {
     maybeNotifyUnauthorized(res.status, path, fetchOpts.headers)
-    // 一些 fetch 实现不允许 body 被读两次, 先 text() 再尝试解析 JSON.
-    let text = ''
-    try {
-      text = await res.text()
-    } catch {
-      /* ignore */
-    }
-    let msg = text
-    if (text) {
-      try {
-        const j = JSON.parse(text)
-        msg = j.error || j.message || text
-      } catch {
-        /* not JSON */
-      }
-    }
-    throw new ApiError(res.status, msg || `HTTP ${res.status}`)
+    throw new ApiError(res.status, await parseErrorMessage(res))
   }
   // 204 no-content
   if (res.status === 204) return undefined as any
   return res.json()
+}
+
+async function requestPaged<T>(path: string): Promise<{ items: T[]; total: number }> {
+  const res = await fetchWithResilience(
+    BASE + path,
+    { credentials: 'include' },
+    DEFAULT_GET_TIMEOUT_MS,
+    1
+  )
+  if (!res.ok) {
+    maybeNotifyUnauthorized(res.status, path)
+    throw new ApiError(res.status, await parseErrorMessage(res))
+  }
+  const items: T[] = await res.json()
+  const total = parseInt(res.headers.get('X-Total-Count') || '0', 10)
+  return { items, total }
+}
+
+async function requestForm<T>(path: string, body: FormData, timeoutMs = DEFAULT_WRITE_TIMEOUT_MS): Promise<T> {
+  const res = await fetchWithResilience(
+    BASE + path,
+    { method: 'POST', credentials: 'include', body },
+    timeoutMs,
+    0
+  )
+  if (!res.ok) {
+    maybeNotifyUnauthorized(res.status, path)
+    throw new ApiError(res.status, await parseErrorMessage(res))
+  }
+  return res.json() as Promise<T>
 }
 
 // ---------- Types ----------
@@ -563,14 +597,7 @@ export const api = {
     if (params.mastered !== undefined) qs.set('mastered', String(params.mastered))
     qs.set('limit', String(params.limit ?? 50))
     qs.set('offset', String(params.offset ?? 0))
-    const res = await fetch(`/api/mistakes?${qs}`, { credentials: 'include' })
-    if (!res.ok) {
-      maybeNotifyUnauthorized(res.status, '/mistakes')
-      throw new ApiError(res.status, await res.text())
-    }
-    const items: Mistake[] = await res.json()
-    const total = parseInt(res.headers.get('X-Total-Count') || '0', 10)
-    return { items, total }
+    return requestPaged<Mistake>(`/mistakes?${qs}`)
   },
   createMistake: (data: any) =>
     request<{ id: number }>('/mistakes', { method: 'POST', body: JSON.stringify(data) }),
@@ -588,14 +615,7 @@ export const api = {
     const fd = new FormData()
     fd.append('file', file)
     fd.append('save_as_mistake', saveAsMistake ? '1' : '0')
-    const res = await fetch('/api/mistakes/scan-solve', {
-      method: 'POST', credentials: 'include', body: fd,
-    })
-    if (!res.ok) {
-      maybeNotifyUnauthorized(res.status, '/mistakes/scan-solve')
-      throw new ApiError(res.status, await res.text())
-    }
-    const job = await res.json() as { job_id: string; status: 'processing' }
+    const job = await requestForm<{ job_id: string; status: 'processing' }>('/mistakes/scan-solve', fd)
     for (let attempt = 0; attempt < 120; attempt += 1) {
       const state = await request<{
         status: 'processing' | 'done' | 'failed'
@@ -639,16 +659,7 @@ export const api = {
     fd.append('media_type', mediaType)
     if (opts?.durationSecs) fd.append('duration_secs', String(opts.durationSecs))
     if (opts?.reflectionId) fd.append('reflection_id', String(opts.reflectionId))
-    const res = await fetch('/api/journal/media', {
-      method: 'POST',
-      credentials: 'include',
-      body: fd,
-    })
-    if (!res.ok) {
-      maybeNotifyUnauthorized(res.status, '/journal/media')
-      throw new ApiError(res.status, await res.text())
-    }
-    return res.json() as Promise<JournalMedia>
+    return requestForm<JournalMedia>('/journal/media', fd, 120_000)
   },
   listJournalMedia: (reflectionId?: number) =>
     request<JournalMedia[]>(
@@ -675,14 +686,7 @@ export const api = {
     if (params.q) qs.set('q', params.q)
     qs.set('limit', String(params.limit ?? 50))
     qs.set('offset', String(params.offset ?? 0))
-    const res = await fetch(`/api/essays?${qs}`, { credentials: 'include' })
-    if (!res.ok) {
-      maybeNotifyUnauthorized(res.status, '/essays')
-      throw new ApiError(res.status, await res.text())
-    }
-    const items: Essay[] = await res.json()
-    const total = parseInt(res.headers.get('X-Total-Count') || '0', 10)
-    return { items, total }
+    return requestPaged<Essay>(`/essays?${qs}`)
   },
   getEssay: (id: number) => request<Essay>(`/essays/${id}`),
   createEssayFromText: (data: {
@@ -705,14 +709,7 @@ export const api = {
     if (opts?.title) fd.append('title', opts.title)
     if (opts?.essay_type) fd.append('essay_type', opts.essay_type)
     if (opts?.topic) fd.append('topic', opts.topic)
-    const res = await fetch('/api/essays', {
-      method: 'POST', credentials: 'include', body: fd,
-    })
-    if (!res.ok) {
-      maybeNotifyUnauthorized(res.status, '/essays')
-      throw new ApiError(res.status, await res.text())
-    }
-    return res.json() as Promise<Essay>
+    return requestForm<Essay>('/essays', fd)
   },
   updateEssay: (id: number, data: Partial<Pick<Essay, 'title' | 'essay_type' | 'topic' | 'content'>>) =>
     request<Essay>(`/essays/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
@@ -871,16 +868,7 @@ export const api = {
     const fd = new FormData()
     fd.append('file', file)
     if (examName) fd.append('exam_name', examName)
-    const res = await fetch('/api/uploads', {
-      method: 'POST',
-      credentials: 'include',
-      body: fd,
-    })
-    if (!res.ok) {
-      maybeNotifyUnauthorized(res.status, '/uploads')
-      throw new ApiError(res.status, await res.text())
-    }
-    return res.json() as Promise<ExamUpload>
+    return requestForm<ExamUpload>('/uploads', fd)
   },
   deleteUpload: (id: number) =>
     request<{ ok: boolean }>(`/uploads/${id}`, { method: 'DELETE' }),
