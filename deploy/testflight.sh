@@ -30,7 +30,7 @@
 
 set -euo pipefail
 
-STUDIO_HOST="${EDU_STUDIO_HOST:-holism@172.24.57.238}"
+STUDIO_HOST="${EDU_STUDIO_HOST:-mac-studio}"
 STUDIO_REPO="${EDU_STUDIO_REPO:-~/Works/edu}"
 
 for arg in "$@"; do
