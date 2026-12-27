@@ -293,3 +293,35 @@ def test_malformed_and_non_dict_json_bodies_never_500_and_api_errors_are_json(cl
     assert r_grade.status_code == 200
     assert r_grade.get_json()["score"] == 100
 
+
+def test_background_executor_singleton_is_thread_safe_and_auth_buckets_are_bounded(monkeypatch):
+    """background.get_executor 在多线程首启下只建一个线程池；auth 限流表在海量 IP 下严格受限不泄漏内存。"""
+    import background
+    import routes.auth_routes as auth_routes
+
+    background.shutdown()
+    barrier = threading.Barrier(4, timeout=5)
+    executors = []
+
+    def grab():
+        barrier.wait()
+        executors.append(background.get_executor())
+
+    threads = [threading.Thread(target=grab) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+
+    assert len({id(e) for e in executors}) == 1
+    background.shutdown()
+
+    # 校验 _auth_failures 在超过上限时自动淘汰，防止内存无限增长
+    auth_routes.reset_auth_rate_limit()
+    monkeypatch.setattr(auth_routes, "_AUTH_FAIL_MAX_BUCKETS", 10)
+    for idx in range(25):
+        auth_routes._record_auth_failure("login", f"198.51.100.{idx}")
+    assert len(auth_routes._auth_failures) <= 10
+    auth_routes.reset_auth_rate_limit()
+
+

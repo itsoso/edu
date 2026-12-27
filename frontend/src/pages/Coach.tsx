@@ -3,7 +3,7 @@
  *
  * 当前周 markdown + highlights, 学生本人可重新生成 / 删除, 历史时间轴.
  */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, CoachHistoryEntry, CoachReview } from '../api'
 import { useAuth } from '../auth'
 import MathText from '../components/MathText'
@@ -20,15 +20,19 @@ export default function Coach() {
   const [historyOpen, setHistoryOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+  const loadReqIdRef = useRef(0)
 
   const loadReview = useCallback(async (week?: string | null) => {
+    const reqId = ++loadReqIdRef.current
     setErr('')
     try {
       const r = week
         ? await api.getCoachWeek(week)
         : await api.getCoachThisWeek()
+      if (reqId !== loadReqIdRef.current) return
       setReview(r)
     } catch (e: any) {
+      if (reqId !== loadReqIdRef.current) return
       setErr(e?.message || String(e))
       setReview(null)
     }
@@ -89,9 +93,11 @@ export default function Coach() {
 
   usePolling(
     async () => {
+      const reqId = loadReqIdRef.current
       const r = activeWeek
         ? await api.getCoachWeek(activeWeek)
         : await api.getCoachThisWeek()
+      if (reqId !== loadReqIdRef.current) return r
       setReview(r)
       if (!r?.exists || r.status !== 'generating') {
         void loadHistory()

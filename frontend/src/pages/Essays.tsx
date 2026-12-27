@@ -53,14 +53,18 @@ export default function Essays() {
   const [editTitle, setEditTitle] = useState('')
   const [editType, setEditType] = useState('')
   const [editTopic, setEditTopic] = useState('')
+  const reqIdRef = useRef(0)
 
-  async function reload() {
+  async function reload(overrideQ?: string) {
+    const reqId = ++reqIdRef.current
+    const query = overrideQ !== undefined ? overrideQ : searchQ
     try {
       const r = await api.listEssays({
         essay_type: filterType || undefined,
-        q: searchQ || undefined,
+        q: query || undefined,
         limit: PAGE_SIZE,
       })
+      if (reqId !== reqIdRef.current) return
       setEssays(r.items)
       setTotal(r.total)
       if (active) {
@@ -68,11 +72,19 @@ export default function Essays() {
         if (u) setActive(u)
       }
     } catch (e: any) {
+      if (reqId !== reqIdRef.current) return
       toast.error('加载失败: ' + (e.message || e))
     }
   }
 
-  useEffect(() => { reload() }, [filterType, searchQ])
+  // 类型切换即时刷新，搜索关键字 250ms 防抖避免逐键并发请求
+  useEffect(() => {
+    const delay = searchQ ? 250 : 0
+    const timer = window.setTimeout(() => {
+      void reload(searchQ)
+    }, delay)
+    return () => window.clearTimeout(timer)
+  }, [filterType, searchQ])
 
   // 轮询 OCR / 分析状态
   const isProcessing = active?.status === 'ocr_processing' || active?.status === 'analyzing'

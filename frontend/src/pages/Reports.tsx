@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import { MarkdownMathContent } from '../components/MdViewer'
 import { usePolling } from '../hooks/usePolling'
+import { openPrintableHtmlWindow } from '../print/printable'
 
 function currentMonth(): string {
   const d = new Date()
@@ -27,6 +28,7 @@ export default function Reports() {
   const [active, setActive] = useState<string>(currentMonth())
   const [report, setReport] = useState<ReportState>({ exists: false })
   const [err, setErr] = useState('')
+  const loadReqIdRef = useRef(0)
 
   async function refreshList() {
     try {
@@ -38,10 +40,12 @@ export default function Reports() {
   }
 
   async function loadActive(m: string) {
+    const reqId = ++loadReqIdRef.current
     setErr('')
     setReport({ exists: false })
     try {
       const r = await api.getMonthlyReport(m)
+      if (reqId !== loadReqIdRef.current) return
       setReport({
         exists: r.exists,
         status: r.status,
@@ -50,6 +54,7 @@ export default function Reports() {
         error_message: r.error_message,
       })
     } catch (e: any) {
+      if (reqId !== loadReqIdRef.current) return
       setErr(e.message || String(e))
     }
   }
@@ -66,7 +71,9 @@ export default function Reports() {
   const isGenerating = report.exists && report.status === 'generating'
   usePolling(
     async () => {
+      const reqId = loadReqIdRef.current
       const r = await api.getMonthlyReport(active)
+      if (reqId !== loadReqIdRef.current) return r
       setReport({
         exists: r.exists,
         status: r.status,
@@ -114,16 +121,9 @@ export default function Reports() {
   function exportPdf() {
     if (!report.content_md) return
     const html = buildReportPrintHtml(active, report.content_md, report.metrics)
-    const win = window.open('', '_blank', 'noopener,noreferrer')
-    if (!win) {
+    if (!openPrintableHtmlWindow(html)) {
       alert('浏览器拦截了打印窗口,请允许弹窗后重试')
-      return
     }
-    win.document.open()
-    win.document.write(html)
-    win.document.close()
-    win.focus()
-    setTimeout(() => win.print(), 300)
   }
 
   // 最近 6 个月的快捷切换

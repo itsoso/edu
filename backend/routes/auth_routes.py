@@ -17,6 +17,7 @@ bp = Blueprint("auth", __name__)
 
 _AUTH_FAIL_WINDOW_SEC = 300
 _AUTH_FAIL_MAX = 15
+_AUTH_FAIL_MAX_BUCKETS = 2000
 _auth_fail_lock = threading.Lock()
 _auth_failures: dict[tuple[str, str], deque[float]] = defaultdict(deque)
 
@@ -33,6 +34,23 @@ def _prune_failures(q: deque[float], now: float) -> None:
     cutoff = now - _AUTH_FAIL_WINDOW_SEC
     while q and q[0] < cutoff:
         q.popleft()
+
+
+def _sweep_stale_buckets(now: float) -> None:
+    """防止海量随机 IP 撞库导致 _auth_failures 字典无限增长。"""
+    if len(_auth_failures) < _AUTH_FAIL_MAX_BUCKETS:
+        return
+    empty_keys = []
+    for key, q in _auth_failures.items():
+        _prune_failures(q, now)
+        if not q:
+            empty_keys.append(key)
+    for key in empty_keys:
+        _auth_failures.pop(key, None)
+    # 极端高并发仍超限时淘汰最旧活跃桶
+    while len(_auth_failures) >= _AUTH_FAIL_MAX_BUCKETS:
+        oldest_key = min(_auth_failures, key=lambda k: _auth_failures[k][-1])
+        _auth_failures.pop(oldest_key, None)
 
 
 def _is_auth_rate_limited(bucket: str, ip: str) -> bool:
@@ -53,6 +71,8 @@ def _record_auth_failure(bucket: str, ip: str) -> None:
     now = time.monotonic()
     key = (bucket, ip)
     with _auth_fail_lock:
+        if key not in _auth_failures:
+            _sweep_stale_buckets(now)
         q = _auth_failures[key]
         _prune_failures(q, now)
         q.append(now)

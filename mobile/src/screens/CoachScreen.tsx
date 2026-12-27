@@ -39,18 +39,22 @@ export default function CoachScreen() {
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const loadReqIdRef = useRef(0)
 
   const loadReview = useCallback(async (week?: string | null) => {
+    const reqId = ++loadReqIdRef.current
     setLoading(true)
     try {
       const r = week
         ? await api.getCoachWeek(week)
         : await api.getCoachThisWeek()
+      if (reqId !== loadReqIdRef.current) return
       setReview(r)
     } catch {
+      if (reqId !== loadReqIdRef.current) return
       setReview(null)
     } finally {
-      setLoading(false)
+      if (reqId === loadReqIdRef.current) setLoading(false)
     }
   }, [])
 

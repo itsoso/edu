@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import {
   View,
   Text,
@@ -76,6 +76,7 @@ export default function MistakesScreen() {
   const [offlineHint, setOfflineHint] = useState(false)
   const [authToken, setAuthToken] = useState<string | null>(() => getCachedToken())
   const [lightbox, setLightbox] = useState<{ url: string; title: string; subtitle?: string } | null>(null)
+  const reqIdRef = useRef(0)
 
   useEffect(() => {
     let active = true
@@ -92,6 +93,7 @@ export default function MistakesScreen() {
   }, [])
 
   const reload = useCallback(async () => {
+    const reqId = ++reqIdRef.current
     setLoading(true)
     setErr('')
     setOfflineHint(false)
@@ -107,13 +109,15 @@ export default function MistakesScreen() {
             offset: 0,
           })
       )
+      if (reqId !== reqIdRef.current) return
       setMistakes(pageResult.items)
       setTotal(pageResult.total)
       if (fromCache) setOfflineHint(true)
     } catch (e: any) {
+      if (reqId !== reqIdRef.current) return
       setErr(e?.message || String(e))
     } finally {
-      setLoading(false)
+      if (reqId === reqIdRef.current) setLoading(false)
     }
   }, [filterSubject, filterStatus])
 
@@ -123,6 +127,7 @@ export default function MistakesScreen() {
 
   async function loadMore() {
     if (loadingMore || mistakes.length >= total) return
+    const reqId = reqIdRef.current
     setLoadingMore(true)
     try {
       const result = await api.listMistakesPaged({
@@ -131,12 +136,14 @@ export default function MistakesScreen() {
         limit: PAGE_SIZE,
         offset: mistakes.length,
       })
+      if (reqId !== reqIdRef.current) return
       setMistakes((prev) => [...prev, ...result.items])
       setTotal(result.total)
     } catch (e: any) {
+      if (reqId !== reqIdRef.current) return
       Alert.alert('加载失败', String(e?.message || e))
     } finally {
-      setLoadingMore(false)
+      if (reqId === reqIdRef.current) setLoadingMore(false)
     }
   }
 

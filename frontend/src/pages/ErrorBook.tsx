@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api, Mistake, PracticeSet } from '../api'
 import { useToast } from '../components/Toast'
@@ -55,8 +55,10 @@ export default function ErrorBook() {
   const [printOpen, setPrintOpen] = useState(false)
   const [printing, setPrinting] = useState(false)
   const [scanOpen, setScanOpen] = useState(false)
+  const reqIdRef = useRef(0)
 
   async function reload() {
+    const reqId = ++reqIdRef.current
     setLoading(true)
     setErr('')
     try {
@@ -70,19 +72,22 @@ export default function ErrorBook() {
         api.mistakeStats(),
         api.listPracticeSets().catch(() => [] as PracticeSet[]),
       ])
+      if (reqId !== reqIdRef.current) return
       setMistakes(pageResult.items)
       setTotal(pageResult.total)
       setStats(st)
       setPracticeSummaries(practiceResult)
       setSelectedIds(new Set())
     } catch (e: any) {
+      if (reqId !== reqIdRef.current) return
       setErr(e.message || String(e))
     } finally {
-      setLoading(false)
+      if (reqId === reqIdRef.current) setLoading(false)
     }
   }
 
   async function loadMore() {
+    const reqId = reqIdRef.current
     setLoadingMore(true)
     try {
       const result = await api.listMistakesPaged({
@@ -91,10 +96,11 @@ export default function ErrorBook() {
         limit: PAGE_SIZE,
         offset: mistakes.length,
       })
+      if (reqId !== reqIdRef.current) return
       setMistakes((prev) => [...prev, ...result.items])
       setTotal(result.total)
     } finally {
-      setLoadingMore(false)
+      if (reqId === reqIdRef.current) setLoadingMore(false)
     }
   }
 

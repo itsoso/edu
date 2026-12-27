@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   buildPrintableDocument,
   buildPrintablePayload,
+  openPrintWindow,
   type PrintableMode,
 } from './printable'
 import type { Mistake, PracticeSet } from '../api'
@@ -91,4 +92,28 @@ describe('printable payload', () => {
     expect(html).toContain('/katex/katex.min.css')
     expect(html).not.toContain('cdn.jsdelivr.net')
   })
+
+  it('opens print window without noopener feature so browsers return a writable window handle', () => {
+    const fakeWin = {
+      opener: {} as unknown,
+      document: { open: vi.fn(), write: vi.fn(), close: vi.fn() },
+      focus: vi.fn(),
+      print: vi.fn(),
+    }
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(fakeWin as unknown as Window)
+
+    openPrintWindow(buildPayload('combined'))
+
+    expect(openSpy).toHaveBeenCalledWith('', '_blank')
+    expect(fakeWin.opener).toBeNull()
+    expect(fakeWin.document.open).toHaveBeenCalledTimes(1)
+    expect(fakeWin.document.write).toHaveBeenCalledWith(expect.stringContaining('A4 打印'))
+    expect(fakeWin.document.close).toHaveBeenCalledTimes(1)
+    expect(fakeWin.focus).toHaveBeenCalledTimes(1)
+    expect(fakeWin.print).toHaveBeenCalledTimes(1)
+  })
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
 })

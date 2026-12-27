@@ -196,13 +196,27 @@ export function buildPrintableDocument(payload: PrintablePayload) {
   </html>`
 }
 
-export function openPrintWindow(payload: PrintablePayload) {
-  const html = buildPrintableDocument(payload)
-  const win = window.open('', '_blank', 'noopener,noreferrer')
-  if (!win) throw new Error('无法打开打印窗口')
+export function openPrintableHtmlWindow(html: string): boolean {
+  // HTML 规范规定 window.open(..., 'noopener') 必须返回 null，
+  // 因此先打开空白窗口拿到 WindowProxy，再立刻清空 opener 并写入打印文档。
+  const win = window.open('', '_blank')
+  if (!win) return false
+  try {
+    win.opener = null
+  } catch {
+    /* ignore readonly opener */
+  }
   win.document.open()
   win.document.write(html)
   win.document.close()
   win.focus()
   win.print()
+  return true
+}
+
+export function openPrintWindow(payload: PrintablePayload) {
+  const html = buildPrintableDocument(payload)
+  if (!openPrintableHtmlWindow(html)) {
+    throw new Error('无法打开打印窗口')
+  }
 }

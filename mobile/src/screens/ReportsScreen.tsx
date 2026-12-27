@@ -59,6 +59,7 @@ export default function ReportsScreen() {
   const [err, setErr] = useState('')
   const [loading, setLoading] = useState(false)
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const loadReqIdRef = useRef(0)
 
   const months = useMemo(() => buildMonths(), [])
 
@@ -72,10 +73,12 @@ export default function ReportsScreen() {
   }, [])
 
   const loadActive = useCallback(async (m: string) => {
+    const reqId = ++loadReqIdRef.current
     setErr('')
     setLoading(true)
     try {
       const r = await api.getMonthlyReport(m)
+      if (reqId !== loadReqIdRef.current) return
       setReport({
         exists: r.exists,
         status: r.status,
@@ -84,10 +87,11 @@ export default function ReportsScreen() {
         error_message: r.error_message,
       })
     } catch (e: any) {
+      if (reqId !== loadReqIdRef.current) return
       setErr(e?.message || String(e))
       setReport({ exists: false })
     } finally {
-      setLoading(false)
+      if (reqId === loadReqIdRef.current) setLoading(false)
     }
   }, [])
 

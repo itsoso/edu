@@ -50,17 +50,92 @@ function maybeNotifyUnauthorized(status: number, path: string, headers?: Headers
   }
 }
 
-async function request<T>(path: string, opts: RequestInit = {}): Promise<T> {
-  const res = await fetch(BASE + path, {
-    credentials: 'include',
-    ...opts,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(opts.headers || {}),
+const DEFAULT_GET_TIMEOUT_MS = 20_000
+const DEFAULT_WRITE_TIMEOUT_MS = 65_000
+const RETRYABLE_HTTP_STATUSES = new Set([502, 503, 504])
+
+type ResilientRequestInit = RequestInit & {
+  timeoutMs?: number
+  retries?: number
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function fetchWithResilience(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  retries: number
+): Promise<Response> {
+  let lastErr: unknown
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    if (init.signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError')
+    }
+    const canAbort = typeof AbortController !== 'undefined' && timeoutMs > 0
+    const controller = canAbort ? new AbortController() : null
+    let timedOut = false
+    const onCallerAbort = () => controller?.abort()
+    if (controller && init.signal) {
+      init.signal.addEventListener('abort', onCallerAbort, { once: true })
+    }
+    const timer = controller
+      ? setTimeout(() => {
+          timedOut = true
+          controller.abort()
+        }, timeoutMs)
+      : null
+    try {
+      const res = await fetch(url, controller ? { ...init, signal: controller.signal } : init)
+      if (RETRYABLE_HTTP_STATUSES.has(res.status) && attempt < retries) {
+        await sleep(350)
+        continue
+      }
+      return res
+    } catch (err) {
+      if (!timedOut && init.signal?.aborted) {
+        throw err
+      }
+      lastErr = timedOut ? new TypeError('网络请求超时，请检查网络后重试') : err
+      if (attempt < retries) {
+        await sleep(350)
+        continue
+      }
+      throw lastErr
+    } finally {
+      if (timer) clearTimeout(timer)
+      if (controller && init.signal) {
+        init.signal.removeEventListener('abort', onCallerAbort)
+      }
+    }
+  }
+  throw lastErr
+}
+
+async function request<T>(path: string, opts: ResilientRequestInit = {}): Promise<T> {
+  const { timeoutMs, retries, ...fetchOpts } = opts
+  const method = (fetchOpts.method || 'GET').toUpperCase()
+  const isRead = method === 'GET' || method === 'HEAD'
+  const effectiveTimeout = timeoutMs ?? (isRead ? DEFAULT_GET_TIMEOUT_MS : DEFAULT_WRITE_TIMEOUT_MS)
+  const effectiveRetries = retries ?? (isRead ? 1 : 0)
+
+  const res = await fetchWithResilience(
+    BASE + path,
+    {
+      credentials: 'include',
+      ...fetchOpts,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(fetchOpts.headers || {}),
+      },
     },
-  })
+    effectiveTimeout,
+    effectiveRetries
+  )
   if (!res.ok) {
-    maybeNotifyUnauthorized(res.status, path, opts.headers)
+    maybeNotifyUnauthorized(res.status, path, fetchOpts.headers)
     // 一些 fetch 实现不允许 body 被读两次, 先 text() 再尝试解析 JSON.
     let text = ''
     try {
