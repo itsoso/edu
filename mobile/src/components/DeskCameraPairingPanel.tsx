@@ -167,13 +167,23 @@ const DeskCameraPairingPanel = React.memo(function DeskCameraPairingPanel({
               <Pressable
                 onPress={() => {
                   const cur = session.camera_settings?.rotation ?? 0
+                  const next = (((cur + 270) % 360) as 0 | 90 | 180 | 270)
+                  onUpdateCameraSettings({ rotation: next }, !liveViewOn)
+                }}
+                style={styles.outlineChip}
+              >
+                <Text style={styles.outlineChipText}>↺ 左转</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  const cur = session.camera_settings?.rotation ?? 0
                   const next = (((cur + 90) % 360) as 0 | 90 | 180 | 270)
                   onUpdateCameraSettings({ rotation: next }, !liveViewOn)
                 }}
                 style={styles.outlineChip}
               >
                 <Text style={styles.outlineChipText}>
-                  🔄 旋转 90° ({session.camera_settings?.rotation ?? 0}°)
+                  ↻ 右转 ({session.camera_settings?.rotation ?? 0}°)
                 </Text>
               </Pressable>
               <Pressable

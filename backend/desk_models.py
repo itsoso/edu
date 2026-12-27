@@ -233,6 +233,50 @@ def crop_clean_problem_region(
         return None
 
 
+def rotate_jpeg_bytes(
+    raw: bytes,
+    clockwise_deg: int,
+    quality: int = 86,
+) -> bytes | None:
+    """在纯内存中将 JPEG 帧顺时针旋转 90/180/270 度 (严格限制像素上限防解压炸弹，绝不落盘)."""
+    if not raw:
+        return None
+    deg = int(clockwise_deg or 0) % 360
+    if deg == 0:
+        return raw
+    if deg not in (90, 180, 270):
+        return None
+    try:
+        from PIL import Image, ImageOps
+
+        prev_max = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+        try:
+            with Image.open(BytesIO(raw)) as src:
+                if src.size[0] * src.size[1] > MAX_IMAGE_PIXELS:
+                    return None
+                img = ImageOps.exif_transpose(src)
+        finally:
+            Image.MAX_IMAGE_PIXELS = prev_max
+
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        # Pillow transpose 为逆时针枚举：ROTATE_270 == 顺时针 90°, ROTATE_90 == 顺时针 270°
+        if deg == 90:
+            rotated = img.transpose(Image.Transpose.ROTATE_270)
+        elif deg == 180:
+            rotated = img.transpose(Image.Transpose.ROTATE_180)
+        else:
+            rotated = img.transpose(Image.Transpose.ROTATE_90)
+
+        buf = BytesIO()
+        rotated.save(buf, format="JPEG", quality=max(40, min(95, int(quality))), optimize=True)
+        return buf.getvalue()
+    except Exception as e:
+        logger.debug("rotate_jpeg_bytes skipped: %s", type(e).__name__)
+        return None
+
+
 # ---------------------------------------------------------------------------
 # 预审通用兜底问句库 (审查不通过 / 模型未配置 / 超时 / 低置信度时使用)
 # ---------------------------------------------------------------------------

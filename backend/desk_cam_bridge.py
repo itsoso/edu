@@ -767,7 +767,13 @@ class DeskCameraBridgeClient:
         cmd = data.get("pending_command")
         return cmd if isinstance(cmd, dict) else None
 
-    def upload_frame(self, endpoint: str, jpeg_bytes: bytes, extra: dict[str, Any] | None = None) -> bool:
+    def upload_frame(
+        self,
+        endpoint: str,
+        jpeg_bytes: bytes,
+        extra: dict[str, Any] | None = None,
+        frame_rotation: int | None = None,
+    ) -> bool:
         if not self.session_id or not self.camera_token:
             return False
         payload: dict[str, Any] = {
@@ -775,7 +781,8 @@ class DeskCameraBridgeClient:
         }
         if extra:
             payload.update(extra)
-        status, _data = self._json_post(f"/api/desk/sessions/{self.session_id}/{endpoint}", payload)
+        qs = f"?frame_rotation={int(frame_rotation) % 360}" if frame_rotation is not None else ""
+        status, _data = self._json_post(f"/api/desk/sessions/{self.session_id}/{endpoint}{qs}", payload)
         return status in (200, 202)
 
     def send_observation(self, event: str) -> bool:
@@ -813,25 +820,34 @@ class DeskCameraBridgeClient:
             img = self.processor.apply_camera_settings(
                 raw_image, zoom=zoom, rotation=rot, exposure=exp, deskew=True, pencil_boost=True, max_edge=1800
             )
-            ok = self.upload_frame("clean-frame", self.processor.encode_jpeg(img, quality=86))
+            ok = self.upload_frame(
+                "clean-frame", self.processor.encode_jpeg(img, quality=86), frame_rotation=rot
+            )
             self.processor.reset_motion()
         elif action == "capture_sheet":
             img = self.processor.apply_camera_settings(
                 raw_image, zoom=zoom, rotation=rot, exposure=exp, deskew=True, pencil_boost=True, max_edge=2200
             )
-            ok = self.upload_frame("sheet-frame", self.processor.encode_jpeg(img, quality=88))
+            ok = self.upload_frame(
+                "sheet-frame", self.processor.encode_jpeg(img, quality=88), frame_rotation=rot
+            )
         elif action == "capture_draft":
             img = self.processor.apply_camera_settings(
                 raw_image, zoom=zoom, rotation=rot, exposure=exp, deskew=False, pencil_boost=True, max_edge=1600
             )
             ok = self.upload_frame(
-                "draft-frame", self.processor.encode_jpeg(img, quality=84), extra={"has_new_stroke": True}
+                "draft-frame",
+                self.processor.encode_jpeg(img, quality=84),
+                extra={"has_new_stroke": True},
+                frame_rotation=rot,
             )
         elif action == "capture_preview":
             img = self.processor.apply_camera_settings(
                 raw_image, zoom=zoom, rotation=rot, exposure=exp, deskew=False, pencil_boost=False, max_edge=960
             )
-            ok = self.upload_frame("preview-frame", self.processor.encode_jpeg(img, quality=72))
+            ok = self.upload_frame(
+                "preview-frame", self.processor.encode_jpeg(img, quality=72), frame_rotation=rot
+            )
         else:
             ok = False
 
@@ -839,7 +855,7 @@ class DeskCameraBridgeClient:
             self._last_ack_cmd_id = cmd_id
         return ok
 
-    def upload_live_frame_raw(self, jpeg_bytes: bytes) -> bool:
+    def upload_live_frame_raw(self, jpeg_bytes: bytes, frame_rotation: int | None = None) -> bool:
         """以裸二进制 image/jpeg 直传实时预览帧，省去 33% Base64 膨胀与编解码 CPU."""
         if not self.session_id or not self.camera_token or not jpeg_bytes:
             return False
@@ -847,6 +863,8 @@ class DeskCameraBridgeClient:
             "Content-Type": "image/jpeg",
             "X-Desk-Camera-Token": self.camera_token,
         }
+        if frame_rotation is not None:
+            hdrs["X-Desk-Frame-Rotation"] = str(int(frame_rotation) % 360)
         status, _rh, _body = self._http(
             "POST",
             f"{self.server_url}/api/desk/sessions/{self.session_id}/live-frame",
@@ -885,7 +903,7 @@ class DeskCameraBridgeClient:
             max_edge=720,
         )
         jpg = self.processor.encode_jpeg(img, quality=60)
-        self.upload_live_frame_raw(jpg)
+        self.upload_live_frame_raw(jpg, frame_rotation=rot)
         return jpg
 
 

@@ -98,6 +98,7 @@ export default function DeskCameraScreen({ navigation }: any) {
   const remoteProblemIdRef = useRef<string | null>(null)
   const handledCmdIdsRef = useRef<Set<string>>(new Set())
   const lastRemoteSettingsKeyRef = useRef<string>('1:0:false:standard:false')
+  const rotationRef = useRef<RotationDeg>(0)
   const captureInFlightRef = useRef(false)
   const livePushInFlightRef = useRef(false)
   const thermalLevelRef = useRef<'nominal' | 'fair' | 'serious' | 'critical'>('nominal')
@@ -147,6 +148,7 @@ export default function DeskCameraScreen({ navigation }: any) {
 
   const applyLocalCameraConfig = useCallback(
     (nextZoom: ZoomPreset, nextRot: RotationDeg, nextExp: DeskCameraExposure = 'standard') => {
+      rotationRef.current = nextRot
       setZoom(nextZoom)
       setRotation(nextRot)
       setExposure(nextExp)
@@ -154,6 +156,24 @@ export default function DeskCameraScreen({ navigation }: any) {
       savePrefs(nextZoom, nextRot, nextExp)
     },
     [savePrefs]
+  )
+
+  const syncLocalCameraConfigToServer = useCallback(
+    (nextZoom: ZoomPreset, nextRot: RotationDeg, nextExp: DeskCameraExposure) => {
+      applyLocalCameraConfig(nextZoom, nextRot, nextExp)
+      const info = pairedRef.current
+      if (!info || remoteEndedRef.current) return
+      lastRemoteSettingsKeyRef.current = `${nextZoom}:${nextRot}:${Boolean(dimScreen)}:${nextExp}:${Boolean(remoteLiveView)}`
+      lastCamEtagRef.current = null
+      void api
+        .updateDeskCameraSettings(
+          info.sessionId,
+          { zoom: nextZoom, rotation: nextRot, exposure: nextExp },
+          info.cameraToken
+        )
+        .catch(() => {})
+    },
+    [applyLocalCameraConfig, dimScreen, remoteLiveView]
   )
 
   const handleSwitchBackToObservatory = useCallback(() => {
@@ -402,6 +422,7 @@ export default function DeskCameraScreen({ navigation }: any) {
     setStatusText('正在拍摄高清干净原题（自动四点拉直）…')
     let tempUri: string | null = null
     try {
+      const capRot = rotationRef.current
       let res: { ok: boolean; problem_id: string; revision: number; blueprint_status: string }
       if (deskCameraNative.supportsFileCapture()) {
         const captured = await deskCameraNative.captureStillFile({
@@ -410,14 +431,19 @@ export default function DeskCameraScreen({ navigation }: any) {
           quality: 0.78,
         })
         tempUri = captured.uri
-        res = await api.uploadDeskCleanFrameFile(info.sessionId, captured.uri, info.cameraToken)
+        res = await api.uploadDeskCleanFrameFile(
+          info.sessionId,
+          captured.uri,
+          info.cameraToken,
+          capRot
+        )
       } else {
         const b64 = await deskCameraNative.captureStillJpeg({
           deskew: true,
           maxEdge: 1440,
           quality: 0.78,
         })
-        res = await api.uploadDeskCleanFrame(info.sessionId, b64, info.cameraToken)
+        res = await api.uploadDeskCleanFrame(info.sessionId, b64, info.cameraToken, capRot)
       }
       if (!mountedRef.current) return
       remoteProblemIdRef.current = res.problem_id
@@ -452,6 +478,7 @@ export default function DeskCameraScreen({ navigation }: any) {
       captureInFlightRef.current = true
       let tempUri: string | null = null
       try {
+        const capRot = rotationRef.current
         if (deskCameraNative.supportsFileCapture()) {
           const captured = await deskCameraNative.captureStillFile({
             deskew: true,
@@ -463,7 +490,8 @@ export default function DeskCameraScreen({ navigation }: any) {
             info.sessionId,
             captured.uri,
             hasNewStroke,
-            info.cameraToken
+            info.cameraToken,
+            capRot
           )
         } else {
           const b64 = await deskCameraNative.captureStillJpeg({
@@ -471,7 +499,13 @@ export default function DeskCameraScreen({ navigation }: any) {
             maxEdge: 1200,
             quality: 0.74,
           })
-          await api.uploadDeskDraftFrame(info.sessionId, b64, hasNewStroke, info.cameraToken)
+          await api.uploadDeskDraftFrame(
+            info.sessionId,
+            b64,
+            hasNewStroke,
+            info.cameraToken,
+            capRot
+          )
         }
         if (!mountedRef.current) return
         setError(null)
@@ -506,6 +540,7 @@ export default function DeskCameraScreen({ navigation }: any) {
     setStatusText('正在拍摄 2200px 高清四点拉直整页试卷…')
     let tempUri: string | null = null
     try {
+      const capRot = rotationRef.current
       if (deskCameraNative.supportsFileCapture()) {
         const captured = await deskCameraNative.captureStillFile({
           deskew: true,
@@ -513,14 +548,14 @@ export default function DeskCameraScreen({ navigation }: any) {
           quality: 0.88,
         })
         tempUri = captured.uri
-        await api.uploadDeskSheetFrameFile(info.sessionId, captured.uri, info.cameraToken)
+        await api.uploadDeskSheetFrameFile(info.sessionId, captured.uri, info.cameraToken, capRot)
       } else {
         const b64 = await deskCameraNative.captureStillJpeg({
           deskew: true,
           maxEdge: 2200,
           quality: 0.88,
         })
-        await api.uploadDeskSheetFrame(info.sessionId, b64, info.cameraToken)
+        await api.uploadDeskSheetFrame(info.sessionId, b64, info.cameraToken, capRot)
       }
       if (mountedRef.current) {
         setError(null)
@@ -548,6 +583,7 @@ export default function DeskCameraScreen({ navigation }: any) {
     captureInFlightRef.current = true
     let tempUri: string | null = null
     try {
+      const capRot = rotationRef.current
       if (deskCameraNative.supportsFileCapture()) {
         const captured = await deskCameraNative.captureStillFile({
           deskew: false,
@@ -555,14 +591,14 @@ export default function DeskCameraScreen({ navigation }: any) {
           quality: 0.72,
         })
         tempUri = captured.uri
-        await api.uploadDeskPreviewFrameFile(info.sessionId, captured.uri, info.cameraToken)
+        await api.uploadDeskPreviewFrameFile(info.sessionId, captured.uri, info.cameraToken, capRot)
       } else {
         const b64 = await deskCameraNative.captureStillJpeg({
           deskew: false,
           maxEdge: 960,
           quality: 0.72,
         })
-        await api.uploadDeskPreviewFrame(info.sessionId, b64, info.cameraToken)
+        await api.uploadDeskPreviewFrame(info.sessionId, b64, info.cameraToken, capRot)
       }
       if (mountedRef.current) {
         setError(null)
@@ -594,6 +630,7 @@ export default function DeskCameraScreen({ navigation }: any) {
           const r: RotationDeg =
             p.rotation === 90 || p.rotation === 180 || p.rotation === 270 ? p.rotation : 0
           const e = normalizeDeskExposure(p.exposure)
+          rotationRef.current = r
           setZoom(z)
           setRotation(r)
           setExposure(e)
@@ -885,6 +922,7 @@ export default function DeskCameraScreen({ navigation }: any) {
         const startedAt = Date.now()
         let tempUri: string | null = null
         try {
+          const capRot = rotationRef.current
           if (useZeroShutter) {
             const cap = await deskCameraNative.grabLiveFrameFile({
               maxEdge: targetEdge,
@@ -892,7 +930,7 @@ export default function DeskCameraScreen({ navigation }: any) {
             })
             tempUri = cap.uri
             if (!cancelled) {
-              await api.uploadDeskLiveFrameFile(info.sessionId, cap.uri, info.cameraToken)
+              await api.uploadDeskLiveFrameFile(info.sessionId, cap.uri, info.cameraToken, capRot)
             }
           } else if (deskCameraNative.supportsFileCapture()) {
             const cap = await deskCameraNative.captureStillFile({
@@ -902,7 +940,7 @@ export default function DeskCameraScreen({ navigation }: any) {
             })
             tempUri = cap.uri
             if (!cancelled) {
-              await api.uploadDeskLiveFrameFile(info.sessionId, cap.uri, info.cameraToken)
+              await api.uploadDeskLiveFrameFile(info.sessionId, cap.uri, info.cameraToken, capRot)
             }
           } else {
             const b64 = await deskCameraNative.captureStillJpeg({
@@ -911,7 +949,7 @@ export default function DeskCameraScreen({ navigation }: any) {
               quality: targetQuality,
             })
             if (!cancelled) {
-              await api.uploadDeskLiveFrame(info.sessionId, b64, info.cameraToken)
+              await api.uploadDeskLiveFrame(info.sessionId, b64, info.cameraToken, capRot)
             }
           }
           const rttMs = Date.now() - startedAt
@@ -1023,7 +1061,11 @@ export default function DeskCameraScreen({ navigation }: any) {
         }
         const pid = st.problem?.problem_id || null
         setProblemLabel(st.problem?.label || '')
-        if (pid && pid !== remoteProblemIdRef.current) {
+        if (!pid && remoteProblemIdRef.current) {
+          remoteProblemIdRef.current = null
+          setCleanLocked(false)
+          setDraftCount(0)
+        } else if (pid && pid !== remoteProblemIdRef.current) {
           remoteProblemIdRef.current = pid
           setCleanLocked(Boolean(st.problem?.has_clean_frame))
           setDraftCount(st.problem?.draft_frame_count || 0)
@@ -1085,12 +1127,12 @@ export default function DeskCameraScreen({ navigation }: any) {
 
   const cycleRotation = () => {
     const next = (((rotation + 90) % 360) as RotationDeg)
-    applyLocalCameraConfig(zoom, next, exposure)
+    syncLocalCameraConfigToServer(zoom, next, exposure)
   }
 
   const cycleExposure = () => {
     const next = nextDeskExposure(exposure)
-    applyLocalCameraConfig(zoom, rotation, next)
+    syncLocalCameraConfigToServer(zoom, rotation, next)
   }
 
   return (
@@ -1320,7 +1362,7 @@ export default function DeskCameraScreen({ navigation }: any) {
                 {([1, 1.5, 2] as ZoomPreset[]).map((z) => (
                   <Pressable
                     key={z}
-                    onPress={() => applyLocalCameraConfig(z, rotation, exposure)}
+                    onPress={() => syncLocalCameraConfigToServer(z, rotation, exposure)}
                     style={[styles.zoomBtn, zoom === z && styles.zoomBtnActive]}
                   >
                     <Text style={[styles.zoomBtnText, zoom === z && styles.zoomBtnTextActive]}>

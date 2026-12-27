@@ -38,6 +38,7 @@ type Props = {
   draftHighlight?: DeskRegion | null
   railFocusBox: RailFocusBox | null
   cropBusy: boolean
+  rotateCleanBusy?: boolean
   hintLoading: boolean
   remoteShutterBusy: boolean
   hintsUsed: number
@@ -52,6 +53,7 @@ type Props = {
     highlightTone?: 'clean' | 'draft'
   ) => void
   onCropCleanProblem: () => void
+  onRotateCleanProblem?: (degrees: 90 | 270) => void
   onRequestFocusedHint: (box: RailFocusBox) => void
   onCapturePreview: () => void
   onCaptureClean?: () => void
@@ -78,6 +80,7 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
   draftHighlight = null,
   railFocusBox,
   cropBusy,
+  rotateCleanBusy = false,
   hintLoading,
   remoteShutterBusy,
   hintsUsed,
@@ -86,6 +89,7 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
   onChangeRailFocusBox,
   onOpenLightbox,
   onCropCleanProblem,
+  onRotateCleanProblem,
   onRequestFocusedHint,
   onCapturePreview,
   onCaptureClean,
@@ -219,6 +223,21 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
               style={({ pressed }) => [styles.miniTab, pressed && styles.btnPressed]}
             >
               <Text style={styles.miniTabText}>🔍 放大</Text>
+            </Pressable>
+          )}
+          {railTab === 'clean' && problem.has_clean_frame && !session.paused && onRotateCleanProblem && (
+            <Pressable
+              disabled={rotateCleanBusy}
+              onPress={() => onRotateCleanProblem(90)}
+              style={({ pressed }) => [
+                styles.miniTab,
+                rotateCleanBusy && { opacity: 0.5 },
+                pressed && styles.btnPressed,
+              ]}
+            >
+              <Text style={styles.miniTabText}>
+                {rotateCleanBusy ? '旋转中…' : '🔄 旋转原题'}
+              </Text>
             </Pressable>
           )}
         </View>
@@ -511,13 +530,23 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
             <Pressable
               onPress={() => {
                 const cur = session.camera_settings?.rotation ?? 0
+                const next = (((cur + 270) % 360) as 0 | 90 | 180 | 270)
+                onUpdateCameraSettings({ rotation: next }, !liveViewOn)
+              }}
+              style={styles.outlineChip}
+            >
+              <Text style={styles.outlineChipText}>↺ 左转</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                const cur = session.camera_settings?.rotation ?? 0
                 const next = (((cur + 90) % 360) as 0 | 90 | 180 | 270)
-                onUpdateCameraSettings({ rotation: next }, true)
+                onUpdateCameraSettings({ rotation: next }, !liveViewOn)
               }}
               style={styles.outlineChip}
             >
               <Text style={styles.outlineChipText}>
-                🔄 旋转 90° ({session.camera_settings?.rotation ?? 0}°)
+                ↻ 右转 ({session.camera_settings?.rotation ?? 0}°)
               </Text>
             </Pressable>
             <Pressable

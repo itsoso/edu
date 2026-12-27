@@ -481,13 +481,19 @@ export default function DeskCamera() {
 
   const handleLockCleanFrame = useCallback(async () => {
     if (!paired || !cameraReady || remotePaused || remoteEnded || cleanLockInFlightRef.current) return
+    const capRot = rotationRef.current
     const dataUrl = captureFrameDataUrl(1800, 0.88)
     if (!dataUrl) return
     cleanLockInFlightRef.current = true
     setBusy(true)
     setError(null)
     try {
-      const res = await api.uploadDeskCleanFrame(paired.sessionId, dataUrl, paired.cameraToken)
+      const res = await api.uploadDeskCleanFrame(
+        paired.sessionId,
+        dataUrl,
+        paired.cameraToken,
+        capRot
+      )
       remoteProblemIdRef.current = res.problem_id
       setCleanLocked(true)
       setDraftCount(0)
@@ -508,11 +514,18 @@ export default function DeskCamera() {
     async (hasNewStroke = true) => {
       if (!paired || !cameraReady || remotePaused || remoteEnded || draftInFlightRef.current) return
       if (hasNewStroke && !remoteProblemIdRef.current) return
+      const capRot = rotationRef.current
       const dataUrl = captureFrameDataUrl(1200, 0.74)
       if (!dataUrl) return
       draftInFlightRef.current = true
       try {
-        await api.uploadDeskDraftFrame(paired.sessionId, dataUrl, hasNewStroke, paired.cameraToken)
+        await api.uploadDeskDraftFrame(
+          paired.sessionId,
+          dataUrl,
+          hasNewStroke,
+          paired.cameraToken,
+          capRot
+        )
         setError(null)
         setDraftCount((c) => c + 1)
         setStatusText(`草稿已同步 (${new Date().toLocaleTimeString()})`)
@@ -530,11 +543,12 @@ export default function DeskCamera() {
 
   const handleSendPreviewFrame = useCallback(async () => {
     if (!paired || !cameraReady || remotePaused || remoteEnded || previewInFlightRef.current) return
+    const capRot = rotationRef.current
     const dataUrl = captureFrameDataUrl(1200, 0.78)
     if (!dataUrl) return
     previewInFlightRef.current = true
     try {
-      await api.uploadDeskPreviewFrame(paired.sessionId, dataUrl, paired.cameraToken)
+      await api.uploadDeskPreviewFrame(paired.sessionId, dataUrl, paired.cameraToken, capRot)
       setStatusText(`✓ 取景校准图已回传观测台 (${zoomRef.current}× · ${rotationRef.current}°)`)
     } catch {
       /* 忽略临时网络抖动 */
@@ -545,11 +559,12 @@ export default function DeskCamera() {
 
   const handleSendSheetFrame = useCallback(async () => {
     if (!paired || !cameraReady || remotePaused || remoteEnded || sheetInFlightRef.current) return
+    const capRot = rotationRef.current
     const dataUrl = captureFrameDataUrl(2200, 0.88)
     if (!dataUrl) return
     sheetInFlightRef.current = true
     try {
-      await api.uploadDeskSheetFrame(paired.sessionId, dataUrl, paired.cameraToken)
+      await api.uploadDeskSheetFrame(paired.sessionId, dataUrl, paired.cameraToken, capRot)
       setStatusText('✓ 2200px 整页试卷高清图已回传观测台，可直接点图切题')
     } catch {
       setStatusText('整页拍摄上传失败，请稍后重试')
@@ -632,9 +647,10 @@ export default function DeskCamera() {
         const pushGen = ++livePushGenRef.current
         const started = Date.now()
         try {
+          const capRot = rotationRef.current
           const blob = await captureFrameBlob(720, 0.6)
           if (blob && !cancelled) {
-            await api.uploadDeskLiveFrameBlob(paired.sessionId, blob, paired.cameraToken)
+            await api.uploadDeskLiveFrameBlob(paired.sessionId, blob, paired.cameraToken, capRot)
             consecForbidden = 0
             const rtt = Date.now() - started
             if (!cancelled && mountedRef.current) {
@@ -738,7 +754,11 @@ export default function DeskCamera() {
         }
         const pid = st.problem?.problem_id || null
         setRemoteProblemLabel(st.problem?.label || '')
-        if (pid && pid !== remoteProblemIdRef.current) {
+        if (!pid && remoteProblemIdRef.current) {
+          remoteProblemIdRef.current = null
+          setCleanLocked(false)
+          setDraftCount(0)
+        } else if (pid && pid !== remoteProblemIdRef.current) {
           remoteProblemIdRef.current = pid
           setCleanLocked(Boolean(st.problem?.has_clean_frame))
           setDraftCount(st.problem?.draft_frame_count || 0)
@@ -915,8 +935,31 @@ export default function DeskCamera() {
     return () => window.clearInterval(timer)
   }, [paired, cameraReady, autoWatch, remotePaused, remoteEnded, handleSendDraftNow])
 
+  const syncLocalSettingsToServer = (
+    nextZoom: ZoomPreset,
+    nextRot: RotationDeg,
+    nextExp: DeskCameraExposure
+  ) => {
+    zoomRef.current = nextZoom
+    rotationRef.current = nextRot
+    exposureRef.current = nextExp
+    setZoom(nextZoom)
+    setRotation(nextRot)
+    setExposure(nextExp)
+    if (!paired || remoteEnded) return
+    lastRemoteSettingsKeyRef.current = `${nextZoom}:${nextRot}:${Boolean(dimScreen)}:${nextExp}:${Boolean(remoteLiveView)}`
+    void api
+      .updateDeskCameraSettings(
+        paired.sessionId,
+        { zoom: nextZoom, rotation: nextRot, exposure: nextExp },
+        paired.cameraToken
+      )
+      .catch(() => {})
+  }
+
   const cycleRotation = () => {
-    setRotation((prev) => (((prev + 90) % 360) as RotationDeg))
+    const next = (((rotation + 90) % 360) as RotationDeg)
+    syncLocalSettingsToServer(zoom, next, exposure)
   }
 
   return (
@@ -1052,7 +1095,7 @@ export default function DeskCamera() {
                   <button
                     key={z}
                     type="button"
-                    onClick={() => setZoom(z)}
+                    onClick={() => syncLocalSettingsToServer(z, rotation, exposure)}
                     className={`rounded-lg px-2.5 py-1 font-mono ${
                       zoom === z
                         ? 'bg-[#daf1ce] font-semibold text-[#11392e]'
@@ -1066,7 +1109,7 @@ export default function DeskCamera() {
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => setExposure((prev) => nextExposure(prev))}
+                  onClick={() => syncLocalSettingsToServer(zoom, rotation, nextExposure(exposure))}
                   className="rounded-lg border border-[#285046] bg-[#132f29] px-2.5 py-1 text-[#bfd9cd]"
                 >
                   {EXPOSURE_LABELS[exposure]}

@@ -1404,12 +1404,15 @@ export const api = {
     ),
   updateDeskCameraSettings: (
     sessionId: string,
-    payload: Partial<DeskCameraSettings> & { trigger_preview?: boolean }
+    payload: Partial<DeskCameraSettings> & { trigger_preview?: boolean },
+    cameraToken?: string
   ) =>
     request<DeskSessionState>(`/api/desk/sessions/${sessionId}/camera-settings`, {
       method: 'POST',
+      skipAuth: Boolean(cameraToken),
       timeoutMs: 8000,
       retries: 1,
+      headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
       body: JSON.stringify(payload),
     }),
   refreshDeskPairCode: (sessionId: string) =>
@@ -1612,6 +1615,19 @@ export const api = {
         body: JSON.stringify({ crop_region: cropRegion }),
       }
     ),
+  rotateDeskCleanFrame: (sessionId: string, degrees: 90 | 180 | 270 = 90) =>
+    request<{
+      ok: boolean
+      problem_id: string
+      revision: number
+      clean_revision: number
+      blueprint_status: string
+      state: DeskSessionState
+    }>(`/api/desk/sessions/${sessionId}/clean-frame/rotate`, {
+      method: 'POST',
+      timeoutMs: 12000,
+      body: JSON.stringify({ degrees }),
+    }),
   retryDeskPresolve: (sessionId: string) =>
     request<{ ok: boolean; state: DeskSessionState }>(
       `/api/desk/sessions/${sessionId}/retry-presolve`,
@@ -1726,7 +1742,12 @@ export const api = {
       etag,
       headers: { 'X-Desk-Camera-Token': cameraToken },
     }),
-  uploadDeskCleanFrame: (sessionId: string, imageB64: string, cameraToken?: string) =>
+  uploadDeskCleanFrame: (
+    sessionId: string,
+    imageB64: string,
+    cameraToken?: string,
+    frameRotation?: number
+  ) =>
     request<{ ok: boolean; problem_id: string; revision: number; blueprint_status: string }>(
       `/api/desk/sessions/${sessionId}/clean-frame`,
       {
@@ -1734,11 +1755,19 @@ export const api = {
         skipAuth: Boolean(cameraToken),
         timeoutMs: 25000,
         retries: 2,
-        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        headers: {
+          ...(cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : {}),
+          ...(frameRotation !== undefined ? { 'X-Desk-Frame-Rotation': String(frameRotation) } : {}),
+        },
         body: JSON.stringify({ image_b64: imageB64 }),
       }
     ),
-  uploadDeskCleanFrameFile: (sessionId: string, fileUri: string, cameraToken?: string) =>
+  uploadDeskCleanFrameFile: (
+    sessionId: string,
+    fileUri: string,
+    cameraToken?: string,
+    frameRotation?: number
+  ) =>
     requestForm<{
       ok: boolean
       problem_id: string
@@ -1755,14 +1784,18 @@ export const api = {
         skipAuth: Boolean(cameraToken),
         timeoutMs: 25000,
         retries: 2,
-        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        headers: {
+          ...(cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : {}),
+          ...(frameRotation !== undefined ? { 'X-Desk-Frame-Rotation': String(frameRotation) } : {}),
+        },
       }
     ),
   uploadDeskDraftFrame: (
     sessionId: string,
     imageB64: string,
     hasNewStroke = true,
-    cameraToken?: string
+    cameraToken?: string,
+    frameRotation?: number
   ) =>
     request<{ ok: boolean; revision: number }>(
       `/api/desk/sessions/${sessionId}/draft-frame`,
@@ -1771,7 +1804,10 @@ export const api = {
         skipAuth: Boolean(cameraToken),
         timeoutMs: 25000,
         retries: 2,
-        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        headers: {
+          ...(cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : {}),
+          ...(frameRotation !== undefined ? { 'X-Desk-Frame-Rotation': String(frameRotation) } : {}),
+        },
         body: JSON.stringify({ image_b64: imageB64, has_new_stroke: hasNewStroke }),
       }
     ),
@@ -1779,7 +1815,8 @@ export const api = {
     sessionId: string,
     fileUri: string,
     hasNewStroke = true,
-    cameraToken?: string
+    cameraToken?: string,
+    frameRotation?: number
   ) =>
     requestForm<{ ok: boolean; revision: number }>(
       `/api/desk/sessions/${sessionId}/draft-frame`,
@@ -1793,10 +1830,18 @@ export const api = {
         skipAuth: Boolean(cameraToken),
         timeoutMs: 25000,
         retries: 2,
-        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        headers: {
+          ...(cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : {}),
+          ...(frameRotation !== undefined ? { 'X-Desk-Frame-Rotation': String(frameRotation) } : {}),
+        },
       }
     ),
-  uploadDeskPreviewFrame: (sessionId: string, imageB64: string, cameraToken?: string) =>
+  uploadDeskPreviewFrame: (
+    sessionId: string,
+    imageB64: string,
+    cameraToken?: string,
+    frameRotation?: number
+  ) =>
     request<{ ok: boolean; preview_revision: number }>(
       `/api/desk/sessions/${sessionId}/preview-frame`,
       {
@@ -1804,11 +1849,19 @@ export const api = {
         skipAuth: Boolean(cameraToken),
         timeoutMs: 18000,
         retries: 2,
-        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        headers: {
+          ...(cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : {}),
+          ...(frameRotation !== undefined ? { 'X-Desk-Frame-Rotation': String(frameRotation) } : {}),
+        },
         body: JSON.stringify({ image_b64: imageB64 }),
       }
     ),
-  uploadDeskPreviewFrameFile: (sessionId: string, fileUri: string, cameraToken?: string) =>
+  uploadDeskPreviewFrameFile: (
+    sessionId: string,
+    fileUri: string,
+    cameraToken?: string,
+    frameRotation?: number
+  ) =>
     requestForm<{ ok: boolean; preview_revision: number }>(
       `/api/desk/sessions/${sessionId}/preview-frame`,
       () => {
@@ -1820,10 +1873,18 @@ export const api = {
         skipAuth: Boolean(cameraToken),
         timeoutMs: 18000,
         retries: 2,
-        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        headers: {
+          ...(cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : {}),
+          ...(frameRotation !== undefined ? { 'X-Desk-Frame-Rotation': String(frameRotation) } : {}),
+        },
       }
     ),
-  uploadDeskSheetFrame: (sessionId: string, imageB64: string, cameraToken?: string) =>
+  uploadDeskSheetFrame: (
+    sessionId: string,
+    imageB64: string,
+    cameraToken?: string,
+    frameRotation?: number
+  ) =>
     request<{ ok: boolean; sheet_revision: number }>(
       `/api/desk/sessions/${sessionId}/sheet-frame`,
       {
@@ -1831,7 +1892,10 @@ export const api = {
         skipAuth: Boolean(cameraToken),
         timeoutMs: 28000,
         retries: 2,
-        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        headers: {
+          ...(cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : {}),
+          ...(frameRotation !== undefined ? { 'X-Desk-Frame-Rotation': String(frameRotation) } : {}),
+        },
         body: JSON.stringify({ image_b64: imageB64 }),
       }
     ),
@@ -1839,18 +1903,31 @@ export const api = {
     request<DeskLiveFrameMeta>(`/api/desk/sessions/${sessionId}/live-frame?meta=1`, {
       timeoutMs: 4500,
     }),
-  uploadDeskLiveFrame: (sessionId: string, imageB64: string, cameraToken?: string) =>
+  uploadDeskLiveFrame: (
+    sessionId: string,
+    imageB64: string,
+    cameraToken?: string,
+    frameRotation?: number
+  ) =>
     request<{ ok: boolean; live_revision: number }>(
       `/api/desk/sessions/${sessionId}/live-frame`,
       {
         method: 'POST',
         skipAuth: Boolean(cameraToken),
         timeoutMs: 8000,
-        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        headers: {
+          ...(cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : {}),
+          ...(frameRotation !== undefined ? { 'X-Desk-Frame-Rotation': String(frameRotation) } : {}),
+        },
         body: JSON.stringify({ image_b64: imageB64 }),
       }
     ),
-  uploadDeskLiveFrameFile: (sessionId: string, fileUri: string, cameraToken?: string) =>
+  uploadDeskLiveFrameFile: (
+    sessionId: string,
+    fileUri: string,
+    cameraToken?: string,
+    frameRotation?: number
+  ) =>
     requestForm<{ ok: boolean; live_revision: number }>(
       `/api/desk/sessions/${sessionId}/live-frame`,
       () => {
@@ -1861,10 +1938,18 @@ export const api = {
       {
         skipAuth: Boolean(cameraToken),
         timeoutMs: 8000,
-        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        headers: {
+          ...(cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : {}),
+          ...(frameRotation !== undefined ? { 'X-Desk-Frame-Rotation': String(frameRotation) } : {}),
+        },
       }
     ),
-  uploadDeskSheetFrameFile: (sessionId: string, fileUri: string, cameraToken?: string) =>
+  uploadDeskSheetFrameFile: (
+    sessionId: string,
+    fileUri: string,
+    cameraToken?: string,
+    frameRotation?: number
+  ) =>
     requestForm<{ ok: boolean; sheet_revision: number }>(
       `/api/desk/sessions/${sessionId}/sheet-frame`,
       () => {
@@ -1876,7 +1961,10 @@ export const api = {
         skipAuth: Boolean(cameraToken),
         timeoutMs: 28000,
         retries: 2,
-        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        headers: {
+          ...(cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : {}),
+          ...(frameRotation !== undefined ? { 'X-Desk-Frame-Rotation': String(frameRotation) } : {}),
+        },
       }
     ),
 }
@@ -2397,6 +2485,7 @@ export type DeskLiveFrameMeta = {
   camera_connected: boolean
   paused: boolean
   ended: boolean
+  rotation?: 0 | 90 | 180 | 270
 }
 
 export type DeskSessionState = {

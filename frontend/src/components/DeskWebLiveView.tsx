@@ -86,6 +86,7 @@ export default function DeskWebLiveView({
   }, [lanPreviewUrl])
 
   const [slots, setSlots] = useState<[number, number]>([0, 0])
+  const [slotRots, setSlotRots] = useState<[number, number]>([rotation, rotation])
   const [frontSlot, setFrontSlot] = useState<0 | 1>(0)
   const [liveReady, setLiveReady] = useState(false)
   const [liveError, setLiveError] = useState<string | null>(null)
@@ -100,22 +101,44 @@ export default function DeskWebLiveView({
   const latestRevRef = useRef(0)
   const slotsRef = useRef<[number, number]>([0, 0])
   const frontSlotRef = useRef<0 | 1>(0)
+  const rotationRef = useRef(rotation)
   const lanFailRef = useRef(0)
   const viewportRef = useRef<HTMLDivElement | null>(null)
 
   slotsRef.current = slots
   frontSlotRef.current = frontSlot
+  rotationRef.current = rotation
+
+  useEffect(() => {
+    setTapCenter(null)
+  }, [rotation])
 
   const tapBox = useMemo(
     () => (tapCenter ? buildCropBox(tapCenter.cx, tapCenter.cy, cropPreset) : null),
     [tapCenter, cropPreset]
   )
 
+  const stepRotation = useCallback(
+    (delta: 90 | 270) => {
+      const next = (((rotation + delta) % 360) as 0 | 90 | 180 | 270)
+      onUpdateCameraSettings({ rotation: next }, false)
+    },
+    [rotation, onUpdateCameraSettings]
+  )
+
+  const visualDelta = useMemo(() => {
+    if (!liveReady || (allowLanDirect && useLanDirect)) return 0
+    const shownRot = slotRots[frontSlot] ?? rotation
+    return (((rotation - shownRot) % 360) + 360) % 360
+  }, [liveReady, allowLanDirect, useLanDirect, slotRots, frontSlot, rotation])
+
+  const visualSwapped = visualDelta === 90 || visualDelta === 270
+
   const renderRect = useMemo(() => {
     const bw = vpSize.width
     const bh = vpSize.height
-    const nw = natSize.width
-    const nh = natSize.height
+    const nw = visualSwapped ? natSize.height : natSize.width
+    const nh = visualSwapped ? natSize.width : natSize.height
     if (!bw || !bh || !nw || !nh) return { offX: 0, offY: 0, renderW: 0, renderH: 0 }
     const imgAspect = nw / nh
     const boxAspect = bw / bh
@@ -125,7 +148,29 @@ export default function DeskWebLiveView({
     }
     const renderW = bh * imgAspect
     return { offX: (bw - renderW) / 2, offY: 0, renderW, renderH: bh }
-  }, [vpSize, natSize])
+  }, [vpSize, natSize, visualSwapped])
+
+  const slotVisualStyle = useCallback(
+    (slotIdx: 0 | 1): React.CSSProperties | undefined => {
+      const delta =
+        !liveReady || (allowLanDirect && useLanDirect)
+          ? 0
+          : (((rotation - (slotRots[slotIdx] ?? rotation)) % 360) + 360) % 360
+      if (delta === 0) return undefined
+      if ((delta === 90 || delta === 270) && vpSize.width > 0 && vpSize.height > 0) {
+        return {
+          width: `${vpSize.height}px`,
+          height: `${vpSize.width}px`,
+          left: `${(vpSize.width - vpSize.height) / 2}px`,
+          top: `${(vpSize.height - vpSize.width) / 2}px`,
+          inset: 'auto',
+          transform: `rotate(${delta}deg)`,
+        }
+      }
+      return { transform: `rotate(${delta}deg)` }
+    },
+    [liveReady, allowLanDirect, useLanDirect, rotation, slotRots, vpSize.width, vpSize.height]
+  )
 
   useEffect(() => {
     const el = viewportRef.current
@@ -162,6 +207,7 @@ export default function DeskWebLiveView({
       latestRevRef.current = 0
       slotsRef.current = [0, 0]
       setSlots([0, 0])
+      setSlotRots([rotationRef.current, rotationRef.current])
       setShownRev(0)
       setLiveReady(false)
       setLiveError(null)
@@ -221,8 +267,15 @@ export default function DeskWebLiveView({
             setLiveError(null)
             latestRevRef.current = meta.live_revision
             const back: 0 | 1 = frontSlotRef.current === 0 ? 1 : 0
+            const frameRot =
+              typeof meta.rotation === 'number'
+                ? ((meta.rotation % 360) + 360) % 360
+                : rotationRef.current
             setSlots((prev) =>
               back === 0 ? [meta.live_revision, prev[1]] : [prev[0], meta.live_revision]
+            )
+            setSlotRots((prev) =>
+              back === 0 ? [frameRot, prev[1]] : [prev[0], frameRot]
             )
             nextDelayMs = 550
           } else if (meta?.has_live_frame) {
@@ -290,7 +343,9 @@ export default function DeskWebLiveView({
     if (!onCaptureCleanCropped || paused || !liveReady) return
     const rect = e.currentTarget.getBoundingClientRect()
     if (!rect.width || !rect.height || !natSize.width || !natSize.height) return
-    const imgAspect = natSize.width / natSize.height
+    const nw = visualSwapped ? natSize.height : natSize.width
+    const nh = visualSwapped ? natSize.width : natSize.height
+    const imgAspect = nw / nh
     const boxAspect = rect.width / rect.height
     let offX = 0
     let offY = 0
@@ -375,7 +430,7 @@ export default function DeskWebLiveView({
                   : '连接实时画面中…'}
           </span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {allowLanDirect && !useLanDirect && !paused && (
             <button
               type="button"
@@ -391,6 +446,19 @@ export default function DeskWebLiveView({
               ⚡ 试直连
             </button>
           )}
+          {!paused && (
+            <button
+              type="button"
+              onClick={() => stepRotation(90)}
+              className={`rounded-xl border px-3 py-1 text-xs font-semibold ${
+                rotation !== 0
+                  ? 'border-emerald-300/70 bg-[#1b4d3f] text-[#daf1ce]'
+                  : 'border-[#367563] bg-[#14382f] text-[#daf1ce]'
+              }`}
+            >
+              🔄 旋转{rotation !== 0 ? ` ${rotation}°` : ''}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onToggleLiveView(false)}
@@ -404,12 +472,13 @@ export default function DeskWebLiveView({
       <div
         ref={viewportRef}
         onClick={handleViewportClick}
-        className="relative h-64 w-full cursor-crosshair overflow-hidden rounded-2xl border border-[#1e4239] bg-[#050b09]"
+        className="relative h-64 sm:h-72 w-full cursor-crosshair overflow-hidden rounded-2xl border border-[#1e4239] bg-[#050b09]"
       >
         {url0 && (
           <img
             src={url0}
             alt="摄像头实时画面 A"
+            style={slotVisualStyle(0)}
             onLoad={(e) => {
               const nw = e.currentTarget.naturalWidth
               const nh = e.currentTarget.naturalHeight
@@ -439,6 +508,7 @@ export default function DeskWebLiveView({
           <img
             src={url1}
             alt="摄像头实时画面 B"
+            style={slotVisualStyle(1)}
             onLoad={(e) => {
               const nw = e.currentTarget.naturalWidth
               const nh = e.currentTarget.naturalHeight
@@ -542,13 +612,21 @@ export default function DeskWebLiveView({
           ))}
           <button
             type="button"
-            onClick={() => {
-              const next = (((rotation + 90) % 360) as 0 | 90 | 180 | 270)
-              onUpdateCameraSettings({ rotation: next }, false)
-            }}
+            onClick={() => stepRotation(270)}
             className="rounded-lg border border-[#2a544b] bg-[#112a24] px-2.5 py-1 text-[#d0e6dc]"
           >
-            🔄 {rotation}°
+            ↺ 左转
+          </button>
+          <button
+            type="button"
+            onClick={() => stepRotation(90)}
+            className={`rounded-lg border px-2.5 py-1 ${
+              rotation !== 0
+                ? 'border-emerald-300/70 bg-[#174237] text-[#daf1ce]'
+                : 'border-[#2a544b] bg-[#112a24] text-[#d0e6dc]'
+            }`}
+          >
+            ↻ 右转 {rotation}°
           </button>
           <button
             type="button"

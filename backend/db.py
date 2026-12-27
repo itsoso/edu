@@ -648,6 +648,17 @@ CREATE TABLE IF NOT EXISTS desk_trusted_cameras (
 CREATE INDEX IF NOT EXISTS idx_desk_trusted_cameras_owner
     ON desk_trusted_cameras(owner_user_id, revoked_at);
 
+-- 固定灯杆机位构图偏好持久化 (仅存变焦/旋转角度/曝光/熄屏数值，跨会话免重复调角度，绝不存图)
+CREATE TABLE IF NOT EXISTS desk_camera_prefs (
+    owner_user_id  INTEGER PRIMARY KEY,
+    zoom           REAL    NOT NULL DEFAULT 1,
+    rotation       INTEGER NOT NULL DEFAULT 0,
+    exposure       TEXT    NOT NULL DEFAULT 'standard',
+    dim_screen     INTEGER NOT NULL DEFAULT 0,
+    updated_at     TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
 -- 下一笔 · 晚间作业防熬夜编排 (仅学生本人可见，按天存纯文本题单与目标收笔时间，绝不存图片)
 CREATE TABLE IF NOT EXISTS desk_evening_plans (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -164,6 +164,7 @@ export default function DeskScreen({ navigation, route }: any) {
   const [rhythmKey, setRhythmKey] = useState<DeskRhythmKey>(DEFAULT_DESK_PACING_PREFS.rhythmKey)
   const [startingProblem, setStartingProblem] = useState(false)
   const [cropBusy, setCropBusy] = useState(false)
+  const [rotateCleanBusy, setRotateCleanBusy] = useState(false)
   const [retryPresolveBusy, setRetryPresolveBusy] = useState(false)
   const [verifyLoading, setVerifyLoading] = useState(false)
   const [activeVerification, setActiveVerification] = useState<DeskVerificationResult | null>(null)
@@ -2487,6 +2488,36 @@ export default function DeskScreen({ navigation, route }: any) {
     }
   }
 
+  const handleRotateCleanProblem = useCallback(
+    async (degrees: 90 | 270 = 90) => {
+      const cur = sessionRef.current
+      if (!cur?.session_id || !cur.problem?.has_clean_frame || cur.paused || rotateCleanBusy) {
+        return
+      }
+      setRotateCleanBusy(true)
+      setError(null)
+      try {
+        const res = await api.rotateDeskCleanFrame(cur.session_id, degrees)
+        setRailFocusBox(null)
+        setActiveHint(null)
+        if (res?.state) {
+          setSession(res.state)
+        } else {
+          const st = await api.getDeskSession(cur.session_id)
+          setSession(st)
+        }
+        fastPollUntilRef.current = Date.now() + 8000
+        triggerPollNowRef.current?.()
+        showToastNotice('🔄 已旋转原题图，正在重新识题与后台预解…', 3200)
+      } catch (e: any) {
+        setError(e?.message || '旋转原题失败，请稍后重试')
+      } finally {
+        setRotateCleanBusy(false)
+      }
+    },
+    [rotateCleanBusy, showToastNotice]
+  )
+
   // 实时绑定最新语音命令回调，避免事件订阅闭包陈旧
   handleVoiceCommandRef.current = (cmd: ParsedVoiceCommand) => {
     const cur = sessionRef.current
@@ -3074,18 +3105,31 @@ export default function DeskScreen({ navigation, route }: any) {
               <View style={styles.extractDrawer}>
                 <View style={styles.calibHeader}>
                   <Text style={styles.mutedSmall}>已识别原题（仅核对是否拍清，不含解答）</Text>
-                  {session?.camera_connected && (
-                    <Pressable
-                      disabled={remoteShutterBusy}
-                      onPress={() => {
-                        setShowExtractPreview(false)
-                        void handleRemoteCameraCapture('capture_clean')
-                      }}
-                      style={styles.outlineChip}
-                    >
-                      <Text style={styles.outlineChipText}>拍歪了，远程重拍原题</Text>
-                    </Pressable>
-                  )}
+                  <View style={styles.zoomRow}>
+                    {problem.has_clean_frame && !session?.paused && (
+                      <Pressable
+                        disabled={rotateCleanBusy}
+                        onPress={() => void handleRotateCleanProblem(90)}
+                        style={[styles.outlineChip, rotateCleanBusy && { opacity: 0.5 }]}
+                      >
+                        <Text style={styles.outlineChipText}>
+                          {rotateCleanBusy ? '旋转重识中…' : '🔄 旋转原题 90°'}
+                        </Text>
+                      </Pressable>
+                    )}
+                    {session?.camera_connected && (
+                      <Pressable
+                        disabled={remoteShutterBusy}
+                        onPress={() => {
+                          setShowExtractPreview(false)
+                          void handleRemoteCameraCapture('capture_clean')
+                        }}
+                        style={styles.outlineChip}
+                      >
+                        <Text style={styles.outlineChipText}>拍歪了，远程重拍原题</Text>
+                      </Pressable>
+                    )}
+                  </View>
                 </View>
                 {problem.problem_extract?.problem_text ? (
                   <MathText
@@ -3694,13 +3738,23 @@ export default function DeskScreen({ navigation, route }: any) {
                       <Pressable
                         onPress={() => {
                           const cur = session.camera_settings?.rotation ?? 0
+                          const next = (((cur + 270) % 360) as 0 | 90 | 180 | 270)
+                          void handleUpdateCameraSettings({ rotation: next }, !session.camera_settings?.live_view)
+                        }}
+                        style={styles.outlineChip}
+                      >
+                        <Text style={styles.outlineChipText}>↺ 左转</Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() => {
+                          const cur = session.camera_settings?.rotation ?? 0
                           const next = (((cur + 90) % 360) as 0 | 90 | 180 | 270)
-                          void handleUpdateCameraSettings({ rotation: next }, true)
+                          void handleUpdateCameraSettings({ rotation: next }, !session.camera_settings?.live_view)
                         }}
                         style={styles.outlineChip}
                       >
                         <Text style={styles.outlineChipText}>
-                          🔄 {session.camera_settings?.rotation ?? 0}°
+                          ↻ 右转 {session.camera_settings?.rotation ?? 0}°
                         </Text>
                       </Pressable>
                       <Pressable
@@ -3766,6 +3820,7 @@ export default function DeskScreen({ navigation, route }: any) {
                 draftHighlight={effectiveDraftHighlight}
                 railFocusBox={railFocusBox}
                 cropBusy={cropBusy}
+                rotateCleanBusy={rotateCleanBusy}
                 hintLoading={hintLoading}
                 remoteShutterBusy={remoteShutterBusy}
                 hintsUsed={hintsUsed}
@@ -3774,6 +3829,7 @@ export default function DeskScreen({ navigation, route }: any) {
                 onChangeRailFocusBox={setRailFocusBox}
                 onOpenLightbox={openLightboxSource}
                 onCropCleanProblem={() => void handleCropCleanProblem()}
+                onRotateCleanProblem={(deg) => void handleRotateCleanProblem(deg)}
                 onRequestFocusedHint={(box) => void handleRequestHint({ focusRegion: box })}
                 onCapturePreview={handleCapturePreviewFromPanel}
                 onCaptureClean={triggerCaptureCleanFromStrip}

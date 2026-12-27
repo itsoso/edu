@@ -42,6 +42,7 @@ from desk_models import (
     get_desk_vision,
     pick_best_fallback_hint,
     pick_fallback_hint,
+    rotate_jpeg_bytes,
     sanitize_micro_board,
 )
 from desk_store import DeskSession, desk_store
@@ -144,7 +145,89 @@ DESK_CAMERA_TOKEN_WRITE_ENDPOINTS = frozenset({
     "desk.post_observation",
     "desk.post_camera_telemetry",
     "desk.bind_trusted_camera",
+    "desk.update_camera_settings",
 })
+
+
+def _load_saved_camera_prefs(owner_user_id: int) -> dict[str, Any]:
+    """加载学生上次保存的灯杆构图偏好（变焦/旋转角度/曝光/熄屏），跨会话免每晚重新旋转."""
+    try:
+        with db() as conn:
+            row = conn.execute(
+                "SELECT zoom, rotation, exposure, dim_screen FROM desk_camera_prefs WHERE owner_user_id = ?",
+                (owner_user_id,),
+            ).fetchone()
+        if not row:
+            return {}
+        return {
+            "zoom": float(row["zoom"]),
+            "rotation": int(row["rotation"]),
+            "exposure": str(row["exposure"] or "standard"),
+            "dim_screen": bool(row["dim_screen"]),
+        }
+    except Exception:
+        return {}
+
+
+def _save_camera_prefs(owner_user_id: int, camera_settings: dict[str, Any]) -> None:
+    """持久化学生灯杆构图偏好（仅存数值参数，绝不落盘任何图像）."""
+    if not isinstance(camera_settings, dict):
+        return
+    try:
+        zoom = float(camera_settings.get("zoom", 1) or 1)
+        rot = int(camera_settings.get("rotation", 0) or 0) % 360
+        rot = rot if rot in (0, 90, 180, 270) else 0
+        exp = str(camera_settings.get("exposure") or "standard").strip()
+        if exp not in ("anti_glare", "standard", "bright"):
+            exp = "standard"
+        dim = 1 if camera_settings.get("dim_screen") else 0
+        with db() as conn:
+            conn.execute(
+                """INSERT INTO desk_camera_prefs (owner_user_id, zoom, rotation, exposure, dim_screen, updated_at)
+                   VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                   ON CONFLICT(owner_user_id) DO UPDATE SET
+                       zoom = excluded.zoom,
+                       rotation = excluded.rotation,
+                       exposure = excluded.exposure,
+                       dim_screen = excluded.dim_screen,
+                       updated_at = CURRENT_TIMESTAMP""",
+                (owner_user_id, zoom, rot, exp, dim),
+            )
+    except Exception:
+        logger.debug("save desk_camera_prefs skipped", exc_info=True)
+
+
+def _read_uploaded_frame_rotation() -> int | None:
+    """读取客户端声明的已应用旋转角（X-Desk-Frame-Rotation 或表单/JSON frame_rotation），缺省返回 None 兼容旧版客户端."""
+    raw_val = request.headers.get("X-Desk-Frame-Rotation")
+    if raw_val is None or raw_val == "":
+        raw_val = request.form.get("frame_rotation")
+    if raw_val is None or raw_val == "":
+        raw_val = request.args.get("frame_rotation")
+    if raw_val is None or raw_val == "":
+        return None
+    try:
+        deg = int(str(raw_val).strip()) % 360
+    except (TypeError, ValueError):
+        return None
+    return deg if deg in (0, 90, 180, 270) else None
+
+
+def _reconcile_uploaded_frame_rotation(
+    raw: bytes,
+    session: DeskSession,
+    applied_rotation: int | None,
+    quality: int = 86,
+) -> bytes:
+    """若上传帧携带了客户端旋转角且滞后于最新 camera_settings.rotation，则按差值自动顺时针纠偏，杜绝切换瞬间的回跳闪烁."""
+    if applied_rotation is None:
+        return raw
+    target_rot = int((session.camera_settings or {}).get("rotation", 0) or 0) % 360
+    delta = (target_rot - applied_rotation) % 360
+    if delta not in (90, 180, 270):
+        return raw
+    fixed = rotate_jpeg_bytes(raw, delta, quality=quality)
+    return fixed or raw
 
 
 def _resolve_camera_or_student_session(session_id: str) -> tuple[DeskSession | None, tuple[Any, int] | None]:
@@ -311,6 +394,7 @@ def desk_config_status():
 @student_only
 def create_desk_session():
     payload = json_body()
+    saved_cam_prefs = _load_saved_camera_prefs(g.owner_id)
     s = desk_store.create_session(
         owner_user_id=g.owner_id,
         experiment_mode=payload.get("experiment_mode", "A_timer"),
@@ -318,6 +402,7 @@ def create_desk_session():
         sleep_guard_hour=payload.get("sleep_guard_hour", 22),
         slip_sentinel_enabled=payload.get("slip_sentinel_enabled", True),
         default_subject=payload.get("default_subject", "数学"),
+        initial_camera_settings=saved_cam_prefs,
     )
     return jsonify(s.public_state()), 201
 
@@ -375,6 +460,7 @@ def upload_sheet_frame(session_id: str):
     raw = _read_uploaded_image_bytes()
     if not raw:
         return jsonify({"error": "invalid_image"}), 400
+    raw = _reconcile_uploaded_frame_rotation(raw, s, _read_uploaded_frame_rotation(), quality=88)
     rev = desk_store.set_raw_sheet_frame(s, raw)
     if rev is None:
         return jsonify({"error": "session_not_active_or_paused"}), 409
@@ -631,23 +717,28 @@ def issue_camera_command(session_id: str):
 
 
 @bp.post("/api/desk/sessions/<session_id>/camera-settings")
-@student_only
 def update_camera_settings(session_id: str):
-    """从观测台远程调整摄像头裁切变焦、画面旋转、抗反光曝光、实时预览开关与低亮省电罩."""
+    """从观测台远程调整或由已配对相机端同步变焦、画面旋转、抗反光曝光与低亮省电罩（相机端不可擅自开关实时流）."""
+    s, err = _resolve_camera_or_student_session(session_id)
+    if err:
+        return err
+    assert s is not None
     payload = json_body()
-    s = desk_store.update_camera_settings(
+    is_camera_caller = bool(request.headers.get("X-Desk-Camera-Token", "").strip())
+    updated = desk_store.update_camera_settings(
         session_id=session_id,
-        owner_user_id=g.owner_id,
+        owner_user_id=s.owner_user_id,
         zoom=payload.get("zoom"),
         rotation=payload.get("rotation"),
         dim_screen=payload.get("dim_screen"),
         exposure=payload.get("exposure"),
-        live_view=payload.get("live_view"),
-        trigger_preview=bool(payload.get("trigger_preview", False)),
+        live_view=None if is_camera_caller else payload.get("live_view"),
+        trigger_preview=False if is_camera_caller else bool(payload.get("trigger_preview", False)),
     )
-    if not s:
+    if not updated:
         return jsonify({"error": "session_not_found"}), 404
-    return jsonify(s.public_state())
+    _save_camera_prefs(updated.owner_user_id, updated.camera_settings)
+    return jsonify(updated.public_state())
 
 
 def _jpeg_frame_response(raw: bytes, extra_headers: dict[str, str] | None = None) -> Response:
@@ -1166,6 +1257,7 @@ def upload_preview_frame(session_id: str):
     raw = _read_uploaded_image_bytes()
     if not raw:
         return jsonify({"error": "invalid_image"}), 400
+    raw = _reconcile_uploaded_frame_rotation(raw, s, _read_uploaded_frame_rotation(), quality=84)
     rev = desk_store.set_preview_frame(s, raw)
     if rev is None:
         return jsonify({"error": "session_paused_or_ended"}), 409
@@ -1181,7 +1273,7 @@ def upload_live_frame(session_id: str):
     raw = _read_uploaded_image_bytes(max_bytes=2 * 1024 * 1024)
     if not raw:
         return jsonify({"error": "invalid_live_image"}), 400
-    rev = desk_store.set_live_frame(s, raw)
+    rev = desk_store.set_live_frame(s, raw, frame_rotation=_read_uploaded_frame_rotation())
     if rev is None:
         return jsonify({"error": "session_paused_or_ended"}), 409
     return jsonify({"ok": True, "live_revision": rev})
@@ -1196,6 +1288,7 @@ def upload_clean_frame(session_id: str):
     raw = _read_uploaded_image_bytes()
     if not raw:
         return jsonify({"error": "invalid_image"}), 400
+    raw = _reconcile_uploaded_frame_rotation(raw, s, _read_uploaded_frame_rotation(), quality=88)
     crop_box = desk_store.consume_pending_clean_crop(s.session_id)
     if crop_box:
         cropped = crop_clean_problem_region(raw, crop_box)
@@ -1283,6 +1376,46 @@ def crop_clean_frame(session_id: str):
     ), 202
 
 
+@bp.post("/api/desk/sessions/<session_id>/clean-frame/rotate")
+@student_only
+def rotate_clean_frame(session_id: str):
+    """学生在 iPad / Web 一键原地旋转已定格的 T0 干净原题图，纯内存旋转后立即重跑 T0 识题与预解（无需重拍）."""
+    payload = json_body()
+    deg = _safe_int(payload.get("degrees"), 90) % 360
+    if deg not in (90, 180, 270):
+        return jsonify({"error": "invalid_rotation"}), 400
+    s = desk_store.get_session_for_student(session_id, g.owner_id)
+    if not s or s.ended or s.paused or not s.problem:
+        return jsonify({"error": "session_paused_or_ended"}), 409
+    expected_pid = s.problem.problem_id
+    raw = desk_store.get_clean_frame_bytes(session_id, g.owner_id)
+    if not raw:
+        return jsonify({"error": "no_clean_frame"}), 404
+    rotated = rotate_jpeg_bytes(raw, deg, quality=88)
+    if not rotated:
+        return jsonify({"error": "invalid_image"}), 400
+    res = desk_store.set_clean_frame(s, rotated, expected_problem_id=expected_pid)
+    if not res:
+        return jsonify({"error": "problem_changed_or_paused"}), 409
+    problem_id, revision = res
+    fresh = desk_store.get_session_for_student(s.session_id, s.owner_user_id)
+    if not fresh or not fresh.problem or fresh.problem.problem_id != problem_id:
+        return jsonify({"error": "problem_changed_or_paused"}), 409
+    problem_label = fresh.problem.label
+    clean_rev = fresh.problem.clean_revision
+    bg_submit(_run_t0_presolve_bg, s.session_id, problem_id, rotated, problem_label)
+    return jsonify(
+        {
+            "ok": True,
+            "problem_id": problem_id,
+            "revision": revision,
+            "clean_revision": clean_rev,
+            "blueprint_status": "extracting",
+            "state": fresh.public_state(),
+        }
+    ), 202
+
+
 @bp.post("/api/desk/sessions/<session_id>/draft-frame")
 def upload_draft_frame(session_id: str):
     """上传最新草稿局部帧 (仅驻留内存最多 3 张)."""
@@ -1292,6 +1425,7 @@ def upload_draft_frame(session_id: str):
     raw = _read_uploaded_image_bytes()
     if not raw:
         return jsonify({"error": "invalid_image"}), 400
+    raw = _reconcile_uploaded_frame_rotation(raw, s, _read_uploaded_frame_rotation(), quality=84)
     has_new_stroke_raw = request.form.get("has_new_stroke")
     if has_new_stroke_raw is None:
         payload = json_body()

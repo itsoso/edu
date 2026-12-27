@@ -234,6 +234,7 @@ class DeskSession:
     preview_revision: int = 0
     has_live_frame: bool = False
     live_revision: int = 0
+    live_frame_rotation: int = 0
     has_sheet_frame: bool = False
     sheet_revision: int = 0
     sheet_items: list[dict[str, Any]] = field(default_factory=list)
@@ -271,6 +272,7 @@ class DeskSession:
             "preview_revision": self.preview_revision,
             "has_live_frame": self.has_live_frame,
             "live_revision": self.live_revision,
+            "live_frame_rotation": self.live_frame_rotation,
             "has_sheet_frame": self.has_sheet_frame,
             "sheet_revision": self.sheet_revision,
             "sheet_items": list(self.sheet_items),
@@ -624,10 +626,36 @@ class DeskSessionStore:
         sleep_guard_hour: int = SLEEP_GUARD_HOUR,
         slip_sentinel_enabled: bool = True,
         default_subject: str = "数学",
+        initial_camera_settings: dict[str, Any] | None = None,
     ) -> DeskSession:
         now_ts = _now()
         mode = experiment_mode if experiment_mode in ("A_timer", "B_vision") else "A_timer"
         subj = "科学" if str(default_subject or "").strip() == "科学" else "数学"
+        cam_cfg: dict[str, Any] = {
+            "zoom": 1,
+            "rotation": 0,
+            "dim_screen": False,
+            "exposure": "standard",
+            "live_view": False,
+        }
+        if isinstance(initial_camera_settings, dict):
+            if initial_camera_settings.get("zoom") is not None:
+                try:
+                    z = float(initial_camera_settings["zoom"])
+                except (TypeError, ValueError):
+                    z = 1.0
+                cam_cfg["zoom"] = 2 if z >= 1.8 else (1.5 if z >= 1.25 else 1)
+            if initial_camera_settings.get("rotation") is not None:
+                try:
+                    rot = int(initial_camera_settings["rotation"]) % 360
+                except (TypeError, ValueError):
+                    rot = 0
+                cam_cfg["rotation"] = rot if rot in (0, 90, 180, 270) else 0
+            if initial_camera_settings.get("dim_screen") is not None:
+                cam_cfg["dim_screen"] = bool(initial_camera_settings["dim_screen"])
+            exp = str(initial_camera_settings.get("exposure") or "").strip()
+            if exp in ("anti_glare", "standard", "bright"):
+                cam_cfg["exposure"] = exp
         with self._tx(write=True) as conn:
             self._cleanup_expired(conn, now_ts)
             # 结束该学生之前的未关闭会话
@@ -650,6 +678,8 @@ class DeskSessionStore:
                 sleep_guard_enabled=bool(sleep_guard_enabled),
                 sleep_guard_hour=max(18, min(23, int(sleep_guard_hour))),
                 slip_sentinel_enabled=bool(slip_sentinel_enabled),
+                camera_settings=cam_cfg,
+                live_frame_rotation=int(cam_cfg["rotation"]),
                 created_at=now_ts,
                 updated_at=now_ts,
                 pair_code=code,
@@ -1009,6 +1039,7 @@ class DeskSessionStore:
                 "live_view": False,
                 **dict(s.camera_settings or {}),
             }
+            old_rot = int(cfg.get("rotation", 0) or 0) % 360
             if zoom is not None:
                 try:
                     z = float(zoom)
@@ -1037,6 +1068,55 @@ class DeskSessionStore:
                     )
                     s.has_live_frame = False
             s.camera_settings = cfg
+
+            # 旋转角度变更时，立刻在内存中顺时针旋转已有实时帧与预览帧，让 iPad/Web ~200ms 立即看到转正后的画面
+            new_rot = int(cfg.get("rotation", 0) or 0) % 360
+            rot_delta = (new_rot - old_rot) % 360
+            if rot_delta in (90, 180, 270) and not s.paused:
+                from desk_models import rotate_jpeg_bytes
+
+                if s.has_live_frame and cfg.get("live_view", False):
+                    live_row = conn.execute(
+                        "SELECT data FROM desk_frames WHERE session_id = ? AND kind = 'live' ORDER BY seq DESC LIMIT 1",
+                        (session_id,),
+                    ).fetchone()
+                    if live_row:
+                        live_delta = (new_rot - (int(s.live_frame_rotation) % 360)) % 360
+                        rotated_live = (
+                            rotate_jpeg_bytes(bytes(live_row["data"]), live_delta, quality=80)
+                            if live_delta in (90, 180, 270)
+                            else bytes(live_row["data"])
+                        )
+                        if rotated_live:
+                            conn.execute(
+                                "DELETE FROM desk_frames WHERE session_id = ? AND kind = 'live'",
+                                (session_id,),
+                            )
+                            conn.execute(
+                                "INSERT INTO desk_frames (session_id, problem_id, kind, seq, data) VALUES (?, '__live__', 'live', 1, ?)",
+                                (session_id, sqlite3.Binary(rotated_live)),
+                            )
+                            s.live_revision += 1
+                            s.live_frame_rotation = new_rot
+
+                if s.has_preview_frame:
+                    prev_row = conn.execute(
+                        "SELECT data FROM desk_frames WHERE session_id = ? AND kind = 'preview' ORDER BY seq DESC LIMIT 1",
+                        (session_id,),
+                    ).fetchone()
+                    if prev_row:
+                        rotated_prev = rotate_jpeg_bytes(bytes(prev_row["data"]), rot_delta, quality=85)
+                        if rotated_prev:
+                            conn.execute(
+                                "DELETE FROM desk_frames WHERE session_id = ? AND kind = 'preview'",
+                                (session_id,),
+                            )
+                            conn.execute(
+                                "INSERT INTO desk_frames (session_id, problem_id, kind, seq, data) VALUES (?, '__preview__', 'preview', 1, ?)",
+                                (session_id, sqlite3.Binary(rotated_prev)),
+                            )
+                            s.preview_revision += 1
+
             if trigger_preview and not s.paused:
                 s.pending_camera_cmd = {
                     "id": f"cmd_{secrets.token_hex(4)}",
@@ -1047,7 +1127,12 @@ class DeskSessionStore:
             self._save(conn, s, "camera_settings_updated")
             return s
 
-    def set_live_frame(self, session: DeskSession | str, image_bytes: bytes) -> int | None:
+    def set_live_frame(
+        self,
+        session: DeskSession | str,
+        image_bytes: bytes,
+        frame_rotation: int | None = None,
+    ) -> int | None:
         """保存单槽纯内存实时预览帧 (/dev/shm, 循环覆盖绝不落盘; 仅首次上线时递增 state_version 避免轮询风暴)."""
         if not image_bytes or len(image_bytes) > 2 * 1024 * 1024:
             return None
@@ -1057,15 +1142,27 @@ class DeskSessionStore:
             s = self._load(conn, sid)
             if not s or s.ended or s.paused:
                 return None
+            target_rot = int((s.camera_settings or {}).get("rotation", 0) or 0) % 360
+            stored_bytes = image_bytes
+            if frame_rotation is not None:
+                applied = int(frame_rotation) % 360
+                fix_delta = (target_rot - applied) % 360
+                if fix_delta in (90, 180, 270):
+                    from desk_models import rotate_jpeg_bytes
+
+                    fixed = rotate_jpeg_bytes(image_bytes, fix_delta, quality=80)
+                    if fixed:
+                        stored_bytes = fixed
             conn.execute("DELETE FROM desk_frames WHERE session_id = ? AND kind = 'live'", (sid,))
             conn.execute(
                 "INSERT INTO desk_frames (session_id, problem_id, kind, seq, data) VALUES (?, '__live__', 'live', 1, ?)",
-                (sid, sqlite3.Binary(image_bytes)),
+                (sid, sqlite3.Binary(stored_bytes)),
             )
             was_live = s.has_live_frame
             was_connected = s.camera_connected
             s.has_live_frame = True
             s.live_revision += 1
+            s.live_frame_rotation = target_rot
             s.camera_connected = True
             s.camera_last_seen = now_ts
             s.updated_at = now_ts
@@ -1087,6 +1184,7 @@ class DeskSessionStore:
                 "camera_connected": bool(s.camera_connected),
                 "paused": bool(s.paused),
                 "ended": bool(s.ended),
+                "rotation": int(s.live_frame_rotation) % 360,
             }
 
     def get_live_frame_with_revision(

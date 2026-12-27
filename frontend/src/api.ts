@@ -1155,11 +1155,25 @@ export const api = {
     ),
   updateDeskCameraSettings: (
     sessionId: string,
-    payload: Partial<DeskCameraSettings> & { trigger_preview?: boolean }
+    payload: Partial<DeskCameraSettings> & { trigger_preview?: boolean },
+    cameraToken?: string
   ) =>
     request<DeskSessionState>(`/desk/sessions/${sessionId}/camera-settings`, {
       method: 'POST',
+      headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
       body: JSON.stringify(payload),
+    }),
+  rotateDeskCleanFrame: (sessionId: string, degrees: 90 | 180 | 270 = 90) =>
+    request<{
+      ok: boolean
+      problem_id: string
+      revision: number
+      clean_revision: number
+      blueprint_status: string
+      state: DeskSessionState
+    }>(`/desk/sessions/${sessionId}/clean-frame/rotate`, {
+      method: 'POST',
+      body: JSON.stringify({ degrees }),
     }),
   refreshDeskPairCode: (sessionId: string) =>
     request<DeskSessionState>(`/desk/sessions/${sessionId}/pair-code`, {
@@ -1362,21 +1376,37 @@ export const api = {
         headers: { 'X-Desk-Camera-Token': cameraToken },
       }
     ),
-  uploadDeskPreviewFrame: (sessionId: string, imageB64: string, cameraToken?: string) =>
+  uploadDeskPreviewFrame: (
+    sessionId: string,
+    imageB64: string,
+    cameraToken?: string,
+    frameRotation?: number
+  ) =>
     request<{ ok: boolean; preview_revision: number }>(
       `/desk/sessions/${sessionId}/preview-frame`,
       {
         method: 'POST',
-        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        headers: {
+          ...(cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : {}),
+          ...(frameRotation !== undefined ? { 'X-Desk-Frame-Rotation': String(frameRotation) } : {}),
+        },
         body: JSON.stringify({ image_b64: imageB64 }),
       }
     ),
-  uploadDeskCleanFrame: (sessionId: string, imageB64: string, cameraToken?: string) =>
+  uploadDeskCleanFrame: (
+    sessionId: string,
+    imageB64: string,
+    cameraToken?: string,
+    frameRotation?: number
+  ) =>
     request<{ ok: boolean; problem_id: string; revision: number; blueprint_status: string }>(
       `/desk/sessions/${sessionId}/clean-frame`,
       {
         method: 'POST',
-        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        headers: {
+          ...(cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : {}),
+          ...(frameRotation !== undefined ? { 'X-Desk-Frame-Rotation': String(frameRotation) } : {}),
+        },
         body: JSON.stringify({ image_b64: imageB64 }),
       }
     ),
@@ -1384,26 +1414,44 @@ export const api = {
     sessionId: string,
     imageB64: string,
     hasNewStroke = true,
-    cameraToken?: string
+    cameraToken?: string,
+    frameRotation?: number
   ) =>
     request<{ ok: boolean; revision: number }>(`/desk/sessions/${sessionId}/draft-frame`, {
       method: 'POST',
-      headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+      headers: {
+        ...(cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : {}),
+        ...(frameRotation !== undefined ? { 'X-Desk-Frame-Rotation': String(frameRotation) } : {}),
+      },
       body: JSON.stringify({ image_b64: imageB64, has_new_stroke: hasNewStroke }),
     }),
-  uploadDeskSheetFrame: (sessionId: string, imageB64: string, cameraToken?: string) =>
+  uploadDeskSheetFrame: (
+    sessionId: string,
+    imageB64: string,
+    cameraToken?: string,
+    frameRotation?: number
+  ) =>
     request<{ ok: boolean; sheet_revision: number }>(`/desk/sessions/${sessionId}/sheet-frame`, {
       method: 'POST',
-      headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+      headers: {
+        ...(cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : {}),
+        ...(frameRotation !== undefined ? { 'X-Desk-Frame-Rotation': String(frameRotation) } : {}),
+      },
       body: JSON.stringify({ image_b64: imageB64 }),
     }),
-  uploadDeskLiveFrameBlob: async (sessionId: string, blob: Blob, cameraToken: string) => {
+  uploadDeskLiveFrameBlob: async (
+    sessionId: string,
+    blob: Blob,
+    cameraToken: string,
+    frameRotation?: number
+  ) => {
     const res = await fetch(`${BASE}/desk/sessions/${sessionId}/live-frame`, {
       method: 'POST',
       credentials: 'include',
       headers: {
         'Content-Type': 'image/jpeg',
         'X-Desk-Camera-Token': cameraToken,
+        ...(frameRotation !== undefined ? { 'X-Desk-Frame-Rotation': String(frameRotation) } : {}),
       },
       body: blob,
     })
@@ -1761,6 +1809,7 @@ export type DeskLiveFrameMeta = {
   camera_connected: boolean
   paused: boolean
   ended: boolean
+  rotation?: 0 | 90 | 180 | 270
 }
 
 export type DeskVerificationResult = {

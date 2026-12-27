@@ -134,6 +134,7 @@ export default function Desk() {
   const [sseDegraded, setSseDegraded] = useState(false)
   const [subQuestionFocus, setSubQuestionFocus] = useState<'' | '第(1)问' | '第(2)问' | '第(3)问'>('')
   const [remoteShutterBusy, setRemoteShutterBusy] = useState(false)
+  const [rotateCleanBusy, setRotateCleanBusy] = useState(false)
   const [openingSession, setOpeningSession] = useState(false)
   const [startingProblem, setStartingProblem] = useState(false)
   const [refreshingPair, setRefreshingPair] = useState(false)
@@ -1008,6 +1009,27 @@ export default function Desk() {
     }
   }
 
+  const handleRotateCleanProblem = async (degrees: 90 | 270 = 90) => {
+    if (!session?.session_id || !session.problem?.has_clean_frame || session.paused || rotateCleanBusy) {
+      return
+    }
+    setRotateCleanBusy(true)
+    setError(null)
+    try {
+      const res = await api.rotateDeskCleanFrame(session.session_id, degrees)
+      if (res?.state) {
+        setSession(res.state)
+      }
+      setActiveHint(null)
+      setStatusNotice('🔄 已旋转原题图，正在重新识题与后台预解…')
+      window.setTimeout(() => setStatusNotice(null), 3200)
+    } catch (e: any) {
+      setError(e?.message || '旋转原题失败，请稍后重试')
+    } finally {
+      setRotateCleanBusy(false)
+    }
+  }
+
   const handleSaveEveningPlan = async (payload: {
     target_finish_time: string
     items: DeskEveningPlanItem[]
@@ -1724,20 +1746,36 @@ export default function Desk() {
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const cur = session.camera_settings?.rotation ?? 0
-                            const next = (((cur + 90) % 360) as 0 | 90 | 180 | 270)
-                            void handleUpdateCameraSettings(
-                              { rotation: next },
-                              !session.camera_settings?.live_view
-                            )
-                          }}
-                          className="rounded-lg border border-[#2b584d] px-2.5 py-1 text-[#c6e2d5] hover:bg-[#173a32]"
-                        >
-                          🔄 旋转 90° ({session.camera_settings?.rotation ?? 0}°)
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const cur = session.camera_settings?.rotation ?? 0
+                              const next = (((cur + 270) % 360) as 0 | 90 | 180 | 270)
+                              void handleUpdateCameraSettings(
+                                { rotation: next },
+                                !session.camera_settings?.live_view
+                              )
+                            }}
+                            className="rounded-lg border border-[#2b584d] px-2.5 py-1 text-[#c6e2d5] hover:bg-[#173a32]"
+                          >
+                            ↺ 左转
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const cur = session.camera_settings?.rotation ?? 0
+                              const next = (((cur + 90) % 360) as 0 | 90 | 180 | 270)
+                              void handleUpdateCameraSettings(
+                                { rotation: next },
+                                !session.camera_settings?.live_view
+                              )
+                            }}
+                            className="rounded-lg border border-[#2b584d] px-2.5 py-1 text-[#c6e2d5] hover:bg-[#173a32]"
+                          >
+                            ↻ 右转 ({session.camera_settings?.rotation ?? 0}°)
+                          </button>
+                        </div>
                         <button
                           type="button"
                           onClick={() =>
@@ -2080,19 +2118,31 @@ export default function Desk() {
               <div className="mt-4 rounded-2xl border border-[#285449] bg-[#0e231f] p-4 text-left space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#91b8a8]">
                   <span>已识别的原题内容（仅用于核对是否拍清，不含解答）</span>
-                  {session?.camera_connected && (
-                    <button
-                      type="button"
-                      disabled={remoteShutterBusy}
-                      onClick={() => {
-                        setShowExtractPreview(false)
-                        void handleRemoteCameraCapture('capture_clean')
-                      }}
-                      className="rounded-lg border border-[#34695c] px-2.5 py-1 text-[#d7efe2] hover:bg-[#194037] disabled:opacity-50"
-                    >
-                      拍歪了，远程重拍原题
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {problem.has_clean_frame && !session?.paused && (
+                      <button
+                        type="button"
+                        disabled={rotateCleanBusy}
+                        onClick={() => void handleRotateCleanProblem(90)}
+                        className="rounded-lg border border-[#34695c] px-2.5 py-1 text-[#d7efe2] hover:bg-[#194037] disabled:opacity-50"
+                      >
+                        {rotateCleanBusy ? '旋转重识中…' : '🔄 旋转原题 90°'}
+                      </button>
+                    )}
+                    {session?.camera_connected && (
+                      <button
+                        type="button"
+                        disabled={remoteShutterBusy}
+                        onClick={() => {
+                          setShowExtractPreview(false)
+                          void handleRemoteCameraCapture('capture_clean')
+                        }}
+                        className="rounded-lg border border-[#34695c] px-2.5 py-1 text-[#d7efe2] hover:bg-[#194037] disabled:opacity-50"
+                      >
+                        拍歪了，远程重拍原题
+                      </button>
+                    )}
+                  </div>
                 </div>
                 {problem.problem_extract?.problem_text && (
                   <div className="text-sm leading-relaxed text-[#ecf4ee]">

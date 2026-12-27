@@ -299,6 +299,15 @@ def test_sso_allows_all_desk_camera_write_endpoints_with_valid_camera_token_and_
         base_url=EDU,
         headers=cam_headers,
     ).status_code == 201
+    cam_cfg_resp = cam_client.post(
+        f'/api/desk/sessions/{sid}/camera-settings',
+        json={'rotation': 270, 'live_view': True},
+        base_url=EDU,
+        headers=cam_headers,
+    )
+    assert cam_cfg_resp.status_code == 200
+    assert cam_cfg_resp.get_json()['camera_settings']['rotation'] == 270
+    assert cam_cfg_resp.get_json()['camera_settings']['live_view'] is False
 
     # 4. 伪造或缺失相机令牌且无 Origin 时，依然 fail-closed 返回 403
     for bad_headers in ({}, {'X-Desk-Camera-Token': 'forged-token'}):
@@ -312,6 +321,12 @@ def test_sso_allows_all_desk_camera_write_endpoints_with_valid_camera_token_and_
         assert cam_client.post(
             f'/api/desk/sessions/{sid}/camera-telemetry',
             json={'battery_pct': 50},
+            base_url=EDU,
+            headers=bad_headers,
+        ).status_code == 403
+        assert cam_client.post(
+            f'/api/desk/sessions/{sid}/camera-settings',
+            json={'rotation': 90},
             base_url=EDU,
             headers=bad_headers,
         ).status_code == 403

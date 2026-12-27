@@ -562,20 +562,20 @@ describe('EduMobile 原生下一笔双屏', () => {
     })
     await flushPromises()
 
-    expect(findByText(tree.root, '🔄 旋转 90° (0°)').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '↻ 右转 (0°)').length).toBeGreaterThan(0)
 
     // 点击旋转后在网络请求返回前，UI 已 0ms 乐观切换到 90°
     await act(async () => {
-      findPressableWithText(tree.root, '🔄 旋转 90° (0°)').props.onPress()
+      findPressableWithText(tree.root, '↻ 右转 (0°)').props.onPress()
     })
-    expect(findByText(tree.root, '🔄 旋转 90° (90°)').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '↻ 右转 (90°)').length).toBeGreaterThan(0)
 
     // 网络失败后回滚到 0° 并提示错误
     await act(async () => {
       rejectSettings(new Error('网络暂时不可用'))
     })
     await flushPromises()
-    expect(findByText(tree.root, '🔄 旋转 90° (0°)').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '↻ 右转 (0°)').length).toBeGreaterThan(0)
     expect(findByText(tree.root, '网络暂时不可用').length).toBeGreaterThan(0)
 
     await act(async () => {

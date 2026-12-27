@@ -96,6 +96,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   const rotation = cameraSettings?.rotation ?? 0
 
   const [slots, setSlots] = useState<[number, number]>([0, 0])
+  const [slotRots, setSlotRots] = useState<[number, number]>([rotation, rotation])
   const [frontSlot, setFrontSlot] = useState<0 | 1>(0)
   const [liveReady, setLiveReady] = useState(false)
   const [liveError, setLiveError] = useState<string | null>(null)
@@ -115,6 +116,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   const latestRevRef = useRef(0)
   const slotsRef = useRef<[number, number]>([0, 0])
   const frontSlotRef = useRef<0 | 1>(0)
+  const rotationRef = useRef(rotation)
   const lanFailCountRef = useRef(0)
   const appActiveRef = useRef(AppState.currentState !== 'background')
   const liveViewOnRef = useRef(liveViewOn)
@@ -123,8 +125,14 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
 
   slotsRef.current = slots
   frontSlotRef.current = frontSlot
+  rotationRef.current = rotation
   liveViewOnRef.current = liveViewOn
   onToggleLiveViewRef.current = onToggleLiveView
+
+  // 旋转角度变更时清除旧的点击框选，避免选区坐标与新画面方向错位
+  useEffect(() => {
+    setTapCenter(null)
+  }, [rotation])
 
   // lanPreviewUrl 变更时重新尝试局域网 5fps 直连
   useEffect(() => {
@@ -167,6 +175,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
     latestRevRef.current = 0
     slotsRef.current = [0, 0]
     setSlots([0, 0])
+    setSlotRots([rotationRef.current, rotationRef.current])
     setFrontSlot(0)
     setShownRev(0)
     setLiveReady(false)
@@ -180,6 +189,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
       latestRevRef.current = 0
       slotsRef.current = [0, 0]
       setSlots([0, 0])
+      setSlotRots([rotationRef.current, rotationRef.current])
       setShownRev(0)
       setLiveReady(false)
       setLiveError(null)
@@ -235,8 +245,15 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
             setLiveError(null)
             latestRevRef.current = meta.live_revision
             const backSlot: 0 | 1 = frontSlotRef.current === 0 ? 1 : 0
+            const frameRot =
+              typeof meta.rotation === 'number'
+                ? ((meta.rotation % 360) + 360) % 360
+                : rotationRef.current
             setSlots((prev) =>
               backSlot === 0 ? [meta.live_revision, prev[1]] : [prev[0], meta.live_revision]
+            )
+            setSlotRots((prev) =>
+              backSlot === 0 ? [frameRot, prev[1]] : [prev[0], frameRot]
             )
             nextDelayMs = 500
           } else if (meta?.has_live_frame) {
@@ -299,12 +316,29 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   const slot1Source = useMemo(() => makeSlotSource(slots[1]), [makeSlotSource, slots])
   const activeSource = frontSlot === 0 ? slot0Source ?? slot1Source : slot1Source ?? slot0Source
 
+  const stepRotation = useCallback(
+    (delta: 90 | 270) => {
+      const next = (((rotation + delta) % 360) as 0 | 90 | 180 | 270)
+      onUpdateCameraSettings({ rotation: next }, false)
+    },
+    [rotation, onUpdateCameraSettings]
+  )
+
+  // 0ms 即时视觉预旋转：点击旋转后，在新一帧真实旋转字节到达前先顺滑预转显示，到达后零闪烁无缝归零
+  const visualDelta = useMemo(() => {
+    if (!liveReady || (lanPreviewUrl && useLanDirect)) return 0
+    const shownRot = slotRots[frontSlot] ?? rotation
+    return (((rotation - shownRot) % 360) + 360) % 360
+  }, [liveReady, lanPreviewUrl, useLanDirect, slotRots, frontSlot, rotation])
+
+  const visualSwapped = visualDelta === 90 || visualDelta === 270
+
   const renderRect = useMemo(() => {
     const bw = vpSize.width
     const bh = vpSize.height
     if (!bw || !bh) return { offX: 0, offY: 0, renderW: 0, renderH: 0 }
-    const nw = natSize.width
-    const nh = natSize.height
+    const nw = visualSwapped ? natSize.height : natSize.width
+    const nh = visualSwapped ? natSize.width : natSize.height
     if (!nw || !nh) return { offX: 0, offY: 0, renderW: bw, renderH: bh }
     const imgAspect = nw / nh
     const boxAspect = bw / bh
@@ -314,7 +348,29 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
     }
     const renderW = bh * imgAspect
     return { offX: (bw - renderW) / 2, offY: 0, renderW, renderH: bh }
-  }, [vpSize, natSize])
+  }, [vpSize, natSize, visualSwapped])
+
+  const slotVisualStyle = useCallback(
+    (slotIdx: 0 | 1) => {
+      const delta =
+        !liveReady || (lanPreviewUrl && useLanDirect)
+          ? 0
+          : (((rotation - (slotRots[slotIdx] ?? rotation)) % 360) + 360) % 360
+      if (delta === 0) return styles.liveImg
+      if ((delta === 90 || delta === 270) && vpSize.width > 0 && vpSize.height > 0) {
+        return {
+          position: 'absolute' as const,
+          width: vpSize.height,
+          height: vpSize.width,
+          left: (vpSize.width - vpSize.height) / 2,
+          top: (vpSize.height - vpSize.width) / 2,
+          transform: [{ rotate: `${delta}deg` }],
+        }
+      }
+      return [styles.liveImg, { transform: [{ rotate: `${delta}deg` }] }]
+    },
+    [liveReady, lanPreviewUrl, useLanDirect, rotation, slotRots, vpSize.width, vpSize.height]
+  )
 
   const handleViewportLayout = useCallback((e: LayoutChangeEvent) => {
     const { width, height } = e.nativeEvent.layout
@@ -413,6 +469,22 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
               <Text style={styles.miniChipText}>⚡ 试直连</Text>
             </Pressable>
           )}
+          {!paused && (
+            <Pressable
+              onPress={() => stepRotation(90)}
+              style={({ pressed }) => [
+                styles.rotateHeaderBtn,
+                rotation !== 0 && styles.rotateHeaderBtnActive,
+                pressed && styles.pressed,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel="旋转画面90度"
+            >
+              <Text style={styles.rotateHeaderText}>
+                🔄 旋转{rotation !== 0 ? ` ${rotation}°` : ''}
+              </Text>
+            </Pressable>
+          )}
           {activeSource && onOpenLightbox && (
             <Pressable
               onPress={() =>
@@ -439,12 +511,16 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
       <Pressable
         onLayout={handleViewportLayout}
         onPress={handleTapViewport}
-        style={[styles.viewport, compact && styles.viewportCompact]}
+        style={[
+          styles.viewport,
+          !compact && vpSize.width >= 560 && styles.viewportTablet,
+          compact && styles.viewportCompact,
+        ]}
       >
         {slot0Source && (
           <Image
             source={slot0Source}
-            style={[styles.liveImg, frontSlot === 0 ? styles.slotFront : styles.slotBack]}
+            style={[slotVisualStyle(0), frontSlot === 0 ? styles.slotFront : styles.slotBack]}
             resizeMode="contain"
             fadeDuration={0}
             onLoad={(e) => {
@@ -473,7 +549,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
         {slot1Source && (
           <Image
             source={slot1Source}
-            style={[styles.liveImg, frontSlot === 1 ? styles.slotFront : styles.slotBack]}
+            style={[slotVisualStyle(1), frontSlot === 1 ? styles.slotFront : styles.slotBack]}
             resizeMode="contain"
             fadeDuration={0}
             onLoad={(e) => {
@@ -578,13 +654,24 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
             )
           })}
           <Pressable
-            onPress={() => {
-              const next = (((rotation + 90) % 360) as 0 | 90 | 180 | 270)
-              onUpdateCameraSettings({ rotation: next }, false)
-            }}
-            style={styles.miniChip}
+            onPress={() => stepRotation(270)}
+            style={({ pressed }) => [styles.miniChip, pressed && styles.pressed]}
+            accessibilityRole="button"
+            accessibilityLabel="向左旋转画面90度"
           >
-            <Text style={styles.miniChipText}>🔄 {rotation}°</Text>
+            <Text style={styles.miniChipText}>↺ 左转</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => stepRotation(90)}
+            style={({ pressed }) => [
+              styles.miniChip,
+              rotation !== 0 && styles.rotateChipActive,
+              pressed && styles.pressed,
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel="向右旋转画面90度"
+          >
+            <Text style={styles.miniChipText}>↻ 右转 {rotation}°</Text>
           </Pressable>
           <Pressable
             onPress={() => onUpdateCameraSettings({ exposure: nextDeskExposure(exposure) }, false)}
@@ -684,7 +771,20 @@ const styles = StyleSheet.create({
   liveDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#f59e0b' },
   liveDotOn: { backgroundColor: '#34d399' },
   liveBadgeText: { color: '#d7f4e5', fontSize: 12, fontWeight: '700' },
-  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  headerActions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
+  rotateHeaderBtn: {
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#367563',
+    backgroundColor: '#14382f',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  rotateHeaderBtnActive: {
+    borderColor: '#6ee7b7',
+    backgroundColor: '#1b4d3f',
+  },
+  rotateHeaderText: { color: '#daf1ce', fontSize: 11, fontWeight: '700' },
   hideBtn: {
     borderRadius: 10,
     borderWidth: 1,
@@ -705,6 +805,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
   },
+  viewportTablet: { height: 270 },
   viewportCompact: { height: 185 },
   liveImg: {
     ...StyleSheet.absoluteFillObject,
@@ -763,6 +864,10 @@ const styles = StyleSheet.create({
     backgroundColor: '#112a24',
     paddingHorizontal: 9,
     paddingVertical: 5,
+  },
+  rotateChipActive: {
+    borderColor: '#6ee7b7',
+    backgroundColor: '#174237',
   },
   miniChipText: { color: '#d0e6dc', fontSize: 11, fontWeight: '600' },
   captureBtn: {
