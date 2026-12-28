@@ -950,6 +950,51 @@ class DeskSessionStore:
                 return "unchanged"
             return "translate"
 
+    def probe_check_motion(
+        self,
+        session_id: str,
+        owner_user_id: int,
+        fp: list[int] | None,
+        *,
+        force: bool = False,
+    ) -> str | None:
+        """写完自动检局部笔迹门控：2ms 判定落笔移动('writing')、未添新笔迹('unchanged')还是停笔可核对('check')."""
+        from desk_models import fingerprint_local_diff
+
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended or s.paused:
+                return None
+            ts = dict(s.translate_state or {})
+            if force:
+                if fp:
+                    ts["check_probe_fp"] = fp
+                    ts["check_probe_at"] = now_ts
+                    s.translate_state = ts
+                    self._save(conn, s)
+                return "check"
+            if not fp:
+                return "unchanged"
+
+            prev_probe = ts.get("check_probe_fp")
+            last_fp = ts.get("check_last_fp")
+            if isinstance(prev_probe, list) and fingerprint_local_diff(fp, prev_probe) > 9.5:
+                ts["check_probe_fp"] = fp
+                ts["check_probe_at"] = now_ts
+                s.translate_state = ts
+                self._save(conn, s)
+                return "writing"
+
+            ts["check_probe_fp"] = fp
+            ts["check_probe_at"] = now_ts
+            s.translate_state = ts
+            self._save(conn, s)
+
+            if isinstance(last_fp, list) and fingerprint_local_diff(fp, last_fp) <= 13.0:
+                return "unchanged"
+            return "check"
+
     def save_translation_snapshot(
         self,
         session_id: str,
@@ -957,8 +1002,10 @@ class DeskSessionStore:
         fp: list[int] | None,
         result: dict[str, Any],
         frame_bytes: bytes | None = None,
+        *,
+        check_fp: list[int] | None = None,
     ) -> bool:
-        """纯内存记录最近一次实时翻译结果与页面指纹，供自动翻页去重与追问上下文使用（暂停/结束即清）."""
+        """纯内存记录最近一次实时翻译/核对结果与页面指纹，供自动翻页/写完自动检去重与追问上下文使用（暂停/结束即清）."""
         now_ts = _now()
         with self._tx(write=True) as conn:
             s = self._load(conn, session_id)
@@ -968,6 +1015,9 @@ class DeskSessionStore:
             if fp:
                 ts["last_fp"] = fp
                 ts["probe_fp"] = fp
+            if check_fp:
+                ts["check_last_fp"] = check_fp
+                ts["check_probe_fp"] = check_fp
             ts["last_result"] = result
             ts["updated_at"] = now_ts
             s.translate_state = ts

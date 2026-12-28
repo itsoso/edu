@@ -23,7 +23,7 @@ import MathText from './MathText'
 export type MobileTranslateCropRequest = {
   id: number
   kind?: 'translate' | 'check'
-  box: NormalizedBox
+  box?: NormalizedBox | null
 }
 
 type Props = {
@@ -97,6 +97,8 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   const [mode, setMode] = useState<DeskTranslateMode>('auto')
   const [bilingual, setBilingual] = useState(true)
   const [autoFollow, setAutoFollow] = useState(false)
+  const [autoCheck, setAutoCheck] = useState(false)
+  const [ttsAuto, setTtsAuto] = useState(false)
   const [autoHint, setAutoHint] = useState('')
   const [loading, setLoading] = useState(false)
   const [hdWaiting, setHdWaiting] = useState(false)
@@ -104,6 +106,8 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   const [result, setResult] = useState<DeskTranslationResult | null>(null)
   const [checkResult, setCheckResult] = useState<DeskCheckWorkResult | null>(null)
   const [revealedExp, setRevealedExp] = useState<Record<number, boolean>>({})
+  const [savedMistakes, setSavedMistakes] = useState<Record<number, number>>({})
+  const [savingMistakeMap, setSavingMistakeMap] = useState<Record<number, boolean>>({})
   const [checkNote, setCheckNote] = useState('')
   const [latencyMs, setLatencyMs] = useState<number | null>(null)
   const [wasCropped, setWasCropped] = useState(false)
@@ -113,6 +117,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   const [askInput, setAskInput] = useState('')
   const [askLoading, setAskLoading] = useState(false)
   const [qaList, setQaList] = useState<Array<{ q: string; a: string; quote?: string }>>([])
+  const [dictatingFor, setDictatingFor] = useState<'check' | 'ask' | null>(null)
 
   const inFlightRef = useRef(false)
   const reqGenRef = useRef(0)
@@ -122,28 +127,88 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   const hdTargetRevRef = useRef<number | null>(null)
   const hdActionRef = useRef<'translate' | 'check'>('translate')
   const hdTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const dictatingForRef = useRef<'check' | 'ask' | null>(null)
+  const dictationTokenRef = useRef(0)
+  const savingMistakeRef = useRef<Record<number, boolean>>({})
+  const ttsAutoRef = useRef(ttsAuto)
+  ttsAutoRef.current = ttsAuto
   const checkNoteRef = useRef(checkNote)
   checkNoteRef.current = checkNote
   const modeRef = useRef<DeskTranslateMode>(mode)
   modeRef.current = mode
+  const runCheckWorkRef = useRef<(opts?: { note?: string }) => Promise<void>>(async () => {})
+  const handleAskRef = useRef<(q: string) => Promise<void>>(async () => {})
+
+  const releaseDictation = useCallback(() => {
+    dictationTokenRef.current += 1
+    if (deskVoiceNative.getDictationOwner() === 'translate_panel') {
+      deskVoiceNative.stopListening()
+      deskVoiceNative.setDictationOwner(null)
+    }
+    dictatingForRef.current = null
+    if (mountedRef.current) setDictatingFor(null)
+  }, [])
 
   useEffect(() => {
     mountedRef.current = true
     const sub = AppState.addEventListener('change', (next) => {
       appActiveRef.current = next !== 'background'
+      if (next === 'background') releaseDictation()
     })
     return () => {
       mountedRef.current = false
       reqGenRef.current += 1
+      releaseDictation()
       sub.remove()
       if (hdTimeoutRef.current) clearTimeout(hdTimeoutRef.current)
     }
+  }, [releaseDictation])
+
+  useEffect(() => {
+    if (paused) releaseDictation()
+  }, [paused, releaseDictation])
+
+  useEffect(() => {
+    if (!deskVoiceNative.isSupported) return
+    const unsub = deskVoiceNative.subscribe((ev) => {
+      if (deskVoiceNative.getDictationOwner() !== 'translate_panel') return
+      const target = dictatingForRef.current
+      if (!target) return
+      if (ev.type === 'partial') {
+        if (target === 'check') setCheckNote(ev.text)
+        else setAskInput(ev.text)
+      } else if (ev.type === 'final') {
+        const spoken = String(ev.text || '').trim()
+        deskVoiceNative.setDictationOwner(null)
+        dictatingForRef.current = null
+        setDictatingFor(null)
+        if (!spoken) return
+        if (target === 'check') {
+          setCheckNote(spoken)
+          void runCheckWorkRef.current({ note: spoken })
+        } else {
+          setAskInput(spoken)
+          void handleAskRef.current(spoken)
+        }
+      } else if (ev.type === 'listening_stop') {
+        deskVoiceNative.setDictationOwner(null)
+        dictatingForRef.current = null
+        setDictatingFor(null)
+      } else if (ev.type === 'error') {
+        deskVoiceNative.setDictationOwner(null)
+        dictatingForRef.current = null
+        setDictatingFor(null)
+        if (ev.message) setError(ev.message)
+      }
+    })
+    return unsub
   }, [])
 
   useEffect(() => {
     reqGenRef.current += 1
     inFlightRef.current = false
     hdTargetRevRef.current = null
+    releaseDictation()
     if (hdTimeoutRef.current) {
       clearTimeout(hdTimeoutRef.current)
       hdTimeoutRef.current = null
@@ -153,9 +218,12 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
     setResult(null)
     setCheckResult(null)
     setRevealedExp({})
+    setSavedMistakes({})
+    savingMistakeRef.current = {}
+    setSavingMistakeMap({})
     setQaList([])
     setError(null)
-  }, [sessionId])
+  }, [sessionId, releaseDictation])
 
   const runTranslate = useCallback(
     async (opts?: {
@@ -209,6 +277,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
           setResult(res.translation)
           setCheckResult(null)
           setRevealedExp({})
+          setSavedMistakes({})
           setLatencyMs(res.latency_ms ?? null)
           setWasCropped(Boolean(res.cropped || opts?.cropRegion))
           setQaList([])
@@ -241,17 +310,31 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
     [sessionId, lanPreviewUrl]
   )
 
+  const speakCheckSummary = useCallback((chk: DeskCheckWorkResult) => {
+    if (!ttsAutoRef.current || !deskVoiceNative.isSupported) return
+    const first = chk.items[0]
+    const line = first
+      ? `${first.question_ref}，${first.feedback || chk.overall_summary}${first.verdict !== 'correct' && first.hint ? `。提示：${first.hint}` : ''}`
+      : chk.overall_summary
+    if (line) deskVoiceNative.speak(line, { rate: 0.48, volume: 0.88 })
+  }, [])
+
   const runCheckWork = useCallback(
     async (opts?: {
       cropRegion?: NormalizedBox | null
       source?: 'live' | 'preview' | 'clean' | 'draft'
       imageB64?: string
       note?: string
+      auto?: boolean
     }) => {
+      const isAuto = Boolean(opts?.auto)
+      if (isAuto && inFlightRef.current) return
       const gen = ++reqGenRef.current
       inFlightRef.current = true
-      setLoading(true)
-      setError(null)
+      if (!isAuto) {
+        setLoading(true)
+        setError(null)
+      }
       try {
         let imgB64 = opts?.imageB64
         if (!imgB64 && opts?.source !== 'preview' && lanPreviewUrl) {
@@ -259,12 +342,13 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
         }
         if (!mountedRef.current || gen !== reqGenRef.current) return
 
-        const note = (opts?.note ?? checkNoteRef.current).trim()
+        const note = isAuto ? '' : (opts?.note ?? checkNoteRef.current).trim()
         const res = sessionId
           ? await api.checkDeskWork(sessionId, {
               source: opts?.source ?? 'live',
               cropRegion: opts?.cropRegion ?? null,
               studentNote: note || undefined,
+              auto: isAuto,
               imageB64: imgB64,
             })
           : await api.checkDeskWorkStandalone({
@@ -274,40 +358,58 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
             })
 
         if (!mountedRef.current || gen !== reqGenRef.current) return
+        if (res.status === 'writing') {
+          setAutoHint('落笔书写中，停笔自动核对…')
+          return
+        }
+        if (res.status === 'unchanged') {
+          setAutoHint('监听新笔迹中（写完停笔后自动校验）')
+          return
+        }
         if (res.ok && res.check) {
           setCheckResult(res.check)
           setRevealedExp({})
+          setSavedMistakes({})
           setLatencyMs(res.latency_ms ?? null)
           setWasCropped(Boolean(res.cropped || opts?.cropRegion))
           setQaList([])
           setError(null)
+          if (isAuto) {
+            setAutoHint(`已自动核对新笔迹 · ${new Date().toLocaleTimeString()}`)
+          }
+          speakCheckSummary(res.check)
         }
       } catch (e: any) {
         if (!mountedRef.current || gen !== reqGenRef.current) return
         const msg = String(e?.message || '')
-        setError(
-          msg === 'no_frame_available'
-            ? '暂无摄像头实时帧，请先展开实时画面或点「🔍 高清核对」'
-            : msg || '校验作答失败，请稍后重试'
-        )
+        if (!isAuto) {
+          setError(
+            msg === 'no_frame_available'
+              ? '暂无摄像头实时帧，请先展开实时画面或点「🔍 高清核对」'
+              : msg || '校验作答失败，请稍后重试'
+          )
+        } else {
+          setAutoHint('写完自动检网络波动，稍后重试…')
+        }
       } finally {
         if (gen === reqGenRef.current) {
           inFlightRef.current = false
-          if (mountedRef.current) setLoading(false)
+          if (!isAuto && mountedRef.current) setLoading(false)
         }
       }
     },
-    [sessionId, lanPreviewUrl]
+    [sessionId, lanPreviewUrl, speakCheckSummary]
   )
+  runCheckWorkRef.current = runCheckWork
 
-  // 响应点击实时画面「📖 翻译框中这段」或「✅ 校验框中这题」
+  // 响应点击实时画面「✅ 核对作答 / 校验框中这题」或「📖 翻译框中这段」
   useEffect(() => {
     if (!pendingCropRequest || pendingCropRequest.id === lastCropIdRef.current) return
     lastCropIdRef.current = pendingCropRequest.id
     if (pendingCropRequest.kind === 'check') {
-      void runCheckWork({ cropRegion: pendingCropRequest.box })
+      void runCheckWork({ cropRegion: pendingCropRequest.box ?? null })
     } else {
-      void runTranslate({ cropRegion: pendingCropRequest.box, auto: false })
+      void runTranslate({ cropRegion: pendingCropRequest.box ?? null, auto: false })
     }
   }, [pendingCropRequest, runTranslate, runCheckWork])
 
@@ -332,7 +434,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   // 🔄 翻页自动实时翻译（每 2.4s 探测，后台静默暂停，未翻页/移动中零模型开销）
   useEffect(() => {
     if (!autoFollow || !sessionId || !cameraConnected || paused) {
-      if (!autoFollow) setAutoHint('')
+      if (!autoFollow && !autoCheck) setAutoHint('')
       return
     }
     setAutoHint('已开启翻页自动译 · 翻页静止后自动刷新')
@@ -341,7 +443,21 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
       void runTranslate({ auto: true })
     }, 2400)
     return () => clearInterval(id)
-  }, [autoFollow, sessionId, cameraConnected, paused, runTranslate])
+  }, [autoFollow, autoCheck, sessionId, cameraConnected, paused, runTranslate])
+
+  // ⚡ 写完自动检（局部笔迹变化+停笔自动核对，后台/落笔中零模型开销）
+  useEffect(() => {
+    if (!autoCheck || !sessionId || !cameraConnected || paused) {
+      if (!autoFollow && !autoCheck) setAutoHint('')
+      return
+    }
+    setAutoHint('已开启写完自动检 · 写下答案停笔后自动核对')
+    const id = setInterval(() => {
+      if (!appActiveRef.current || inFlightRef.current) return
+      void runCheckWork({ auto: true })
+    }, 2600)
+    return () => clearInterval(id)
+  }, [autoCheck, autoFollow, sessionId, cameraConnected, paused, runCheckWork])
 
   const handleHdCapture = async (action: 'translate' | 'check') => {
     if (!sessionId || !onRequestHdPreview || loading || hdWaiting) return
@@ -419,12 +535,88 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
       if (!mountedRef.current || askGen !== reqGenRef.current) return
       setQaList((prev) => [...prev, { q, a: res.answer, quote: res.highlight_quote }])
       setAskInput('')
+      if (ttsAutoRef.current && deskVoiceNative.isSupported && res.answer) {
+        deskVoiceNative.speak(res.answer, { rate: 0.48, volume: 0.88 })
+      }
     } catch (e: any) {
       if (mountedRef.current && askGen === reqGenRef.current) {
         setError(e?.message || '追问失败，请重试')
       }
     } finally {
       if (mountedRef.current) setAskLoading(false)
+    }
+  }
+  handleAskRef.current = handleAsk
+
+  const handleToggleDictation = async (target: 'check' | 'ask') => {
+    if (!deskVoiceNative.isSupported) return
+    if (dictatingFor) {
+      releaseDictation()
+      return
+    }
+    setError(null)
+    const token = ++dictationTokenRef.current
+    try {
+      deskVoiceNative.stopSpeaking()
+      deskVoiceNative.stopListening()
+      deskVoiceNative.setDictationOwner('translate_panel')
+      dictatingForRef.current = target
+      setDictatingFor(target)
+      await deskVoiceNative.startListening({
+        mode: 'oneshot',
+        silenceTimeoutMs: 1400,
+        maxDurationMs: 10000,
+        onDeviceOnly: false,
+      })
+      if (token !== dictationTokenRef.current || !mountedRef.current) {
+        deskVoiceNative.stopListening()
+        if (deskVoiceNative.getDictationOwner() === 'translate_panel') {
+          deskVoiceNative.setDictationOwner(null)
+        }
+      }
+    } catch {
+      if (token === dictationTokenRef.current) {
+        releaseDictation()
+        if (mountedRef.current) setError('麦克风启动失败，请在系统设置开启语音与麦克风权限')
+      }
+    }
+  }
+
+  const handleSaveMistake = async (idx: number) => {
+    if (!checkResult || savingMistakeRef.current[idx] || savedMistakes[idx]) return
+    const item = checkResult.items[idx]
+    if (!item) return
+    const saveGen = reqGenRef.current
+    savingMistakeRef.current[idx] = true
+    setSavingMistakeMap((prev) => ({ ...prev, [idx]: true }))
+    setError(null)
+    try {
+      const res = await api.saveDeskCheckMistake(sessionId, {
+        subject: checkResult.subject || '综合',
+        question_ref: item.question_ref,
+        question_summary: item.question_summary,
+        detected_answer: item.detected_answer,
+        feedback: item.feedback,
+        hint: item.hint,
+        correct_explanation: item.correct_explanation,
+        include_image: true,
+      })
+      if (mountedRef.current && saveGen === reqGenRef.current && res?.ok) {
+        setSavedMistakes((prev) => ({ ...prev, [idx]: res.mistake_id }))
+      }
+    } catch (e: any) {
+      if (mountedRef.current && saveGen === reqGenRef.current) {
+        setError(e?.message || '收入错题本失败，请稍后重试')
+      }
+    } finally {
+      delete savingMistakeRef.current[idx]
+      if (mountedRef.current) {
+        setSavingMistakeMap((prev) => {
+          const next = { ...prev }
+          delete next[idx]
+          return next
+        })
+      }
     }
   }
 
@@ -469,6 +661,21 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
         <Pressable onPress={() => setBilingual((v) => !v)} style={styles.chip}>
           <Text style={styles.chipText}>{bilingual ? '中英对照' : '纯中文'}</Text>
         </Pressable>
+        {deskVoiceNative.isSupported && (
+          <Pressable
+            onPress={() =>
+              setTtsAuto((v) => {
+                if (v) deskVoiceNative.stopSpeaking()
+                return !v
+              })
+            }
+            style={[styles.chip, ttsAuto && styles.autoOnChip]}
+          >
+            <Text style={[styles.chipText, ttsAuto && styles.autoOnText]}>
+              {ttsAuto ? '🔊 播报 · 开' : '🔇 播报'}
+            </Text>
+          </Pressable>
+        )}
       </View>
 
       {/* 动作条 */}
@@ -493,11 +700,30 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
             </Pressable>
             <Pressable
               disabled={paused}
-              onPress={() => setAutoFollow((v) => !v)}
+              onPress={() =>
+                setAutoFollow((v) => {
+                  if (!v) setAutoCheck(false)
+                  return !v
+                })
+              }
               style={[styles.chip, autoFollow && styles.autoOnChip]}
             >
               <Text style={[styles.chipText, autoFollow && styles.autoOnText]}>
                 {autoFollow ? '🔄 翻页自动译 · 开' : '🔄 翻页自动译'}
+              </Text>
+            </Pressable>
+            <Pressable
+              disabled={paused}
+              onPress={() =>
+                setAutoCheck((v) => {
+                  if (!v) setAutoFollow(false)
+                  return !v
+                })
+              }
+              style={[styles.chip, autoCheck && styles.autoOnChip]}
+            >
+              <Text style={[styles.chipText, autoCheck && styles.autoOnText]}>
+                {autoCheck ? '⚡ 写完自动检 · 开' : '⚡ 写完自动检'}
               </Text>
             </Pressable>
             {onRequestHdPreview && (
@@ -552,6 +778,21 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
             returnKeyType="send"
             onSubmitEditing={() => void runCheckWork()}
           />
+          {deskVoiceNative.isSupported && (
+            <Pressable
+              disabled={loading || hdWaiting || paused}
+              onPress={() => void handleToggleDictation('check')}
+              style={[
+                styles.chip,
+                dictatingFor === 'check' && styles.autoOnChip,
+                (loading || hdWaiting || paused) && { opacity: 0.45 },
+              ]}
+            >
+              <Text style={[styles.chipText, dictatingFor === 'check' && styles.autoOnText]}>
+                {dictatingFor === 'check' ? '🎙️ 听中' : '🎙️ 说作答'}
+              </Text>
+            </Pressable>
+          )}
           <Pressable
             disabled={loading || hdWaiting || paused}
             onPress={() => void runCheckWork()}
@@ -562,7 +803,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
         </View>
       )}
 
-      {autoFollow && !!autoHint && (
+      {(autoFollow || autoCheck) && !!autoHint && (
         <Text style={styles.autoHintText}>● {autoHint}</Text>
       )}
 
@@ -654,23 +895,59 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                     <MathText text={`💡 自查线索：${item.hint}`} style={styles.keyZh} />
                   </View>
                 )}
-                {!!item.correct_explanation && (
-                  <View style={{ gap: 6 }}>
+                <View style={styles.chipRow}>
+                  {!!item.correct_explanation && (
                     <Pressable
                       onPress={() =>
                         setRevealedExp((prev) => ({ ...prev, [idx]: !prev[idx] }))
                       }
-                      style={[styles.chip, { alignSelf: 'flex-start' }]}
+                      style={styles.chip}
                     >
                       <Text style={styles.chipText}>
                         {expOpen ? '收起核对解析' : '👀 展开核对答案与解析'}
                       </Text>
                     </Pressable>
-                    {expOpen && (
-                      <View style={styles.summaryBox}>
-                        <MathText text={item.correct_explanation} style={styles.summaryText} />
-                      </View>
-                    )}
+                  )}
+                  {deskVoiceNative.isSupported && !!(item.feedback || item.hint) && (
+                    <Pressable
+                      onPress={() =>
+                        deskVoiceNative.speak(
+                          `${item.question_ref}，${item.feedback}${item.hint ? `。提示：${item.hint}` : ''}`,
+                          { rate: 0.48, volume: 0.88 }
+                        )
+                      }
+                      style={styles.chip}
+                    >
+                      <Text style={styles.chipText}>🔊 播报</Text>
+                    </Pressable>
+                  )}
+                  {(item.verdict === 'incorrect' || item.verdict === 'partial') && (
+                    <Pressable
+                      disabled={Boolean(savingMistakeMap[idx]) || Boolean(savedMistakes[idx])}
+                      onPress={() => void handleSaveMistake(idx)}
+                      style={[
+                        styles.chip,
+                        savedMistakes[idx] ? styles.autoOnChip : undefined,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.chipText,
+                          savedMistakes[idx] ? styles.autoOnText : { color: '#fde68a' },
+                        ]}
+                      >
+                        {savedMistakes[idx]
+                          ? `✓ 已收错题本 #${savedMistakes[idx]}`
+                          : savingMistakeMap[idx]
+                            ? '保存中…'
+                            : '📌 收进错题本'}
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+                {!!item.correct_explanation && expOpen && (
+                  <View style={styles.summaryBox}>
+                    <MathText text={item.correct_explanation} style={styles.summaryText} />
                   </View>
                 )}
               </View>
@@ -695,6 +972,17 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                   returnKeyType="send"
                   onSubmitEditing={() => void handleAsk(askInput)}
                 />
+                {deskVoiceNative.isSupported && (
+                  <Pressable
+                    disabled={askLoading}
+                    onPress={() => void handleToggleDictation('ask')}
+                    style={[styles.chip, dictatingFor === 'ask' && styles.autoOnChip]}
+                  >
+                    <Text style={[styles.chipText, dictatingFor === 'ask' && styles.autoOnText]}>
+                      {dictatingFor === 'ask' ? '🎙️ 听中' : '🎙️'}
+                    </Text>
+                  </Pressable>
+                )}
                 <Pressable
                   disabled={askLoading || !askInput.trim()}
                   onPress={() => void handleAsk(askInput)}
@@ -823,6 +1111,17 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                 returnKeyType="send"
                 onSubmitEditing={() => void handleAsk(askInput)}
               />
+              {deskVoiceNative.isSupported && (
+                <Pressable
+                  disabled={askLoading}
+                  onPress={() => void handleToggleDictation('ask')}
+                  style={[styles.chip, dictatingFor === 'ask' && styles.autoOnChip]}
+                >
+                  <Text style={[styles.chipText, dictatingFor === 'ask' && styles.autoOnText]}>
+                    {dictatingFor === 'ask' ? '🎙️ 听中' : '🎙️'}
+                  </Text>
+                </Pressable>
+              )}
               <Pressable
                 disabled={askLoading || !askInput.trim()}
                 onPress={() => void handleAsk(askInput)}

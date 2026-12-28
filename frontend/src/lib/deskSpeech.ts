@@ -226,3 +226,111 @@ export function speakEnglishText(raw: string): void {
     /* ignore */
   }
 }
+
+type BrowserSpeechRecognitionCtor = new () => {
+  lang: string
+  continuous: boolean
+  interimResults: boolean
+  maxAlternatives: number
+  onresult: ((ev: any) => void) | null
+  onerror: ((ev: any) => void) | null
+  onend: (() => void) | null
+  start: () => void
+  stop: () => void
+  abort?: () => void
+}
+
+function getSpeechRecognitionCtor(): BrowserSpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null
+  const w = window as any
+  return (w.SpeechRecognition || w.webkitSpeechRecognition || null) as BrowserSpeechRecognitionCtor | null
+}
+
+export function isWebDictationSupported(): boolean {
+  return Boolean(getSpeechRecognitionCtor())
+}
+
+/**
+ * 浏览器端单次语音听写（Web Speech API，支持说“第一题我写了B”或口头追问，降级无报错）.
+ */
+export function startWebDictation(opts: {
+  lang?: string
+  onInterim?: (text: string) => void
+  onFinal: (text: string) => void
+  onError?: (msg: string) => void
+  onEnd?: () => void
+}): { stop: () => void; cancel: () => void } | null {
+  const Ctor = getSpeechRecognitionCtor()
+  if (!Ctor) return null
+  try {
+    stopDeskSpeech()
+    const rec = new Ctor()
+    rec.lang = opts.lang || 'zh-CN'
+    rec.continuous = false
+    rec.interimResults = true
+    rec.maxAlternatives = 1
+    let settled = false
+    let latestText = ''
+
+    rec.onresult = (ev: any) => {
+      let interim = ''
+      let finalStr = ''
+      const results = ev?.results
+      if (results) {
+        for (let i = ev.resultIndex || 0; i < results.length; i++) {
+          const item = results[i]
+          const txt = String(item?.[0]?.transcript || '')
+          if (item?.isFinal) finalStr += txt
+          else interim += txt
+        }
+      }
+      const combined = (finalStr || interim).trim()
+      if (combined) latestText = combined
+      if (interim && opts.onInterim) opts.onInterim(combined)
+      if (finalStr.trim() && !settled) {
+        settled = true
+        opts.onFinal(finalStr.trim())
+      }
+    }
+    rec.onerror = (ev: any) => {
+      if (settled) return
+      const code = String(ev?.error || '')
+      if (code === 'no-speech') {
+        opts.onError?.('没有听到声音，请靠近麦克风再试')
+      } else if (code === 'not-allowed' || code === 'service-not-allowed') {
+        opts.onError?.('麦克风权限未开启，请在浏览器地址栏允许麦克风')
+      } else if (code !== 'aborted') {
+        opts.onError?.('语音识别暂不可用，请直接输入')
+      }
+    }
+    rec.onend = () => {
+      if (!settled && latestText) {
+        settled = true
+        opts.onFinal(latestText)
+      }
+      opts.onEnd?.()
+    }
+    rec.start()
+    return {
+      stop: () => {
+        try {
+          rec.stop()
+        } catch {
+          /* ignore */
+        }
+      },
+      cancel: () => {
+        settled = true
+        latestText = ''
+        try {
+          if (rec.abort) rec.abort()
+          else rec.stop()
+        } catch {
+          /* ignore */
+        }
+      },
+    }
+  } catch {
+    return null
+  }
+}

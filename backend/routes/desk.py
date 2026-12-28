@@ -1159,12 +1159,13 @@ def ask_desk_translation_standalone():
     )
 
 
-def _parse_check_work_params() -> tuple[dict[str, float] | None, str, str]:
+def _parse_check_work_params() -> tuple[dict[str, float] | None, str, str, bool]:
     if request.is_json:
         body = json_body()
         crop_raw = body.get("crop_region")
         student_note = str(body.get("student_note") or "").strip()[:300]
         source = str(body.get("source") or "live").strip().lower()
+        auto_mode = bool(body.get("auto", False))
     else:
         crop_str = request.form.get("crop_region") or request.args.get("crop_region") or ""
         crop_raw = None
@@ -1175,15 +1176,17 @@ def _parse_check_work_params() -> tuple[dict[str, float] | None, str, str]:
                 crop_raw = None
         student_note = str(request.form.get("student_note") or "").strip()[:300]
         source = str(request.form.get("source") or request.args.get("source") or "live").strip().lower()
+        auto_raw = str(request.form.get("auto") or request.args.get("auto") or "").strip().lower()
+        auto_mode = auto_raw in ("1", "true", "yes")
     if source not in ("live", "preview", "clean", "draft"):
         source = "live"
-    return desk_store._sanitize_crop_region(crop_raw), student_note, source
+    return desk_store._sanitize_crop_region(crop_raw), student_note, source, auto_mode
 
 
 @bp.post("/api/desk/sessions/<session_id>/check-work")
 @student_only
 def check_desk_work(session_id: str):
-    """桌面实时作业核对（全科支持，免开题即可一键校验手写选项如 B / 填空 / 推导步骤，并支持折叠解析）."""
+    """桌面实时作业核对（全科支持，免开题即可一键校验手写选项如 B / 填空 / 推导步骤，并支持写完自动检与折叠解析）."""
     s = desk_store.get_session_for_student(session_id, g.owner_id)
     if not s or s.ended:
         return jsonify({"error": "session_not_found"}), 404
@@ -1194,7 +1197,7 @@ def check_desk_work(session_id: str):
     if not vision.configured():
         return jsonify({"error": "desk_vision_not_configured"}), 503
 
-    crop_region, student_note, source = _parse_check_work_params()
+    crop_region, student_note, source, auto_mode = _parse_check_work_params()
     started = time.monotonic()
 
     raw = _read_uploaded_image_bytes(max_bytes=MAX_FRAME_BYTES)
@@ -1224,6 +1227,19 @@ def check_desk_work(session_id: str):
             target_bytes = cut
             cropped = True
 
+    fp = compute_frame_fingerprint(target_bytes)
+    gate = desk_store.probe_check_motion(session_id, g.owner_id, fp, force=(not auto_mode))
+    if gate is None:
+        return jsonify({"error": "session_paused"}), 409
+    if auto_mode and gate in ("writing", "unchanged"):
+        return jsonify(
+            {
+                "ok": True,
+                "status": gate,
+                "latency_ms": int((time.monotonic() - started) * 1000),
+            }
+        )
+
     try:
         check_res = vision.check_homework_image(
             target_bytes,
@@ -1233,7 +1249,7 @@ def check_desk_work(session_id: str):
     except LLMError as e:
         return jsonify({"error": str(e) or "check_work_failed"}), 502
 
-    # 同步保存一份紧凑上下文，方便学生紧接着在下方「💬 追问本页」继续提问
+    # 同步保存一份紧凑上下文与核对基线指纹，方便紧接着「💬 追问本页」或「⚡ 写完自动检」去重
     compact_ctx = {
         "title": f"作业核对 · {check_res.get('subject') or '综合'}",
         "summary": check_res.get("overall_summary") or "",
@@ -1246,15 +1262,109 @@ def check_desk_work(session_id: str):
         ],
         "key_sentence": None,
     }
-    desk_store.save_translation_snapshot(session_id, g.owner_id, None, compact_ctx, target_bytes)
+    desk_store.save_translation_snapshot(
+        session_id,
+        g.owner_id,
+        None,
+        compact_ctx,
+        target_bytes,
+        check_fp=fp,
+    )
     return jsonify(
         {
             "ok": True,
+            "status": "ok",
             "cropped": cropped,
             "latency_ms": int((time.monotonic() - started) * 1000),
             "check": check_res,
         }
     )
+
+
+def _insert_check_work_mistake(
+    owner_user_id: int,
+    payload: dict[str, Any],
+    frame_bytes: bytes | None,
+):
+    raw_subject = str(payload.get("subject") or "综合").strip()[:16]
+    subject = raw_subject if raw_subject in ("数学", "科学", "英语", "语文", "社会", "物理", "化学", "生物", "综合") else "综合"
+    q_ref = str(payload.get("question_ref") or "").strip()[:32]
+    q_summary = str(payload.get("question_summary") or "").strip()[:2000]
+    detected_answer = str(payload.get("detected_answer") or "").strip()[:600]
+    feedback = str(payload.get("feedback") or "").strip()[:1200]
+    hint = str(payload.get("hint") or "").strip()[:600]
+    explanation = str(payload.get("correct_explanation") or "").strip()[:2400]
+    include_image = bool(payload.get("include_image", True))
+
+    if not q_summary and not feedback:
+        return None, "mistake_content_required"
+
+    question_text = f"{q_ref}：{q_summary}".strip("：") if q_ref else q_summary
+    if not question_text:
+        question_text = feedback[:120]
+    wrong_answer = detected_answer or "（实时核对发现作答有误）"
+    reason = feedback[:120] if feedback else "作业核对有误 · 待复盘"
+    steps_parts = []
+    if feedback:
+        steps_parts.append(f"**核对反馈**：{feedback}")
+    if hint:
+        steps_parts.append(f"**自查线索**：{hint}")
+    if explanation:
+        steps_parts.append(f"**解析**：{explanation}")
+    solution_steps = "\n\n".join(steps_parts)[:4000]
+
+    saved_image_path = _save_mistake_clean_image(frame_bytes) if (include_image and frame_bytes) else None
+    today_str = dt.date.today().isoformat()
+    with db() as conn:
+        cur = conn.execute(
+            """INSERT INTO mistakes
+               (owner_user_id, subject, exam_name, question_text, wrong_answer,
+                correct_answer, reason, knowledge_point, solution_steps, image_path)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                owner_user_id,
+                subject,
+                f"桌面实时核对 · {today_str}",
+                question_text[:4000],
+                wrong_answer[:1000],
+                explanation[:500] if explanation else "",
+                reason[:500],
+                q_ref or f"{subject}实时核对",
+                solution_steps,
+                saved_image_path,
+            ),
+        )
+        mistake_id = int(cur.lastrowid)
+    return {"ok": True, "mistake_id": mistake_id, "has_image": bool(saved_image_path)}, None
+
+
+@bp.post("/api/desk/sessions/<session_id>/check-work/save-mistake")
+@student_only
+def save_desk_check_mistake(session_id: str):
+    """一键将实时作业核对发现的错题收入错题本（自动附带刚核对的题目/裁切照片，进入复习闭环）."""
+    s = desk_store.get_session_for_student(session_id, g.owner_id)
+    if not s or s.ended:
+        return jsonify({"error": "session_not_found"}), 404
+    payload = json_body()
+    _ctx, frame_bytes = desk_store.get_translation_context(session_id, g.owner_id)
+    if not frame_bytes:
+        _rev, live_raw, _live_on = desk_store.get_live_frame_with_revision(session_id, g.owner_id)
+        frame_bytes = live_raw
+    result, err = _insert_check_work_mistake(g.owner_id, payload, frame_bytes)
+    if err:
+        return jsonify({"error": err}), 400
+    return jsonify(result), 201
+
+
+@bp.post("/api/desk/check-work/save-mistake")
+@login_required
+def save_desk_check_mistake_standalone():
+    """免会话实时作业核对一键收入错题本."""
+    payload = json_body()
+    result, err = _insert_check_work_mistake(g.owner_id, payload, None)
+    if err:
+        return jsonify({"error": err}), 400
+    return jsonify(result), 201
 
 
 @bp.post("/api/desk/check-work")
@@ -1265,7 +1375,7 @@ def check_desk_work_standalone():
     if not vision.configured():
         return jsonify({"error": "desk_vision_not_configured"}), 503
 
-    crop_region, student_note, _source = _parse_check_work_params()
+    crop_region, student_note, _source, _auto = _parse_check_work_params()
     raw = _read_uploaded_image_bytes(max_bytes=MAX_FRAME_BYTES)
     if not raw:
         return jsonify({"error": "image_required"}), 400

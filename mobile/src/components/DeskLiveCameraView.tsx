@@ -497,6 +497,23 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
             disabled={paused}
             onPress={() => {
               setTranslateOpen(true)
+              translateCropSeqRef.current += 1
+              setTranslateCropReq({ id: translateCropSeqRef.current, kind: 'check', box: null })
+              onToggleLiveView(true)
+            }}
+            style={({ pressed }) => [
+              styles.hideBtn,
+              styles.rotateHeaderBtnActive,
+              paused && { opacity: 0.45 },
+              pressed && styles.pressed,
+            ]}
+          >
+            <Text style={styles.hideBtnText}>✅ 核对作答</Text>
+          </Pressable>
+          <Pressable
+            disabled={paused}
+            onPress={() => {
+              setTranslateOpen(true)
               onToggleLiveView(true)
             }}
             style={({ pressed }) => [
@@ -565,6 +582,24 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
               style={({ pressed }) => [styles.miniChip, pressed && styles.pressed]}
             >
               <Text style={styles.miniChipText}>⚡ 试 WebRTC</Text>
+            </Pressable>
+          )}
+          {!paused && (
+            <Pressable
+              onPress={() => {
+                setTranslateOpen(true)
+                translateCropSeqRef.current += 1
+                setTranslateCropReq({ id: translateCropSeqRef.current, kind: 'check', box: null })
+              }}
+              style={({ pressed }) => [
+                styles.rotateHeaderBtn,
+                styles.rotateHeaderBtnActive,
+                pressed && styles.pressed,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel="立即核对作答"
+            >
+              <Text style={styles.rotateHeaderText}>✅ 核对作答</Text>
             </Pressable>
           )}
           {!paused && (

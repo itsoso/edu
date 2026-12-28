@@ -1633,6 +1633,7 @@ export const api = {
       source?: 'live' | 'preview' | 'clean' | 'draft'
       cropRegion?: { x1: number; y1: number; x2: number; y2: number } | null
       studentNote?: string
+      auto?: boolean
       imageB64?: string
     }
   ) =>
@@ -1641,11 +1642,35 @@ export const api = {
       timeoutMs: 30000,
       body: JSON.stringify({
         source: opts?.source ?? 'live',
+        ...(opts?.auto ? { auto: true } : {}),
         ...(opts?.studentNote ? { student_note: opts.studentNote } : {}),
         ...(opts?.cropRegion ? { crop_region: opts.cropRegion } : {}),
         ...(opts?.imageB64 ? { image_b64: opts.imageB64 } : {}),
       }),
     }),
+  saveDeskCheckMistake: (
+    sessionId: string | null | undefined,
+    payload: {
+      subject: string
+      question_ref: string
+      question_summary: string
+      detected_answer: string
+      feedback: string
+      hint?: string
+      correct_explanation?: string
+      include_image?: boolean
+    }
+  ) =>
+    request<{ ok: boolean; mistake_id: number; has_image: boolean }>(
+      sessionId
+        ? `/api/desk/sessions/${sessionId}/check-work/save-mistake`
+        : '/api/desk/check-work/save-mistake',
+      {
+        method: 'POST',
+        timeoutMs: 15000,
+        body: JSON.stringify(payload),
+      }
+    ),
   checkDeskWorkStandalone: (opts: {
     studentNote?: string
     imageB64?: string
@@ -2997,7 +3022,8 @@ export type DeskCheckWorkResult = {
 
 export type DeskCheckWorkResponse = {
   ok: boolean
+  status?: 'ok' | 'writing' | 'unchanged'
   cropped?: boolean
   latency_ms?: number
-  check: DeskCheckWorkResult
+  check?: DeskCheckWorkResult
 }

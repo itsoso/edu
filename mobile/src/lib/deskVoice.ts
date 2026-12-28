@@ -47,6 +47,7 @@ const rawVoiceModule: NativeVoiceModuleType | undefined =
     : undefined
 
 const voiceEmitter = rawVoiceModule ? new NativeEventEmitter(rawVoiceModule as any) : null
+let activeDictationOwner: string | null = null
 
 function findMatchingBrace(s: string, openBrace: number): number {
   if (s[openBrace] !== '{') return -1
@@ -367,6 +368,14 @@ export async function saveDeskVoicePrefs(prefs: DeskVoicePrefs): Promise<void> {
 
 export const deskVoiceNative = {
   isSupported: Boolean(rawVoiceModule),
+
+  setDictationOwner(owner: string | null): void {
+    activeDictationOwner = owner
+  },
+
+  getDictationOwner(): string | null {
+    return activeDictationOwner
+  },
 
   async getCapabilities(): Promise<DeskVoiceCapabilities> {
     if (!rawVoiceModule) {

@@ -940,4 +940,127 @@ def test_desk_check_work_and_verify_solution_live_frame_and_student_note(client,
     assert any(c["fn"] == "analyze_draft" and c["n_drafts"] == 1 for c in vision_calls)
 
 
+def test_desk_auto_check_motion_gate_and_save_mistake(client, helpers, monkeypatch):
+    """Build 56: 写完自动检（光照不变局部笔迹门控 writing/unchanged/ok）+ 核对错题一键收入错题本（含题目图）."""
+    from io import BytesIO
+    from PIL import Image, ImageDraw
+    import routes.desk as desk_routes
+    from desk_models import compute_frame_fingerprint, fingerprint_local_diff
+
+    def _paper_jpeg(bg: int, draw_ink: bool = False) -> bytes:
+        img = Image.new("RGB", (640, 480), color=(bg, bg, bg))
+        if draw_ink:
+            d = ImageDraw.Draw(img)
+            # 模拟纸面局部新写下的手写选项与横线（约占画面 6%）
+            d.rectangle([120, 120, 260, 220], fill=(25, 25, 25))
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=88)
+        return buf.getvalue()
+
+    blank_day = _paper_jpeg(220, draw_ink=False)
+    blank_bright = _paper_jpeg(245, draw_ink=False)
+    written_page = _paper_jpeg(220, draw_ink=True)
+
+    # 1. 光照整体变化 +25 -> 局部笔迹差异接近 0；写下局部笔迹 -> 局部差异显著
+    fp_day = compute_frame_fingerprint(blank_day)
+    fp_bright = compute_frame_fingerprint(blank_bright)
+    fp_written = compute_frame_fingerprint(written_page)
+    assert fingerprint_local_diff(fp_day, fp_bright) < 2.0
+    assert fingerprint_local_diff(fp_day, fp_written) > 40.0
+
+    helpers.register_student(client, username="autocheck_kid")
+    sid = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()["session_id"]
+
+    calls: list[int] = []
+
+    class FakeVision:
+        def configured(self):
+            return True
+
+        def check_homework_image(self, image_bytes, *, student_note="", cropped=False):
+            calls.append(len(image_bytes))
+            return {
+                "legible": True,
+                "subject": "英语",
+                "overall_summary": "第 1 题选 B 有误。",
+                "items": [
+                    {
+                        "question_ref": "第 1 题",
+                        "question_summary": "He ___ to Beijing twice.",
+                        "detected_answer": "手写 B",
+                        "verdict": "incorrect",
+                        "feedback": "此处应表示去过两次已回来。",
+                        "hint": "留意 twice 对应的完成时短语。",
+                        "correct_explanation": "选 has been to。",
+                    }
+                ],
+            }
+
+    monkeypatch.setattr(desk_routes, "get_desk_vision", lambda: FakeVision())
+
+    # 2. 首次手动核对建立基线
+    r0 = client.post(
+        f"/api/desk/sessions/{sid}/check-work",
+        data={"file": (BytesIO(blank_day), "p0.jpg")},
+        content_type="multipart/form-data",
+    )
+    assert r0.status_code == 200
+    assert r0.get_json()["status"] == "ok"
+    assert len(calls) == 1
+
+    # 3. 仅台灯变亮，未添新笔迹 -> auto=1 返回 unchanged，零模型调用
+    r_same = client.post(
+        f"/api/desk/sessions/{sid}/check-work",
+        data={"auto": "1", "file": (BytesIO(blank_bright), "p1.jpg")},
+        content_type="multipart/form-data",
+    )
+    assert r_same.status_code == 200
+    assert r_same.get_json()["status"] == "unchanged"
+    assert len(calls) == 1
+
+    # 4. 纸面新出现笔迹：首帧判定 writing（零调用），停笔静止后第 2 帧自动触发核对！
+    r_w1 = client.post(
+        f"/api/desk/sessions/{sid}/check-work",
+        data={"auto": "1", "file": (BytesIO(written_page), "p2.jpg")},
+        content_type="multipart/form-data",
+    )
+    assert r_w1.status_code == 200
+    assert r_w1.get_json()["status"] == "writing"
+    assert len(calls) == 1
+
+    r_w2 = client.post(
+        f"/api/desk/sessions/{sid}/check-work",
+        data={"auto": "1", "file": (BytesIO(written_page), "p3.jpg")},
+        content_type="multipart/form-data",
+    )
+    assert r_w2.status_code == 200
+    assert r_w2.get_json()["status"] == "ok"
+    assert len(calls) == 2
+
+    # 5. 一键收入错题本（自动携带刚核对的画面并落库 mistakes）
+    r_save = client.post(
+        f"/api/desk/sessions/{sid}/check-work/save-mistake",
+        json={
+            "subject": "英语",
+            "question_ref": "第 1 题",
+            "question_summary": "He ___ to Beijing twice.",
+            "detected_answer": "手写 B",
+            "feedback": "此处应表示去过两次已回来。",
+            "hint": "留意 twice 对应的完成时短语。",
+            "correct_explanation": "选 has been to。",
+            "include_image": True,
+        },
+    )
+    assert r_save.status_code == 201
+    sb = r_save.get_json()
+    assert sb["ok"] is True
+    assert sb["mistake_id"] > 0
+    assert sb["has_image"] is True
+
+    # 空内容校验返回 400
+    r_bad = client.post("/api/desk/check-work/save-mistake", json={"subject": "英语"})
+    assert r_bad.status_code == 400
+
+
+
 

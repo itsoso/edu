@@ -2158,4 +2158,66 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       expect(screen.getByText(/说明人不在现场/)).toBeInTheDocument()
     })
   })
+
+  it('Build 56: DeskWebTranslatePanel 支持写完自动检互斥开关与错题一键收入错题本', async () => {
+    vi.spyOn(api, 'checkDeskWork').mockResolvedValue({
+      ok: true,
+      status: 'ok',
+      latency_ms: 1180,
+      check: {
+        legible: true,
+        subject: '英语',
+        overall_summary: '第 1 题作答有误。',
+        items: [
+          {
+            question_ref: '第 1 题',
+            question_summary: 'He ___ to Beijing twice.',
+            detected_answer: '手写 B',
+            verdict: 'incorrect',
+            feedback: '应使用表示去过已回来的完成时短语。',
+            hint: '对比 has been to 与 has gone to。',
+            correct_explanation: '选 has been to。',
+          },
+        ],
+      },
+    })
+    const saveMistakeSpy = vi.spyOn(api, 'saveDeskCheckMistake').mockResolvedValue({
+      ok: true,
+      mistake_id: 88,
+      has_image: true,
+    })
+
+    render(
+      <DeskWebTranslatePanel
+        sessionId="desk_b56"
+        cameraConnected
+        paused={false}
+      />
+    )
+
+    // 翻页自动译与写完自动检互斥切换
+    fireEvent.click(screen.getByRole('button', { name: '🔄 翻页自动译' }))
+    expect(screen.getByRole('button', { name: '🔄 翻页自动译 · 开' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '⚡ 写完自动检' }))
+    expect(screen.getByRole('button', { name: '⚡ 写完自动检 · 开' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '🔄 翻页自动译' })).toBeInTheDocument()
+
+    // 校验出有误项后可一键收入错题本
+    fireEvent.click(screen.getByRole('button', { name: '✅ 校验我的作答' }))
+    const saveBtn = await screen.findByRole('button', { name: '📌 收进错题本' })
+    fireEvent.click(saveBtn)
+
+    await waitFor(() => {
+      expect(saveMistakeSpy).toHaveBeenCalledWith(
+        'desk_b56',
+        expect.objectContaining({
+          subject: '英语',
+          question_ref: '第 1 题',
+          detected_answer: '手写 B',
+          include_image: true,
+        })
+      )
+      expect(screen.getByText('✓ 已收错题本 #88')).toBeInTheDocument()
+    })
+  })
 })

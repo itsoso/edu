@@ -489,6 +489,7 @@ export default function DeskScreen({ navigation, route }: any) {
           }, 480)
         }
       } else if (ev.type === 'listening_start') {
+        if (deskVoiceNative.getDictationOwner() === 'translate_panel') return
         if (voiceWakeResumeTimerRef.current) {
           clearTimeout(voiceWakeResumeTimerRef.current)
           voiceWakeResumeTimerRef.current = null
@@ -496,8 +497,10 @@ export default function DeskScreen({ navigation, route }: any) {
         setVoiceListeningMode(ev.mode)
         setVoicePartialText('')
       } else if (ev.type === 'partial') {
+        if (deskVoiceNative.getDictationOwner() === 'translate_panel') return
         setVoicePartialText(ev.text)
       } else if (ev.type === 'final') {
+        if (deskVoiceNative.getDictationOwner() === 'translate_panel') return
         setVoicePartialText('')
         const parsed = parseVoiceCommand(ev.text, ev.mode === 'wake')
         if (parsed.matched) {
@@ -506,9 +509,11 @@ export default function DeskScreen({ navigation, route }: any) {
           showToastNotice('没听清刚才那句，可以再轻点一次慢慢说', 2600)
         }
       } else if (ev.type === 'listening_stop') {
+        if (deskVoiceNative.getDictationOwner() === 'translate_panel') return
         setVoiceListeningMode(null)
         setVoicePartialText('')
       } else if (ev.type === 'error') {
+        if (deskVoiceNative.getDictationOwner() === 'translate_panel') return
         setVoiceListeningMode(null)
         setVoicePartialText('')
         if (ev.message) {
@@ -542,8 +547,14 @@ export default function DeskScreen({ navigation, route }: any) {
         clearTimeout(voiceWakeResumeTimerRef.current)
         voiceWakeResumeTimerRef.current = null
       }
-      deskVoiceNative.stopSpeaking()
-      deskVoiceNative.stopListening()
+      if (
+        deskVoiceNative.getDictationOwner() !== 'translate_panel' ||
+        session?.paused ||
+        session?.ended
+      ) {
+        deskVoiceNative.stopSpeaking()
+        deskVoiceNative.stopListening()
+      }
       return
     }
     if (voicePrefs.wakeListeningEnabled && !voiceSpeaking && !hintLoading) {

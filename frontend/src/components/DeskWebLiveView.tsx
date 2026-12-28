@@ -578,7 +578,20 @@ export default function DeskWebLiveView({
             展开即可实时看桌面纸面、点选单题直裁或调焦曝光
           </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={paused}
+            onClick={() => {
+              setTranslateOpen(true)
+              translateCropSeqRef.current += 1
+              setTranslateCropReq({ id: translateCropSeqRef.current, kind: 'check', box: null })
+              onToggleLiveView(true)
+            }}
+            className="rounded-xl border border-emerald-300/70 bg-[#174839] px-3 py-2 text-xs font-semibold text-[#e6faef] disabled:opacity-45"
+          >
+            ✅ 核对作答
+          </button>
           <button
             type="button"
             disabled={paused}
@@ -663,6 +676,17 @@ export default function DeskWebLiveView({
             <>
               <button
                 type="button"
+                onClick={() => {
+                  setTranslateOpen(true)
+                  translateCropSeqRef.current += 1
+                  setTranslateCropReq({ id: translateCropSeqRef.current, kind: 'check', box: null })
+                }}
+                className="rounded-xl border border-emerald-300/70 bg-[#174839] px-3 py-1 text-xs font-semibold text-[#e6faef]"
+              >
+                ✅ 核对作答
+              </button>
+              <button
+                type="button"
                 onClick={() =>
                   setTranslateOpen((v) => {
                     if (v) setTranslateCropReq(null)
@@ -675,7 +699,7 @@ export default function DeskWebLiveView({
                     : 'border-emerald-300/60 bg-[#143c32] text-[#daf1ce]'
                 }`}
               >
-                📖 翻译/核对
+                📖 实时翻译
               </button>
               <button
                 type="button"

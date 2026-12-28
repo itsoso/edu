@@ -540,4 +540,93 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
     expect(extractText(tree.root)).toContain('正确选项是 C')
     act(() => tree.unmount())
   })
+
+  it('Build 56: DeskLiveCameraView 顶栏一级「✅ 核对作答」一键直检、支持写完自动检与收进错题本', async () => {
+    jest.spyOn(api, 'getDeskLiveFrameMeta').mockResolvedValue({
+      has_live_frame: true,
+      live_revision: 6,
+      live_view: true,
+      camera_connected: true,
+      paused: false,
+      ended: false,
+      rotation: 0,
+    })
+    const checkSpy = jest.spyOn(api, 'checkDeskWork').mockResolvedValue({
+      ok: true,
+      status: 'ok',
+      latency_ms: 1210,
+      check: {
+        legible: true,
+        subject: '英语',
+        overall_summary: '第 1 题选 B 需复核。',
+        items: [
+          {
+            question_ref: '第 1 题',
+            question_summary: 'He ___ to Beijing twice.',
+            detected_answer: '手写 B',
+            verdict: 'incorrect',
+            feedback: '应区分去过已回来和去了未回来。',
+            hint: '留意 twice 提示。',
+            correct_explanation: '正确选项为 has been to。',
+          },
+        ],
+      },
+    })
+    const saveMistakeSpy = jest.spyOn(api, 'saveDeskCheckMistake').mockResolvedValue({
+      ok: true,
+      mistake_id: 77,
+      has_image: true,
+    })
+
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskLiveCameraView
+          sessionId="sid_b56"
+          authToken="tok"
+          cameraConnected
+          paused={false}
+          cameraSettings={{ zoom: 1, rotation: 0, dim_screen: false, exposure: 'standard', live_view: true }}
+          onToggleLiveView={jest.fn()}
+          onUpdateCameraSettings={jest.fn()}
+        />
+      )
+    })
+
+    // 顶栏一级按钮「✅ 核对作答」一键打开面板并立即触发核对
+    await act(async () => {
+      findPressableWithText(tree.root, '✅ 核对作答').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(checkSpy).toHaveBeenCalledWith(
+      'sid_b56',
+      expect.objectContaining({ source: 'live', auto: false })
+    )
+    expect(extractText(tree.root)).toContain('📌 收进错题本')
+
+    // 切换写完自动检
+    act(() => {
+      findPressableWithText(tree.root, '⚡ 写完自动检').props.onPress()
+    })
+    expect(extractText(tree.root)).toContain('⚡ 写完自动检 · 开')
+
+    // 一键收入错题本
+    await act(async () => {
+      findPressableWithText(tree.root, '📌 收进错题本').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(saveMistakeSpy).toHaveBeenCalledWith(
+      'sid_b56',
+      expect.objectContaining({
+        subject: '英语',
+        question_ref: '第 1 题',
+        detected_answer: '手写 B',
+      })
+    )
+    expect(extractText(tree.root)).toContain('✓ 已收错题本 #77')
+    act(() => tree.unmount())
+  })
 })

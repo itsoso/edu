@@ -345,6 +345,27 @@ def fingerprint_mean_diff(fp_a: list[int] | None, fp_b: list[int] | None) -> flo
     return sum(abs(int(a) - int(b)) for a, b in zip(fp_a, fp_b)) / float(len(fp_a))
 
 
+def fingerprint_local_diff(
+    fp_a: list[int] | None,
+    fp_b: list[int] | None,
+    top_k: int = 24,
+) -> float:
+    """光照不变的局部笔迹变化度量：先扣除整体中位亮度漂移，再取变化最大的 top_k 个网格均值，灵敏捕捉新写下的单字母或公式."""
+    if not fp_a or not fp_b or len(fp_a) != len(fp_b):
+        return 255.0
+    diffs = [int(a) - int(b) for a, b in zip(fp_a, fp_b)]
+    sorted_d = sorted(diffs)
+    mid = len(sorted_d) // 2
+    median_shift = (
+        sorted_d[mid]
+        if len(sorted_d) % 2 == 1
+        else (sorted_d[mid - 1] + sorted_d[mid]) / 2.0
+    )
+    residuals = sorted((abs(d - median_shift) for d in diffs), reverse=True)
+    k = max(1, min(int(top_k), len(residuals)))
+    return sum(residuals[:k]) / float(k)
+
+
 VISION_TRANSLATE_PROMPT = """你是「下一笔」桌面实时英文翻译与论文/英语精读助手。请根据画面中的英文论文、原版书或英语试卷内容，快速输出精准自然的中文翻译、专业术语/生词释义与长难句拆解。
 
 【用户模式】: {mode_desc}

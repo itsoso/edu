@@ -6,12 +6,19 @@ import {
   DeskTranslationResult,
 } from '../api'
 import MathText from './MathText'
-import { isWebSpeechSupported, speakEnglishText } from '../lib/deskSpeech'
+import {
+  isWebDictationSupported,
+  isWebSpeechSupported,
+  speakDeskText,
+  speakEnglishText,
+  startWebDictation,
+  stopDeskSpeech,
+} from '../lib/deskSpeech'
 
 export type TranslateCropRequest = {
   id: number
   kind?: 'translate' | 'check'
-  box: { x1: number; y1: number; x2: number; y2: number }
+  box?: { x1: number; y1: number; x2: number; y2: number } | null
 }
 
 type Props = {
@@ -59,6 +66,8 @@ export default function DeskWebTranslatePanel({
   const [mode, setMode] = useState<DeskTranslateMode>('auto')
   const [bilingual, setBilingual] = useState(true)
   const [autoFollow, setAutoFollow] = useState(false)
+  const [autoCheck, setAutoCheck] = useState(false)
+  const [ttsAuto, setTtsAuto] = useState(false)
   const [autoHint, setAutoHint] = useState<string>('')
   const [loading, setLoading] = useState(false)
   const [hdWaiting, setHdWaiting] = useState(false)
@@ -66,6 +75,8 @@ export default function DeskWebTranslatePanel({
   const [result, setResult] = useState<DeskTranslationResult | null>(null)
   const [checkResult, setCheckResult] = useState<DeskCheckWorkResult | null>(null)
   const [revealedExp, setRevealedExp] = useState<Record<number, boolean>>({})
+  const [savedMistakes, setSavedMistakes] = useState<Record<number, number>>({})
+  const [savingMistakeMap, setSavingMistakeMap] = useState<Record<number, boolean>>({})
   const [checkNote, setCheckNote] = useState('')
   const [latencyMs, setLatencyMs] = useState<number | null>(null)
   const [wasCropped, setWasCropped] = useState(false)
@@ -75,6 +86,7 @@ export default function DeskWebTranslatePanel({
   const [askInput, setAskInput] = useState('')
   const [askLoading, setAskLoading] = useState(false)
   const [qaList, setQaList] = useState<Array<{ q: string; a: string; quote?: string }>>([])
+  const [dictatingFor, setDictatingFor] = useState<'check' | 'ask' | null>(null)
 
   const inFlightRef = useRef(false)
   const reqGenRef = useRef(0)
@@ -83,17 +95,25 @@ export default function DeskWebTranslatePanel({
   const hdTargetRevRef = useRef<number | null>(null)
   const hdActionRef = useRef<'translate' | 'check'>('translate')
   const hdTimerRef = useRef<number | null>(null)
+  const dictationHandleRef = useRef<{ stop: () => void; cancel: () => void } | null>(null)
+  const savingMistakeRef = useRef<Record<number, boolean>>({})
+  const ttsAutoRef = useRef(ttsAuto)
+  ttsAutoRef.current = ttsAuto
   const checkNoteRef = useRef(checkNote)
   checkNoteRef.current = checkNote
   const modeRef = useRef<DeskTranslateMode>(mode)
   modeRef.current = mode
   const speechOk = isWebSpeechSupported()
+  const dictationOk = isWebDictationSupported()
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
       reqGenRef.current += 1
+      dictationHandleRef.current?.cancel()
+      dictationHandleRef.current = null
+      stopDeskSpeech()
       if (hdTimerRef.current !== null) {
         window.clearTimeout(hdTimerRef.current)
         hdTimerRef.current = null
@@ -105,6 +125,9 @@ export default function DeskWebTranslatePanel({
     reqGenRef.current += 1
     inFlightRef.current = false
     hdTargetRevRef.current = null
+    dictationHandleRef.current?.cancel()
+    dictationHandleRef.current = null
+    setDictatingFor(null)
     if (hdTimerRef.current !== null) {
       window.clearTimeout(hdTimerRef.current)
       hdTimerRef.current = null
@@ -114,6 +137,9 @@ export default function DeskWebTranslatePanel({
     setResult(null)
     setCheckResult(null)
     setRevealedExp({})
+    setSavedMistakes({})
+    savingMistakeRef.current = {}
+    setSavingMistakeMap({})
     setQaList([])
     setError(null)
   }, [sessionId])
@@ -170,6 +196,7 @@ export default function DeskWebTranslatePanel({
           setResult(res.translation)
           setCheckResult(null)
           setRevealedExp({})
+          setSavedMistakes({})
           setLatencyMs(res.latency_ms ?? null)
           setWasCropped(Boolean(res.cropped || opts?.cropRegion))
           setQaList([])
@@ -202,17 +229,31 @@ export default function DeskWebTranslatePanel({
     [sessionId, captureFrameBlob]
   )
 
+  const speakCheckSummary = useCallback((chk: DeskCheckWorkResult) => {
+    if (!ttsAutoRef.current) return
+    const first = chk.items[0]
+    const line = first
+      ? `${first.question_ref}，${first.feedback || chk.overall_summary}${first.verdict !== 'correct' && first.hint ? `。提示：${first.hint}` : ''}`
+      : chk.overall_summary
+    if (line) speakDeskText(line)
+  }, [])
+
   const runCheckWork = useCallback(
     async (opts?: {
       cropRegion?: { x1: number; y1: number; x2: number; y2: number } | null
       source?: 'live' | 'preview' | 'clean' | 'draft'
       fileBlob?: Blob | null
       note?: string
+      auto?: boolean
     }) => {
+      const isAuto = Boolean(opts?.auto)
+      if (isAuto && inFlightRef.current) return
       const gen = ++reqGenRef.current
       inFlightRef.current = true
-      setLoading(true)
-      setError(null)
+      if (!isAuto) {
+        setLoading(true)
+        setError(null)
+      }
       try {
         let blob: Blob | null = opts?.fileBlob ?? null
         if (!blob && opts?.source !== 'preview' && captureFrameBlob) {
@@ -220,12 +261,13 @@ export default function DeskWebTranslatePanel({
         }
         if (!mountedRef.current || gen !== reqGenRef.current) return
 
-        const note = (opts?.note ?? checkNoteRef.current).trim()
+        const note = isAuto ? '' : (opts?.note ?? checkNoteRef.current).trim()
         const res = sessionId
           ? await api.checkDeskWork(sessionId, {
               source: opts?.source ?? 'live',
               cropRegion: opts?.cropRegion ?? null,
               studentNote: note || undefined,
+              auto: isAuto,
               imageBlob: blob,
             })
           : await api.checkDeskWorkStandalone({
@@ -235,40 +277,57 @@ export default function DeskWebTranslatePanel({
             })
 
         if (!mountedRef.current || gen !== reqGenRef.current) return
+        if (res.status === 'writing') {
+          setAutoHint('落笔书写中，停笔自动核对…')
+          return
+        }
+        if (res.status === 'unchanged') {
+          setAutoHint('监听新笔迹中（写完停笔后自动校验）')
+          return
+        }
         if (res.ok && res.check) {
           setCheckResult(res.check)
           setRevealedExp({})
+          setSavedMistakes({})
           setLatencyMs(res.latency_ms ?? null)
           setWasCropped(Boolean(res.cropped || opts?.cropRegion))
           setQaList([])
           setError(null)
+          if (isAuto) {
+            setAutoHint(`已自动核对新笔迹 · ${new Date().toLocaleTimeString()}`)
+          }
+          speakCheckSummary(res.check)
         }
       } catch (e: any) {
         if (!mountedRef.current || gen !== reqGenRef.current) return
         const msg = String(e?.message || '')
-        setError(
-          msg === 'no_frame_available'
-            ? '暂无摄像头实时帧，请先开启实时画面或点击「🔍 高清核对」'
-            : msg || '校验作答失败，请稍后重试'
-        )
+        if (!isAuto) {
+          setError(
+            msg === 'no_frame_available'
+              ? '暂无摄像头实时帧，请先开启实时画面或点击「🔍 高清核对」'
+              : msg || '校验作答失败，请稍后重试'
+          )
+        } else {
+          setAutoHint('写完自动检网络波动，稍后重试…')
+        }
       } finally {
         if (gen === reqGenRef.current) {
           inFlightRef.current = false
-          if (mountedRef.current) setLoading(false)
+          if (!isAuto && mountedRef.current) setLoading(false)
         }
       }
     },
-    [sessionId, captureFrameBlob]
+    [sessionId, captureFrameBlob, speakCheckSummary]
   )
 
-  // 响应实时画面点击「📖 翻译框中这段」或「✅ 校验框中这题」
+  // 响应实时画面点击「✅ 核对作答 / 校验框中这题」或「📖 翻译框中这段」
   useEffect(() => {
     if (!pendingCropRequest || pendingCropRequest.id === lastHandledCropIdRef.current) return
     lastHandledCropIdRef.current = pendingCropRequest.id
     if (pendingCropRequest.kind === 'check') {
-      void runCheckWork({ cropRegion: pendingCropRequest.box })
+      void runCheckWork({ cropRegion: pendingCropRequest.box ?? null })
     } else {
-      void runTranslate({ cropRegion: pendingCropRequest.box, auto: false })
+      void runTranslate({ cropRegion: pendingCropRequest.box ?? null, auto: false })
     }
   }, [pendingCropRequest, runTranslate, runCheckWork])
 
@@ -293,7 +352,7 @@ export default function DeskWebTranslatePanel({
   // 🔄 翻页自动实时翻译轮询（每 2.2s 探测指纹，未翻页或手部移动时服务端 2ms 跳过、零模型开销）
   useEffect(() => {
     if (!autoFollow || !sessionId || !cameraConnected || paused) {
-      if (!autoFollow) setAutoHint('')
+      if (!autoFollow && !autoCheck) setAutoHint('')
       return
     }
     setAutoHint('已开启翻页自动译 · 翻页静止后自动刷新')
@@ -302,7 +361,21 @@ export default function DeskWebTranslatePanel({
       void runTranslate({ auto: true })
     }, 2200)
     return () => window.clearInterval(id)
-  }, [autoFollow, sessionId, cameraConnected, paused, runTranslate])
+  }, [autoFollow, autoCheck, sessionId, cameraConnected, paused, runTranslate])
+
+  // ⚡ 写完自动检轮询（局部笔迹变化+停笔自动核对，落笔中/未写新内容时服务端 2ms 跳过、零模型开销）
+  useEffect(() => {
+    if (!autoCheck || !sessionId || !cameraConnected || paused) {
+      if (!autoFollow && !autoCheck) setAutoHint('')
+      return
+    }
+    setAutoHint('已开启写完自动检 · 写下答案停笔后自动核对')
+    const id = window.setInterval(() => {
+      if (document.visibilityState !== 'visible' || inFlightRef.current) return
+      void runCheckWork({ auto: true })
+    }, 2400)
+    return () => window.clearInterval(id)
+  }, [autoCheck, autoFollow, sessionId, cameraConnected, paused, runCheckWork])
 
   const handleHdCapture = async (action: 'translate' | 'check') => {
     if (!sessionId || !onRequestHdPreview || loading || hdWaiting) return
@@ -371,12 +444,96 @@ export default function DeskWebTranslatePanel({
       if (!mountedRef.current || askGen !== reqGenRef.current) return
       setQaList((prev) => [...prev, { q, a: res.answer, quote: res.highlight_quote }])
       setAskInput('')
+      if (ttsAutoRef.current && res.answer) {
+        speakDeskText(res.answer)
+      }
     } catch (e: any) {
       if (mountedRef.current && askGen === reqGenRef.current) {
         setError(e?.message || '追问失败，请重试')
       }
     } finally {
       if (mountedRef.current) setAskLoading(false)
+    }
+  }
+
+  const handleToggleDictation = (target: 'check' | 'ask') => {
+    if (dictatingFor) {
+      dictationHandleRef.current?.stop()
+      dictationHandleRef.current = null
+      setDictatingFor(null)
+      return
+    }
+    setError(null)
+    const handle = startWebDictation({
+      lang: 'zh-CN',
+      onInterim: (txt) => {
+        if (!mountedRef.current) return
+        if (target === 'check') setCheckNote(txt)
+        else setAskInput(txt)
+      },
+      onFinal: (txt) => {
+        if (!mountedRef.current) return
+        setDictatingFor(null)
+        dictationHandleRef.current = null
+        if (target === 'check') {
+          setCheckNote(txt)
+          void runCheckWork({ note: txt })
+        } else {
+          setAskInput(txt)
+          void handleAsk(txt)
+        }
+      },
+      onError: (msg) => {
+        if (mountedRef.current) setError(msg)
+      },
+      onEnd: () => {
+        if (mountedRef.current) {
+          setDictatingFor(null)
+          dictationHandleRef.current = null
+        }
+      },
+    })
+    if (handle) {
+      dictationHandleRef.current = handle
+      setDictatingFor(target)
+    }
+  }
+
+  const handleSaveMistake = async (idx: number) => {
+    if (!checkResult || savingMistakeRef.current[idx] || savedMistakes[idx]) return
+    const item = checkResult.items[idx]
+    if (!item) return
+    const saveGen = reqGenRef.current
+    savingMistakeRef.current[idx] = true
+    setSavingMistakeMap((prev) => ({ ...prev, [idx]: true }))
+    setError(null)
+    try {
+      const res = await api.saveDeskCheckMistake(sessionId, {
+        subject: checkResult.subject || '综合',
+        question_ref: item.question_ref,
+        question_summary: item.question_summary,
+        detected_answer: item.detected_answer,
+        feedback: item.feedback,
+        hint: item.hint,
+        correct_explanation: item.correct_explanation,
+        include_image: true,
+      })
+      if (mountedRef.current && saveGen === reqGenRef.current && res?.ok) {
+        setSavedMistakes((prev) => ({ ...prev, [idx]: res.mistake_id }))
+      }
+    } catch (e: any) {
+      if (mountedRef.current && saveGen === reqGenRef.current) {
+        setError(e?.message || '收入错题本失败，请稍后重试')
+      }
+    } finally {
+      delete savingMistakeRef.current[idx]
+      if (mountedRef.current) {
+        setSavingMistakeMap((prev) => {
+          const next = { ...prev }
+          delete next[idx]
+          return next
+        })
+      }
     }
   }
 
@@ -419,6 +576,24 @@ export default function DeskWebTranslatePanel({
           >
             {bilingual ? '中英对照' : '纯中文'}
           </button>
+          {speechOk && (
+            <button
+              type="button"
+              onClick={() =>
+                setTtsAuto((v) => {
+                  if (v) stopDeskSpeech()
+                  return !v
+                })
+              }
+              className={`rounded-lg border px-2.5 py-1 transition ${
+                ttsAuto
+                  ? 'border-emerald-300 bg-[#1a5242] font-semibold text-[#e6faef]'
+                  : 'border-[#275147] bg-[#102923] text-[#cde6da]'
+              }`}
+            >
+              {ttsAuto ? '🔊 播报 · 开' : '🔇 播报'}
+            </button>
+          )}
           {onClose && (
             <button
               type="button"
@@ -454,7 +629,12 @@ export default function DeskWebTranslatePanel({
             <button
               type="button"
               disabled={paused}
-              onClick={() => setAutoFollow((v) => !v)}
+              onClick={() => {
+                setAutoFollow((v) => {
+                  if (!v) setAutoCheck(false)
+                  return !v
+                })
+              }}
               className={`rounded-xl border px-3 py-1.5 font-medium transition ${
                 autoFollow
                   ? 'border-emerald-300 bg-[#1a5242] text-[#e1f9ec]'
@@ -462,6 +642,23 @@ export default function DeskWebTranslatePanel({
               }`}
             >
               {autoFollow ? '🔄 翻页自动译 · 开' : '🔄 翻页自动译'}
+            </button>
+            <button
+              type="button"
+              disabled={paused}
+              onClick={() => {
+                setAutoCheck((v) => {
+                  if (!v) setAutoFollow(false)
+                  return !v
+                })
+              }}
+              className={`rounded-xl border px-3 py-1.5 font-medium transition ${
+                autoCheck
+                  ? 'border-amber-300/80 bg-[#3a3b18] text-amber-100'
+                  : 'border-[#2b574c] bg-[#112c26] text-[#c4e0d3]'
+              }`}
+            >
+              {autoCheck ? '⚡ 写完自动检 · 开' : '⚡ 写完自动检'}
             </button>
             {onRequestHdPreview && (
               <>
@@ -520,6 +717,20 @@ export default function DeskWebTranslatePanel({
             placeholder="可选告知作答：如“第一题我写了B”，留空则直接识别纸上手写选项/步骤…"
             className="flex-1 rounded-xl border border-[#244e44] bg-[#091915] px-3 py-1.5 text-xs text-[#e7f4ec] placeholder:text-[#668c7e] focus:border-emerald-300/60 focus:outline-none"
           />
+          {dictationOk && (
+            <button
+              type="button"
+              disabled={loading || hdWaiting || paused}
+              onClick={() => handleToggleDictation('check')}
+              className={`rounded-xl border px-2.5 py-1.5 text-xs font-medium disabled:opacity-45 ${
+                dictatingFor === 'check'
+                  ? 'border-rose-400 bg-rose-950/70 text-rose-200'
+                  : 'border-[#2b574c] bg-[#112c26] text-[#cbe4d8]'
+              }`}
+            >
+              {dictatingFor === 'check' ? '🎙️ 听写中…' : '🎙️ 说作答'}
+            </button>
+          )}
           <button
             type="button"
             disabled={loading || hdWaiting || paused}
@@ -531,7 +742,7 @@ export default function DeskWebTranslatePanel({
         </div>
       )}
 
-      {autoFollow && autoHint && (
+      {(autoFollow || autoCheck) && autoHint && (
         <div className="flex items-center gap-2 text-[11px] text-emerald-300/90">
           <span className="inline-block h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
           <span>{autoHint}</span>
@@ -633,8 +844,8 @@ export default function DeskWebTranslatePanel({
                     💡 自查线索：<MathText text={item.hint} />
                   </div>
                 )}
-                {item.correct_explanation && (
-                  <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {item.correct_explanation && (
                     <button
                       type="button"
                       onClick={() =>
@@ -644,11 +855,40 @@ export default function DeskWebTranslatePanel({
                     >
                       {expOpen ? '收起核对解析' : '👀 展开核对答案与解析'}
                     </button>
-                    {expOpen && (
-                      <div className="mt-2 rounded-lg border border-emerald-400/25 bg-[#12332a] p-2.5 leading-relaxed text-[#e6f7ee]">
-                        <MathText text={item.correct_explanation} />
-                      </div>
-                    )}
+                  )}
+                  {speechOk && (item.feedback || item.hint) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        speakDeskText(`${item.question_ref}，${item.feedback}${item.hint ? `。提示：${item.hint}` : ''}`)
+                      }
+                      className="rounded-lg border border-[#2d5d51] bg-[#12322a] px-2 py-1 text-[11px] text-[#cbe7da]"
+                    >
+                      🔊 播报
+                    </button>
+                  )}
+                  {(item.verdict === 'incorrect' || item.verdict === 'partial') && (
+                    <button
+                      type="button"
+                      disabled={Boolean(savingMistakeMap[idx]) || Boolean(savedMistakes[idx])}
+                      onClick={() => void handleSaveMistake(idx)}
+                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium disabled:opacity-70 ${
+                        savedMistakes[idx]
+                          ? 'border-emerald-400/50 bg-emerald-950/60 text-emerald-200'
+                          : 'border-amber-400/45 bg-amber-950/40 text-amber-200 hover:bg-amber-950/65'
+                      }`}
+                    >
+                      {savedMistakes[idx]
+                        ? `✓ 已收错题本 #${savedMistakes[idx]}`
+                        : savingMistakeMap[idx]
+                          ? '保存中…'
+                          : '📌 收进错题本'}
+                    </button>
+                  )}
+                </div>
+                {item.correct_explanation && expOpen && (
+                  <div className="rounded-lg border border-emerald-400/25 bg-[#12332a] p-2.5 leading-relaxed text-[#e6f7ee]">
+                    <MathText text={item.correct_explanation} />
                   </div>
                 )}
               </div>
@@ -679,6 +919,20 @@ export default function DeskWebTranslatePanel({
                   placeholder="继续追问这题：例如“为什么 B 不对？”或“帮我翻一下第2段”"
                   className="flex-1 rounded-xl border border-[#275147] bg-[#091915] px-3 py-1.5 text-xs text-[#e7f4ec] placeholder:text-[#6b9183] focus:border-emerald-300/60 focus:outline-none"
                 />
+                {dictationOk && (
+                  <button
+                    type="button"
+                    disabled={askLoading}
+                    onClick={() => handleToggleDictation('ask')}
+                    className={`rounded-xl border px-2.5 py-1.5 text-xs ${
+                      dictatingFor === 'ask'
+                        ? 'border-rose-400 bg-rose-950/70 text-rose-200'
+                        : 'border-[#275147] bg-[#102923] text-[#cbe4d8]'
+                    }`}
+                  >
+                    {dictatingFor === 'ask' ? '🎙️ 听中' : '🎙️'}
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={askLoading || !askInput.trim()}
@@ -864,6 +1118,20 @@ export default function DeskWebTranslatePanel({
                 placeholder="追问这页：例如“第二句的 which 指代什么？”或“为什么用虚拟语气？”"
                 className="flex-1 rounded-xl border border-[#275147] bg-[#091915] px-3 py-1.5 text-xs text-[#e7f4ec] placeholder:text-[#6b9183] focus:border-emerald-300/60 focus:outline-none"
               />
+              {dictationOk && (
+                <button
+                  type="button"
+                  disabled={askLoading}
+                  onClick={() => handleToggleDictation('ask')}
+                  className={`rounded-xl border px-2.5 py-1.5 text-xs ${
+                    dictatingFor === 'ask'
+                      ? 'border-rose-400 bg-rose-950/70 text-rose-200'
+                      : 'border-[#275147] bg-[#102923] text-[#cbe4d8]'
+                  }`}
+                >
+                  {dictatingFor === 'ask' ? '🎙️ 听中' : '🎙️'}
+                </button>
+              )}
               <button
                 type="button"
                 disabled={askLoading || !askInput.trim()}
