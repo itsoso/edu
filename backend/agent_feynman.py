@@ -459,6 +459,7 @@ def _generate_opening(ctx: dict) -> str:
             [{"role": "user", "content": prompt}],
             max_tokens=LLM_MAX_TOKENS_QUESTION,
             temperature=0.5,
+            disable_thinking=True,
         )
         return text.strip().strip('"').strip("「」")[:200]
     except (LLMError, Exception) as e:
@@ -476,7 +477,12 @@ def _generate_next_question(convo: list, topic_seed: str) -> str:
         role = "assistant" if turn.get("role") == "ai" else "user"
         messages.append({"role": role, "content": turn.get("content", "")})
     try:
-        text = llm.chat(messages, max_tokens=LLM_MAX_TOKENS_QUESTION, temperature=0.6)
+        text = llm.chat(
+            messages,
+            max_tokens=LLM_MAX_TOKENS_QUESTION,
+            temperature=0.6,
+            disable_thinking=True,
+        )
         return text.strip().strip('"').strip("「」")[:300]
     except (LLMError, Exception) as e:
         log.warning("feynman next question failed: %s", e)

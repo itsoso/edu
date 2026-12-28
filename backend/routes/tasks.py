@@ -379,6 +379,7 @@ def _run_daily_tip_bg(tip_id: int, context: dict, owner_id: int):
                 [{"role": "user", "content": prompt}],
                 temperature=0.6,
                 max_tokens=300,
+                disable_thinking=True,
             )
             audit.set_response_chars(len(content))
         # 去掉 LLM 可能加的引号或空白

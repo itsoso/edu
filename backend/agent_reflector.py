@@ -184,6 +184,7 @@ def generate_question(owner_id: int, source_table: str, source_id: int) -> dict:
             [{"role": "user", "content": prompt}],
             max_tokens=LLM_MAX_TOKENS,
             temperature=0.7,  # 高一点温度让问题不重复
+            disable_thinking=True,
         )
         text = text.strip().strip('"').strip("「」").strip()
         # 截断 + 校验

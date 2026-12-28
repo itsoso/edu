@@ -30,7 +30,7 @@ function routeFromSource(table: string | null, sourceId: number | null): string 
     case 'mistakes':
       return '/mistakes'
     case 'practice_sets':
-      return sourceId ? `/practice?openSetId=${sourceId}` : '/practice'
+      return sourceId ? `/practice?set=${sourceId}` : '/practice'
     case 'weekly_goals':
       return '/plan'
     default:

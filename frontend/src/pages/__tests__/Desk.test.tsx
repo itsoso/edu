@@ -1,10 +1,11 @@
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, useLocation } from 'react-router-dom'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import Desk from '../Desk'
 import Feynman from '../Feynman'
 import CuratorBlock from '../../components/CuratorBlock'
 import DeskWebLiveView from '../../components/DeskWebLiveView'
+import TutorCard from '../../components/TutorCard'
 import DeskCamera from '../DeskCamera'
 import { api } from '../../api'
 
@@ -1831,5 +1832,88 @@ describe('Desk (下一笔 iPad 副屏)', () => {
 
     const deskRedoLink = await screen.findByText('🖋️ 去「下一笔」再做一遍')
     expect(deskRedoLink.getAttribute('href')).toBe('/desk?redo_mistake=45&redo_mode=fading_1')
+  })
+
+  it('Build 52: Web TutorCard 支持 navigate_to 跳转、练习集传 ?set=ID，并以中文可读列表渲染证据', async () => {
+    function LocationProbe() {
+      const loc = useLocation()
+      return <div data-testid="loc-probe">{`${loc.pathname}${loc.search}`}</div>
+    }
+
+    const acceptSpy = vi.spyOn(api, 'acceptSuggestion').mockResolvedValueOnce({
+      ok: true,
+      action: { type: 'navigate', navigate_to: 'Mistakes' },
+      result: {},
+    } as any)
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/']}>
+        <LocationProbe />
+        <TutorCard
+          suggestion={{
+            id: 454,
+            suggestion_id: 's_454',
+            kind: 'subject_review',
+            wording: '我注意到你最近科学化学式容易出错，想不想回看一题？',
+            rationale: 'subject_review',
+            evidence_refs: {
+              subject: '科学',
+              pattern_id: 'raw_internal_id',
+              pattern_description: '化合价交叉法下标写反',
+              occurrences: 4,
+              avg_mastery: 0.25,
+              evidence_mistake_ids: [42, 43],
+            },
+            accept_action: { type: 'navigate', navigate_to: 'Mistakes' },
+            profile_version: 12,
+            created_at: '2026-12-28T01:00:00Z',
+          }}
+          onResolved={vi.fn()}
+        />
+      </MemoryRouter>
+    )
+
+    expect(screen.getByText(/涉及学科：科学/)).toBeInTheDocument()
+    expect(screen.getByText(/近期出现：4 次/)).toBeInTheDocument()
+    expect(screen.getByText(/当前掌握度：约 25%/)).toBeInTheDocument()
+    expect(screen.queryByText(/raw_internal_id/)).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByText('好, 我试试'))
+    await waitFor(() => {
+      expect(acceptSpy).toHaveBeenCalledWith(454)
+      expect(screen.getByTestId('loc-probe').textContent).toBe('/mistakes')
+    })
+    unmount()
+
+    vi.spyOn(api, 'acceptSuggestion').mockResolvedValueOnce({
+      ok: true,
+      action: { type: 'generate_practice', navigate_to: 'Practice' },
+      result: { practice_set_id: 33 },
+    } as any)
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <LocationProbe />
+        <TutorCard
+          suggestion={{
+            id: 455,
+            suggestion_id: 's_455',
+            kind: 'pattern_drill',
+            wording: '练 3 道化合价交叉法？',
+            rationale: 'pattern_drill',
+            evidence_refs: { subject: '科学', occurrences: 3 },
+            accept_action: { type: 'generate_practice', navigate_to: 'Practice' },
+            profile_version: 12,
+            created_at: '2026-12-28T01:00:00Z',
+          }}
+          onResolved={vi.fn()}
+        />
+      </MemoryRouter>
+    )
+
+    fireEvent.click(screen.getByText('好, 我试试'))
+    await waitFor(() => {
+      expect(screen.getByTestId('loc-probe').textContent).toBe('/practice?set=33')
+    })
   })
 })

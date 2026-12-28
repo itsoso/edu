@@ -55,7 +55,7 @@ export default function TutorCard({ suggestion, onResolved, onSnoozed }: Props) 
       const result = res.result || {}
       // 解析跳转
       const navTarget: string | undefined =
-        action.navigate_to || result.navigate_to
+        action.navigate_to || action.target || result.navigate_to
       if (action.type === 'generate_practice' && result.practice_set_id) {
         fadeOutThen(() => {
           onResolved()
@@ -130,25 +130,39 @@ export default function TutorCard({ suggestion, onResolved, onSnoozed }: Props) 
     const ev = suggestion.evidence_refs
     if (!ev) return null
     if (Array.isArray(ev)) {
-      if (ev.length === 0) return null
+      const lines = ev.slice(0, 5).filter((it) => typeof it === 'string') as string[]
+      if (lines.length === 0) return null
       return (
         <View style={styles.evidenceBox}>
-          {ev.slice(0, 5).map((it, idx) => (
+          {lines.map((it, idx) => (
             <Text key={idx} style={styles.evidenceLine}>
-              · {typeof it === 'string' ? it : JSON.stringify(it)}
+              · {it}
             </Text>
           ))}
         </View>
       )
     }
     if (typeof ev === 'object') {
-      const entries = Object.entries(ev).slice(0, 5)
-      if (entries.length === 0) return null
+      const lines: string[] = []
+      if (ev.subject) lines.push(`涉及学科：${ev.subject}`)
+      if (ev.knowledge_point) lines.push(`知识点：${ev.knowledge_point}`)
+      if (ev.pattern_description) lines.push(`反复卡点：${ev.pattern_description}`)
+      if (typeof ev.occurrences === 'number') lines.push(`近期出现：${ev.occurrences} 次`)
+      if (typeof ev.age_days === 'number') lines.push(`距上次复习：${ev.age_days} 天`)
+      const m =
+        typeof ev.mastery === 'number'
+          ? ev.mastery
+          : typeof ev.avg_mastery === 'number'
+            ? ev.avg_mastery
+            : null
+      if (m !== null) lines.push(`当前掌握度：约 ${Math.round(m * 100)}%`)
+      if (ev.goal_text) lines.push(`本周目标：${ev.goal_text}`)
+      if (lines.length === 0) return null
       return (
         <View style={styles.evidenceBox}>
-          {entries.map(([k, v]) => (
-            <Text key={k} style={styles.evidenceLine}>
-              · {k}: {typeof v === 'string' ? v : JSON.stringify(v)}
+          {lines.map((line, idx) => (
+            <Text key={idx} style={styles.evidenceLine}>
+              · {line}
             </Text>
           ))}
         </View>

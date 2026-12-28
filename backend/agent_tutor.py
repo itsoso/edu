@@ -334,6 +334,7 @@ def _generate_wording(decision: dict) -> str:
             [{"role": "user", "content": prompt}],
             max_tokens=LLM_MAX_TOKENS_WORDING,
             temperature=0.4,
+            disable_thinking=True,
         )
         text = text.strip().strip('"').strip("「」").strip()
         if 5 < len(text) < 200:

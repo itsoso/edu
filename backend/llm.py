@@ -97,6 +97,7 @@ class LLMClient:
         response_format_json: bool = False,
         timeout: float = 180.0,
         max_retries: int = 2,
+        disable_thinking: bool = False,
     ) -> str:
         if not self.configured():
             raise LLMError("LLM not configured: set EDU_LLM_API_KEY")
@@ -109,6 +110,8 @@ class LLMClient:
         if response_format_json:
             # OpenAI 兼容: 某些网关支持
             payload["response_format"] = {"type": "json_object"}
+        if disable_thinking:
+            payload["enable_thinking"] = False
 
         url = f"{self.base_url}/chat/completions"
         client = self._get_http_client()
@@ -116,6 +119,13 @@ class LLMClient:
         for attempt in range(max(0, max_retries) + 1):
             try:
                 resp = client.post(url, json=payload, headers=self._headers(), timeout=timeout)
+                if (
+                    resp.status_code == 400
+                    and "enable_thinking" in payload
+                ):
+                    # 兼容不支持 enable_thinking 字段的 OpenAI 网关：静默去参后重发一次
+                    payload.pop("enable_thinking", None)
+                    resp = client.post(url, json=payload, headers=self._headers(), timeout=timeout)
                 if resp.status_code in _TRANSIENT_HTTP_STATUSES and attempt < max_retries:
                     delay = _retry_delay_seconds(attempt, resp.headers.get("Retry-After"))
                     if delay > 0:

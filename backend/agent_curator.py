@@ -317,6 +317,7 @@ def _generate_rationale(item: dict) -> str:
             [{"role": "user", "content": prompt}],
             max_tokens=LLM_MAX_TOKENS_RATIONALE,
             temperature=0.5,
+            disable_thinking=True,
         )
         text = text.strip().strip('"').strip("「」")[:80]
         return text or fallback

@@ -7,6 +7,46 @@ type Props = {
   onResolved: () => void
 }
 
+function formatEvidenceLines(ev: any): string[] {
+  if (!ev) return []
+  if (Array.isArray(ev)) {
+    return ev
+      .slice(0, 5)
+      .map((it) => (typeof it === 'string' ? it : ''))
+      .filter(Boolean)
+  }
+  if (typeof ev !== 'object') return [String(ev)]
+  const lines: string[] = []
+  if (ev.subject) lines.push(`涉及学科：${ev.subject}`)
+  if (ev.knowledge_point) lines.push(`知识点：${ev.knowledge_point}`)
+  if (ev.pattern_description) lines.push(`反复卡点：${ev.pattern_description}`)
+  if (typeof ev.occurrences === 'number') lines.push(`近期出现：${ev.occurrences} 次`)
+  if (typeof ev.age_days === 'number') lines.push(`距上次复习：${ev.age_days} 天`)
+  const m = typeof ev.mastery === 'number' ? ev.mastery : typeof ev.avg_mastery === 'number' ? ev.avg_mastery : null
+  if (m !== null) lines.push(`当前掌握度：约 ${Math.round(m * 100)}%`)
+  if (ev.goal_text) lines.push(`本周目标：${ev.goal_text}`)
+  return lines
+}
+
+function webPathForTarget(target?: string): string | null {
+  switch (target) {
+    case 'Mistakes':
+      return '/mistakes'
+    case 'Practice':
+      return '/practice'
+    case 'Plan':
+      return '/plan'
+    case 'Desk':
+      return '/desk'
+    case 'Feynman':
+      return '/feynman'
+    case 'Insights':
+      return '/insights'
+    default:
+      return null
+  }
+}
+
 export default function TutorCard({ suggestion, onResolved }: Props) {
   const nav = useNavigate()
   const [menuOpen, setMenuOpen] = useState(false)
@@ -31,20 +71,21 @@ export default function TutorCard({ suggestion, onResolved }: Props) {
 
   function handleAcceptResult(action: any, result: any) {
     const t = action?.type || suggestion.accept_action?.type
+    const navTarget: string | undefined =
+      action?.navigate_to ||
+      action?.target ||
+      result?.navigate_to ||
+      suggestion.accept_action?.navigate_to ||
+      suggestion.accept_action?.target
     if (t === 'generate_practice') {
       const pid = result?.practice_set_id
-      if (pid) nav(`/practice`)
-      else nav('/practice')
+      nav(pid ? `/practice?set=${pid}` : '/practice')
       return
     }
-    if (t === 'navigate') {
-      const target = action?.target || suggestion.accept_action?.target
-      if (target === 'Mistakes') nav('/mistakes')
-      else if (target === 'Practice') nav('/practice')
-      else if (target === 'Plan') nav('/plan')
-      return
+    const path = webPathForTarget(navTarget)
+    if (path) {
+      nav(path)
     }
-    // acknowledge: 不跳
   }
 
   async function dismiss(reason?: string) {
@@ -129,13 +170,22 @@ export default function TutorCard({ suggestion, onResolved }: Props) {
         <summary className="cursor-pointer text-indigo-600 select-none">
           为什么是这条? →
         </summary>
-        <div className="mt-2 space-y-2">
-          <div className="text-slate-700 leading-relaxed">{suggestion.rationale}</div>
-          {suggestion.evidence_refs && (
-            <pre className="text-xs bg-white/60 border border-indigo-100 rounded p-2 overflow-auto text-slate-600">
-              {JSON.stringify(suggestion.evidence_refs, null, 2)}
-            </pre>
-          )}
+        <div className="mt-2 space-y-1.5">
+          {(() => {
+            const lines = formatEvidenceLines(suggestion.evidence_refs)
+            if (lines.length > 0) {
+              return (
+                <ul className="space-y-1 rounded bg-white/70 border border-indigo-100 p-2.5 text-xs text-slate-700">
+                  {lines.map((line, idx) => (
+                    <li key={idx}>· {line}</li>
+                  ))}
+                </ul>
+              )
+            }
+            return (
+              <div className="text-slate-700 leading-relaxed">{suggestion.rationale}</div>
+            )
+          })()}
         </div>
       </details>
 

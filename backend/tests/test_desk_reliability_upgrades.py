@@ -499,3 +499,46 @@ def test_feynman_returns_source_context_and_auto_completes_curated_item(client, 
 
     cur_after = client.get("/api/curator/today").get_json()["items"]
     assert cur_after[0]["status"] == "completed"
+
+
+def test_llm_chat_disable_thinking_and_400_fallback(monkeypatch):
+    import llm as llm_mod
+
+    c = llm_mod.LLMClient()
+    c.api_key = "test-key"
+    c.base_url = "https://example.invalid/v1"
+    c.model = "qwen3.8-max"
+
+    seen_payloads: list[dict] = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, body: dict):
+            self.status_code = status_code
+            self._body = body
+            self.headers = {}
+            self.text = str(body)
+
+        def json(self):
+            return self._body
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                import httpx
+                req = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+                resp = httpx.Response(self.status_code, request=req, text=self.text)
+                raise httpx.HTTPStatusError("err", request=req, response=resp)
+
+    class FakeClient:
+        def post(self, url, json, headers, timeout):
+            seen_payloads.append(dict(json))
+            # 第一次带 enable_thinking 时模拟第三方网关返回 400，验证自动去参重试
+            if len(seen_payloads) == 1:
+                return FakeResp(400, {"error": "unknown field enable_thinking"})
+            return FakeResp(200, {"choices": [{"message": {"content": "直接回答"}}]})
+
+    monkeypatch.setattr(c, "_get_http_client", lambda: FakeClient())
+    out = c.chat([{"role": "user", "content": "hi"}], disable_thinking=True)
+    assert out == "直接回答"
+    assert len(seen_payloads) == 2
+    assert seen_payloads[0].get("enable_thinking") is False
+    assert "enable_thinking" not in seen_payloads[1]

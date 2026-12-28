@@ -26,7 +26,7 @@ export default function Practice() {
   const [completionAction, setCompletionAction] = useState<NextAction | null>(null)
   const [completionActionLoaded, setCompletionActionLoaded] = useState(false)
   const completionTrackedSetIdRef = useRef<number | null>(null)
-  const requestedSetId = Number(searchParams.get('set') || 0)
+  const requestedSetId = Number(searchParams.get('set') || searchParams.get('openSetId') || 0)
   const activeSetCompleted =
     !!active &&
     active.status === 'done' &&
