@@ -688,6 +688,28 @@ CREATE TABLE IF NOT EXISTS desk_fire_mastery (
 );
 CREATE INDEX IF NOT EXISTS idx_desk_fire_mastery_due
     ON desk_fire_mastery(owner_user_id, next_review_date);
+
+-- 下一笔 · 桌面实时伴读生词本与学术术语收藏 (论文精读/英语做题一键收集，支持遮挡自测与已掌握打卡)
+CREATE TABLE IF NOT EXISTS desk_vocab (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_user_id INTEGER NOT NULL,
+    word          TEXT    NOT NULL,
+    word_key      TEXT    NOT NULL,
+    phonetic      TEXT    DEFAULT '',
+    meaning       TEXT    NOT NULL,
+    note          TEXT    DEFAULT '',
+    context_en    TEXT    DEFAULT '',
+    source_title  TEXT    DEFAULT '',
+    mode          TEXT    DEFAULT 'auto',
+    seen_count    INTEGER NOT NULL DEFAULT 1,
+    mastered      INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT    DEFAULT CURRENT_TIMESTAMP,
+    updated_at    TEXT    DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(owner_user_id, word_key),
+    FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_desk_vocab_owner
+    ON desk_vocab(owner_user_id, mastered, updated_at DESC);
 """
 
 

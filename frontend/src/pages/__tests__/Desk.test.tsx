@@ -2318,4 +2318,140 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       Object.defineProperty(window, 'SpeechSynthesisUtterance', { configurable: true, value: origUtter })
     }
   })
+
+  it('Build 58: DeskWebTranslatePanel 支持术语卡 +⭐ 收藏生词本、遮挡自测与翻页历史 0ms 秒回看', async () => {
+    const trSpy = vi
+      .spyOn(api, 'translateDeskSession')
+      .mockResolvedValueOnce({
+        status: 'ok',
+        mode: 'paper',
+        latency_ms: 1100,
+        translation: {
+          legible: true,
+          detected_kind: 'paper',
+          title: 'PageOne',
+          summary: '第一页讲注意力机制。',
+          paragraphs: [{ en: 'Attention maps queries.', zh: '注意力机制映射查询。' }],
+          glossary: [{ word: 'attention', phonetic: '/əˈtenʃən/', meaning: '注意力', note: '核心词' }],
+          key_sentence: null,
+          exam_tip: '',
+        },
+      })
+      .mockResolvedValueOnce({
+        status: 'ok',
+        mode: 'paper',
+        latency_ms: 1050,
+        translation: {
+          legible: true,
+          detected_kind: 'paper',
+          title: 'PageTwo',
+          summary: '第二页讲缩放律。',
+          paragraphs: [{ en: 'Scale matters.', zh: '规模很重要。' }],
+          glossary: [],
+          key_sentence: null,
+          exam_tip: '',
+        },
+      })
+    const vocabListSpy = vi
+      .spyOn(api, 'listDeskVocab')
+      .mockResolvedValueOnce({ active_count: 0, mastered_count: 0, items: [] })
+      .mockResolvedValue({
+        active_count: 1,
+        mastered_count: 0,
+        items: [
+          {
+            id: 501,
+            word: 'attention',
+            phonetic: '/əˈtenʃən/',
+            meaning: '注意力',
+            note: '核心词',
+            context_en: 'Attention maps queries.',
+            source_title: 'PageOne',
+            mode: 'paper',
+            seen_count: 1,
+            mastered: false,
+            created_at: '2026-12-28',
+            updated_at: '2026-12-28',
+          },
+        ],
+      })
+    const saveVocabSpy = vi.spyOn(api, 'saveDeskVocab').mockResolvedValue({
+      ok: true,
+      existed: false,
+      item: {
+        id: 501,
+        word: 'attention',
+        phonetic: '/əˈtenʃən/',
+        meaning: '注意力',
+        note: '核心词',
+        context_en: 'Attention maps queries.',
+        source_title: 'PageOne',
+        mode: 'paper',
+        seen_count: 1,
+        mastered: false,
+        created_at: '2026-12-28',
+        updated_at: '2026-12-28',
+      },
+    })
+    const updateVocabSpy = vi.spyOn(api, 'updateDeskVocab').mockResolvedValue({
+      ok: true,
+      item: {
+        id: 501,
+        word: 'attention',
+        phonetic: '/əˈtenʃən/',
+        meaning: '注意力',
+        note: '核心词',
+        context_en: '',
+        source_title: 'PageOne',
+        mode: 'paper',
+        seen_count: 1,
+        mastered: true,
+        created_at: '2026-12-28',
+        updated_at: '2026-12-28',
+      },
+    })
+
+    render(
+      <DeskWebTranslatePanel
+        sessionId="desk_b58"
+        cameraConnected
+        paused={false}
+      />
+    )
+
+    // 连续翻译 2 页
+    fireEvent.click(screen.getByRole('button', { name: '📖 译当前画面' }))
+    expect(await screen.findByText('第一页讲注意力机制。')).toBeInTheDocument()
+
+    // 点术语卡旁 +⭐ 收藏生词
+    fireEvent.click(screen.getByRole('button', { name: '+⭐' }))
+    await waitFor(() => {
+      expect(saveVocabSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ word: 'attention', meaning: '注意力' })
+      )
+      expect(screen.getByRole('button', { name: '⭐ 已收' })).toBeInTheDocument()
+    })
+
+    // 翻页翻译第 2 页 -> 历史快切条出现，点第 1 页胶囊 0ms 切回且不额外调 API
+    fireEvent.click(screen.getByRole('button', { name: '📖 译当前画面' }))
+    expect(await screen.findByText('第二页讲缩放律。')).toBeInTheDocument()
+    expect(screen.getByText('🕘 本次记录：')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /PageOne/ }))
+    expect(screen.getByText('第一页讲注意力机制。')).toBeInTheDocument()
+    expect(trSpy).toHaveBeenCalledTimes(2)
+
+    // 打开生词本抽屉 -> 开启遮挡自测 -> 点「✓ 记住了」
+    fireEvent.click(screen.getByRole('button', { name: /⭐ 生词本/ }))
+    await waitFor(() => {
+      expect(vocabListSpy).toHaveBeenCalled()
+      expect(screen.getByText('⭐ 我的伴读生词本')).toBeInTheDocument()
+    })
+    fireEvent.click(screen.getByRole('button', { name: '🙈 遮挡自测' }))
+    expect(screen.getByText('点击显示释义（先回忆一下）')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '✓ 记住了' }))
+    await waitFor(() => {
+      expect(updateVocabSpy).toHaveBeenCalledWith(501, true)
+    })
+  })
 })

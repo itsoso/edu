@@ -4,6 +4,7 @@ import {
   DeskCheckWorkResult,
   DeskTranslateMode,
   DeskTranslationResult,
+  DeskVocabItem,
 } from '../api'
 import MathText from './MathText'
 import {
@@ -50,6 +51,17 @@ const KIND_BADGES: Record<string, string> = {
 
 const QUICK_ASKS = ['拆解最难那句', '提炼核心论点', '解释重点词搭配']
 
+type PanelHistoryItem = {
+  id: number
+  kind: 'translate' | 'check'
+  label: string
+  timeStr: string
+  result: DeskTranslationResult | null
+  checkResult: DeskCheckWorkResult | null
+  wasCropped: boolean
+  qaList: Array<{ q: string; a: string; quote?: string }>
+}
+
 /**
  * 桌面实时翻译 & 论文/英语伴读面板：
  * - 支持一键译当前实时画面、点图局部裁段精译、高清拍译（1440px 小字论文）、翻页自动译（2ms 指纹去重、不动零消耗）；
@@ -90,9 +102,24 @@ export default function DeskWebTranslatePanel({
   const [askLoading, setAskLoading] = useState(false)
   const [qaList, setQaList] = useState<Array<{ q: string; a: string; quote?: string }>>([])
   const [dictatingFor, setDictatingFor] = useState<'check' | 'ask' | null>(null)
+  const [history, setHistory] = useState<PanelHistoryItem[]>([])
+  const [activeHistoryId, setActiveHistoryId] = useState<number | null>(null)
+  const [vocabOpen, setVocabOpen] = useState(false)
+  const [vocabFilter, setVocabFilter] = useState<'active' | 'mastered'>('active')
+  const [vocabItems, setVocabItems] = useState<DeskVocabItem[]>([])
+  const [vocabActiveCount, setVocabActiveCount] = useState(0)
+  const [vocabMasteredCount, setVocabMasteredCount] = useState(0)
+  const [vocabLoading, setVocabLoading] = useState(false)
+  const [savedVocabKeys, setSavedVocabKeys] = useState<Record<string, boolean>>({})
+  const [savingVocabKeys, setSavingVocabKeys] = useState<Record<string, boolean>>({})
+  const [vocabQuizHide, setVocabQuizHide] = useState(false)
+  const [vocabRevealed, setVocabRevealed] = useState<Record<number, boolean>>({})
 
   const inFlightRef = useRef(false)
   const reqGenRef = useRef(0)
+  const historySeqRef = useRef(0)
+  const activeHistoryIdRef = useRef<number | null>(null)
+  activeHistoryIdRef.current = activeHistoryId
   const mountedRef = useRef(true)
   const lastHandledCropIdRef = useRef(0)
   const hdTargetRevRef = useRef<number | null>(null)
@@ -100,6 +127,8 @@ export default function DeskWebTranslatePanel({
   const hdTimerRef = useRef<number | null>(null)
   const dictationHandleRef = useRef<{ stop: () => void; cancel: () => void } | null>(null)
   const savingMistakeRef = useRef<Record<number, boolean>>({})
+  const savingVocabRef = useRef<Record<string, boolean>>({})
+  const vocabReqGenRef = useRef(0)
   const ttsAutoRef = useRef(ttsAuto)
   ttsAutoRef.current = ttsAuto
   const checkNoteRef = useRef(checkNote)
@@ -109,9 +138,35 @@ export default function DeskWebTranslatePanel({
   const speechOk = isWebSpeechSupported()
   const dictationOk = isWebDictationSupported()
 
+  const refreshVocab = useCallback(async (status: 'active' | 'mastered' = 'active') => {
+    const vGen = ++vocabReqGenRef.current
+    setVocabLoading(true)
+    try {
+      const res = await api.listDeskVocab(status, 60)
+      if (!mountedRef.current || vGen !== vocabReqGenRef.current) return
+      setVocabItems(res.items || [])
+      setVocabActiveCount(res.active_count || 0)
+      setVocabMasteredCount(res.mastered_count || 0)
+      if (status === 'active') {
+        const keyMap: Record<string, boolean> = {}
+        for (const it of res.items || []) {
+          keyMap[it.word.toLowerCase()] = true
+        }
+        setSavedVocabKeys((prev) => ({ ...prev, ...keyMap }))
+      }
+    } catch {
+      /* 生词本加载失败不阻断核心翻译/核对 */
+    } finally {
+      if (mountedRef.current && vGen === vocabReqGenRef.current) {
+        setVocabLoading(false)
+      }
+    }
+  }, [])
+
   useEffect(() => {
     mountedRef.current = true
     const unsubTts = subscribeWebTts((enabled) => setTtsAuto(enabled))
+    void refreshVocab('active')
     return () => {
       unsubTts()
       mountedRef.current = false
@@ -124,7 +179,7 @@ export default function DeskWebTranslatePanel({
         hdTimerRef.current = null
       }
     }
-  }, [])
+  }, [refreshVocab])
 
   useEffect(() => {
     reqGenRef.current += 1
@@ -146,8 +201,33 @@ export default function DeskWebTranslatePanel({
     savingMistakeRef.current = {}
     setSavingMistakeMap({})
     setQaList([])
+    setHistory([])
+    setActiveHistoryId(null)
     setError(null)
   }, [sessionId])
+
+  const pushHistory = useCallback((entry: Omit<PanelHistoryItem, 'id' | 'timeStr'>) => {
+    const id = ++historySeqRef.current
+    const now = new Date()
+    const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+    const full: PanelHistoryItem = { ...entry, id, timeStr }
+    setHistory((prev) => [full, ...prev].slice(0, 12))
+    setActiveHistoryId(id)
+  }, [])
+
+  const handleSelectHistory = (item: PanelHistoryItem) => {
+    reqGenRef.current += 1
+    inFlightRef.current = false
+    setLoading(false)
+    setResult(item.result)
+    setCheckResult(item.checkResult)
+    setWasCropped(item.wasCropped)
+    setQaList(item.qaList)
+    setRevealedExp({})
+    setSavedMistakes({})
+    setActiveHistoryId(item.id)
+    setError(null)
+  }
 
   const runTranslate = useCallback(
     async (opts?: {
@@ -198,14 +278,23 @@ export default function DeskWebTranslatePanel({
           return
         }
         if (res.status === 'ok' && res.translation) {
+          const croppedFlag = Boolean(res.cropped || opts?.cropRegion)
           setResult(res.translation)
           setCheckResult(null)
           setRevealedExp({})
           setSavedMistakes({})
           setLatencyMs(res.latency_ms ?? null)
-          setWasCropped(Boolean(res.cropped || opts?.cropRegion))
+          setWasCropped(croppedFlag)
           setQaList([])
           setError(null)
+          pushHistory({
+            kind: 'translate',
+            label: (res.translation.title || res.translation.summary || '英文精译').slice(0, 14),
+            result: res.translation,
+            checkResult: null,
+            wasCropped: croppedFlag,
+            qaList: [],
+          })
           if (isAuto) {
             setAutoHint(`已自动同步新页 · ${new Date().toLocaleTimeString()}`)
           }
@@ -298,13 +387,25 @@ export default function DeskWebTranslatePanel({
           return
         }
         if (res.ok && res.check) {
+          const croppedFlag = Boolean(res.cropped || opts?.cropRegion)
           setCheckResult(res.check)
           setRevealedExp({})
           setSavedMistakes({})
           setLatencyMs(res.latency_ms ?? null)
-          setWasCropped(Boolean(res.cropped || opts?.cropRegion))
+          setWasCropped(croppedFlag)
           setQaList([])
           setError(null)
+          const wrongCnt = res.check.items.filter(
+            (it) => it.verdict === 'incorrect' || it.verdict === 'partial'
+          ).length
+          pushHistory({
+            kind: 'check',
+            label: `${res.check.subject || '作业'}${wrongCnt > 0 ? ` ${wrongCnt}处待改` : ' ✓'}`,
+            result: null,
+            checkResult: res.check,
+            wasCropped: croppedFlag,
+            qaList: [],
+          })
           if (isAuto) {
             setAutoHint(`已自动核对新笔迹 · ${new Date().toLocaleTimeString()}`)
           }
@@ -454,7 +555,14 @@ export default function DeskWebTranslatePanel({
         ? await api.askDeskTranslation(sessionId, q, mode, askCtx)
         : await api.askDeskTranslationStandalone(q, askCtx, mode)
       if (!mountedRef.current || askGen !== reqGenRef.current) return
-      setQaList((prev) => [...prev, { q, a: res.answer, quote: res.highlight_quote }])
+      const nextEntry = { q, a: res.answer, quote: res.highlight_quote }
+      setQaList((prev) => [...prev, nextEntry])
+      const curHistId = activeHistoryIdRef.current
+      if (curHistId !== null) {
+        setHistory((prev) =>
+          prev.map((h) => (h.id === curHistId ? { ...h, qaList: [...h.qaList, nextEntry] } : h))
+        )
+      }
       setAskInput('')
       if (ttsAutoRef.current && res.answer) {
         speakDeskText(res.answer)
@@ -546,6 +654,76 @@ export default function DeskWebTranslatePanel({
           return next
         })
       }
+    }
+  }
+
+  const handleSaveVocab = async (g: {
+    word: string
+    phonetic?: string
+    meaning: string
+    note?: string
+  }) => {
+    const key = g.word.trim().toLowerCase()
+    if (!key || savingVocabRef.current[key]) return
+    savingVocabRef.current[key] = true
+    setSavingVocabKeys((prev) => ({ ...prev, [key]: true }))
+    try {
+      const res = await api.saveDeskVocab({
+        word: g.word,
+        phonetic: g.phonetic,
+        meaning: g.meaning,
+        note: g.note,
+        context_en: result?.key_sentence?.en || result?.paragraphs?.[0]?.en || '',
+        source_title: result?.title || '',
+        mode: modeRef.current,
+      })
+      if (mountedRef.current && res?.ok) {
+        setSavedVocabKeys((prev) => ({ ...prev, [key]: true }))
+        void refreshVocab(vocabFilter)
+      }
+    } catch (e: any) {
+      if (mountedRef.current) setError(e?.message || '收藏生词失败')
+    } finally {
+      delete savingVocabRef.current[key]
+      if (mountedRef.current) {
+        setSavingVocabKeys((prev) => {
+          const next = { ...prev }
+          delete next[key]
+          return next
+        })
+      }
+    }
+  }
+
+  const handleToggleVocabMastered = async (item: DeskVocabItem) => {
+    try {
+      await api.updateDeskVocab(item.id, !item.mastered)
+      if (!mountedRef.current) return
+      const key = item.word.toLowerCase()
+      setSavedVocabKeys((prev) => {
+        const next = { ...prev }
+        if (!item.mastered) delete next[key]
+        else next[key] = true
+        return next
+      })
+      void refreshVocab(vocabFilter)
+    } catch (e: any) {
+      if (mountedRef.current) setError(e?.message || '更新生词状态失败，请稍后重试')
+    }
+  }
+
+  const handleDeleteVocab = async (item: DeskVocabItem) => {
+    try {
+      await api.deleteDeskVocab(item.id)
+      if (!mountedRef.current) return
+      setSavedVocabKeys((prev) => {
+        const next = { ...prev }
+        delete next[item.word.toLowerCase()]
+        return next
+      })
+      void refreshVocab(vocabFilter)
+    } catch (e: any) {
+      if (mountedRef.current) setError(e?.message || '删除生词失败，请稍后重试')
     }
   }
 
@@ -720,7 +898,172 @@ export default function DeskWebTranslatePanel({
             onChange={(e) => void handleUploadFile(e)}
           />
         </label>
+        <button
+          type="button"
+          onClick={() => {
+            const next = !vocabOpen
+            setVocabOpen(next)
+            if (next) void refreshVocab(vocabFilter)
+          }}
+          className={`rounded-xl border px-3 py-1.5 font-medium transition ${
+            vocabOpen
+              ? 'border-amber-300/70 bg-[#2f3b1e] text-[#f7f4cf]'
+              : 'border-[#2b574c] bg-[#112c26] text-[#c4e0d3]'
+          }`}
+        >
+          ⭐ 生词本{vocabActiveCount > 0 ? ` (${vocabActiveCount})` : ''}
+        </button>
       </div>
+
+      {/* 🕘 本次翻页/核对历史快切条（0ms 切回上一页/上一题） */}
+      {history.length > 1 && (
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[11px]">
+          <span className="shrink-0 text-[#7fa798]">🕘 本次记录：</span>
+          {history.map((h) => {
+            const active = h.id === activeHistoryId
+            return (
+              <button
+                key={h.id}
+                type="button"
+                onClick={() => handleSelectHistory(h)}
+                className={`shrink-0 rounded-full border px-2.5 py-0.5 transition ${
+                  active
+                    ? 'border-[#daf1ce] bg-[#daf1ce] font-semibold text-[#11392e]'
+                    : 'border-[#264f45] bg-[#0e2620] text-[#b2d3c4] hover:border-emerald-300/50'
+                }`}
+              >
+                {h.kind === 'check' ? '✅ ' : '📖 '}
+                {h.label} · {h.timeStr}
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      {/* ⭐ 伴读生词本与遮挡自测抽屉 */}
+      {vocabOpen && (
+        <div className="rounded-xl border border-amber-300/30 bg-[#0d241e] p-3 space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <span className="font-semibold text-amber-200">⭐ 我的伴读生词本</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setVocabFilter('active')
+                  void refreshVocab('active')
+                }}
+                className={`rounded-md border px-2 py-0.5 text-[11px] ${
+                  vocabFilter === 'active'
+                    ? 'border-emerald-300/70 bg-[#174638] text-[#e6faef]'
+                    : 'border-[#275147] text-[#9fc3b4]'
+                }`}
+              >
+                待复习 ({vocabActiveCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setVocabFilter('mastered')
+                  void refreshVocab('mastered')
+                }}
+                className={`rounded-md border px-2 py-0.5 text-[11px] ${
+                  vocabFilter === 'mastered'
+                    ? 'border-emerald-300/70 bg-[#174638] text-[#e6faef]'
+                    : 'border-[#275147] text-[#9fc3b4]'
+                }`}
+              >
+                已掌握 ({vocabMasteredCount})
+              </button>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setVocabQuizHide((v) => !v)
+                setVocabRevealed({})
+              }}
+              className={`rounded-md border px-2 py-0.5 text-[11px] ${
+                vocabQuizHide
+                  ? 'border-amber-300/70 bg-amber-950/50 text-amber-200'
+                  : 'border-[#275147] text-[#b4d6c7]'
+              }`}
+            >
+              {vocabQuizHide ? '🙈 遮挡自测 · 开' : '🙈 遮挡自测'}
+            </button>
+          </div>
+          {vocabLoading ? (
+            <div className="text-[11px] text-[#83ad9d]">加载生词本中…</div>
+          ) : vocabItems.length === 0 ? (
+            <div className="text-[11px] text-[#83ad9d]">
+              {vocabFilter === 'active'
+                ? '暂无待复习生词，翻译论文或英语题后点词汇卡旁的「+⭐」即可一键收藏。'
+                : '暂无已掌握生词。'}
+            </div>
+          ) : (
+            <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
+              {vocabItems.map((v) => {
+                const hidden = vocabQuizHide && !vocabRevealed[v.id]
+                return (
+                  <div
+                    key={v.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#21483e] bg-[#102b24] px-2.5 py-2"
+                  >
+                    <div
+                      className="min-w-0 flex-1 cursor-pointer"
+                      onClick={() => {
+                        if (hidden) setVocabRevealed((p) => ({ ...p, [v.id]: true }))
+                      }}
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-[#daf1ce]">{v.word}</span>
+                        {v.phonetic && (
+                          <span className="text-[11px] text-[#7ea797]">{v.phonetic}</span>
+                        )}
+                        {v.seen_count > 1 && (
+                          <span className="rounded bg-black/25 px-1.5 text-[10px] text-amber-200/90">
+                            遇 {v.seen_count} 次
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-[#cde6da]">
+                        {hidden ? '点击显示释义（先回忆一下）' : v.meaning}
+                      </div>
+                      {!hidden && v.note && (
+                        <div className="text-[10px] text-[#83ad9d]">{v.note}</div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {speechOk && (
+                        <button
+                          type="button"
+                          onClick={() => speakEnglishText(v.word)}
+                          className="rounded-md border border-[#2a5449] px-1.5 py-0.5 text-[11px] text-[#cde6da]"
+                        >
+                          🔊
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleVocabMastered(v)}
+                        className="rounded-md border border-emerald-400/40 bg-[#143b30] px-2 py-0.5 text-[11px] text-emerald-200"
+                      >
+                        {v.mastered ? '↺ 重练' : '✓ 记住了'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteVocab(v)}
+                        title="移除"
+                        className="rounded-md border border-[#2a5449] px-1.5 py-0.5 text-[11px] text-[#8cb3a4] hover:text-rose-200"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* 可选作答补充条（如“第一题我写了B”，不填则直接识别纸面手写） */}
       {sessionId && cameraConnected && (
@@ -1055,21 +1398,45 @@ export default function DeskWebTranslatePanel({
                 🔤 重点术语 & 生词{speechOk ? '（点词听发音）' : ''}
               </div>
               <div className="flex flex-wrap gap-2">
-                {result.glossary.map((g, i) => (
-                  <button
-                    key={`${g.word}-${i}`}
-                    type="button"
-                    onClick={() => speechOk && speakEnglishText(g.word)}
-                    className="rounded-xl border border-[#275147] bg-[#102b24] px-2.5 py-1.5 text-left transition hover:border-emerald-300/60"
-                  >
-                    <div className="flex items-center gap-1.5 text-xs">
-                      <span className="font-semibold text-[#daf1ce]">{g.word}</span>
-                      {g.phonetic && <span className="text-[11px] text-[#7ca595]">{g.phonetic}</span>}
+                {result.glossary.map((g, i) => {
+                  const vKey = g.word.trim().toLowerCase()
+                  const isSaved = Boolean(savedVocabKeys[vKey])
+                  const isSaving = Boolean(savingVocabKeys[vKey])
+                  return (
+                    <div
+                      key={`${g.word}-${i}`}
+                      className="flex items-start gap-2 rounded-xl border border-[#275147] bg-[#102b24] px-2.5 py-1.5 text-left"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => speechOk && speakEnglishText(g.word)}
+                        className="text-left hover:opacity-90"
+                      >
+                        <div className="flex items-center gap-1.5 text-xs">
+                          <span className="font-semibold text-[#daf1ce]">{g.word}</span>
+                          {g.phonetic && (
+                            <span className="text-[11px] text-[#7ca595]">{g.phonetic}</span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-[#cde6da]">{g.meaning}</div>
+                        {g.note && <div className="text-[10px] text-[#83ad9d]">{g.note}</div>}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSaving}
+                        onClick={() => void handleSaveVocab(g)}
+                        title={isSaved ? '再次巩固收藏' : '收藏到生词本'}
+                        className={`shrink-0 rounded-lg border px-1.5 py-0.5 text-[10px] font-semibold ${
+                          isSaved
+                            ? 'border-amber-300/60 bg-amber-950/50 text-amber-200'
+                            : 'border-[#2e5d51] bg-[#14372d] text-[#c5e2d5] hover:border-amber-300/50'
+                        }`}
+                      >
+                        {isSaving ? '…' : isSaved ? '⭐ 已收' : '+⭐'}
+                      </button>
                     </div>
-                    <div className="text-[11px] text-[#cde6da]">{g.meaning}</div>
-                    {g.note && <div className="text-[10px] text-[#83ad9d]">{g.note}</div>}
-                  </button>
-                ))}
+                  )
+                })}
               </div>
             </div>
           )}

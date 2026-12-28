@@ -1671,6 +1671,35 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+  listDeskVocab: (status: 'active' | 'mastered' | 'all' = 'active', limit = 60) =>
+    request<DeskVocabListResponse>(`/api/desk/vocab?status=${status}&limit=${limit}`, {
+      timeoutMs: 12000,
+    }),
+  saveDeskVocab: (payload: {
+    word: string
+    meaning: string
+    phonetic?: string
+    note?: string
+    context_en?: string
+    source_title?: string
+    mode?: DeskTranslateMode
+  }) =>
+    request<{ ok: boolean; existed: boolean; item: DeskVocabItem }>('/api/desk/vocab', {
+      method: 'POST',
+      timeoutMs: 12000,
+      body: JSON.stringify(payload),
+    }),
+  updateDeskVocab: (vocabId: number, mastered: boolean) =>
+    request<{ ok: boolean; item: DeskVocabItem }>(`/api/desk/vocab/${vocabId}`, {
+      method: 'PATCH',
+      timeoutMs: 12000,
+      body: JSON.stringify({ mastered }),
+    }),
+  deleteDeskVocab: (vocabId: number) =>
+    request<{ ok: boolean; id: number }>(`/api/desk/vocab/${vocabId}`, {
+      method: 'DELETE',
+      timeoutMs: 12000,
+    }),
   checkDeskWorkStandalone: (opts: {
     studentNote?: string
     imageB64?: string
@@ -3026,4 +3055,25 @@ export type DeskCheckWorkResponse = {
   cropped?: boolean
   latency_ms?: number
   check?: DeskCheckWorkResult
+}
+
+export type DeskVocabItem = {
+  id: number
+  word: string
+  phonetic: string
+  meaning: string
+  note: string
+  context_en: string
+  source_title: string
+  mode: string
+  seen_count: number
+  mastered: boolean
+  created_at: string
+  updated_at: string
+}
+
+export type DeskVocabListResponse = {
+  active_count: number
+  mastered_count: number
+  items: DeskVocabItem[]
 }

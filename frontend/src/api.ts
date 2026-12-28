@@ -1302,6 +1302,30 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
+  listDeskVocab: (status: 'active' | 'mastered' | 'all' = 'active', limit = 60) =>
+    request<DeskVocabListResponse>(`/desk/vocab?status=${status}&limit=${limit}`),
+  saveDeskVocab: (payload: {
+    word: string
+    meaning: string
+    phonetic?: string
+    note?: string
+    context_en?: string
+    source_title?: string
+    mode?: DeskTranslateMode
+  }) =>
+    request<{ ok: boolean; existed: boolean; item: DeskVocabItem }>('/desk/vocab', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateDeskVocab: (vocabId: number, mastered: boolean) =>
+    request<{ ok: boolean; item: DeskVocabItem }>(`/desk/vocab/${vocabId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ mastered }),
+    }),
+  deleteDeskVocab: (vocabId: number) =>
+    request<{ ok: boolean; id: number }>(`/desk/vocab/${vocabId}`, {
+      method: 'DELETE',
+    }),
   checkDeskWorkStandalone: (opts: {
     studentNote?: string
     imageBlob?: Blob | null
@@ -1405,7 +1429,10 @@ export const api = {
         body: JSON.stringify({}),
       }
     ),
-  verifyDeskSolution: (sessionId: string, payload?: { draft_image_b64?: string }) =>
+  verifyDeskSolution: (
+    sessionId: string,
+    payload?: { draft_image_b64?: string; student_note?: string }
+  ) =>
     request<DeskVerificationResult>(`/desk/sessions/${sessionId}/verify-solution`, {
       method: 'POST',
       body: JSON.stringify(payload || {}),
@@ -2326,6 +2353,27 @@ export type DeskCheckWorkResponse = {
   cropped?: boolean
   latency_ms?: number
   check?: DeskCheckWorkResult
+}
+
+export type DeskVocabItem = {
+  id: number
+  word: string
+  phonetic: string
+  meaning: string
+  note: string
+  context_en: string
+  source_title: string
+  mode: string
+  seen_count: number
+  mastered: boolean
+  created_at: string
+  updated_at: string
+}
+
+export type DeskVocabListResponse = {
+  active_count: number
+  mastered_count: number
+  items: DeskVocabItem[]
 }
 
 export type DeskCameraSettings = {

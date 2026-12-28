@@ -1367,6 +1367,159 @@ def save_desk_check_mistake_standalone():
     return jsonify(result), 201
 
 
+def _serialize_vocab_row(row) -> dict[str, Any]:
+    return {
+        "id": int(row["id"]),
+        "word": str(row["word"] or ""),
+        "phonetic": str(row["phonetic"] or ""),
+        "meaning": str(row["meaning"] or ""),
+        "note": str(row["note"] or ""),
+        "context_en": str(row["context_en"] or ""),
+        "source_title": str(row["source_title"] or ""),
+        "mode": str(row["mode"] or "auto"),
+        "seen_count": int(row["seen_count"] or 1),
+        "mastered": bool(row["mastered"]),
+        "created_at": str(row["created_at"] or ""),
+        "updated_at": str(row["updated_at"] or ""),
+    }
+
+
+@bp.get("/api/desk/vocab")
+@login_required
+def list_desk_vocab():
+    """获取当前用户的桌面伴读生词本/学术术语本（支持 active/mastered/all 筛选与计数）."""
+    status = str(request.args.get("status") or "active").strip().lower()
+    if status not in ("active", "mastered", "all"):
+        status = "active"
+    try:
+        limit = max(1, min(120, int(request.args.get("limit", 60))))
+    except (TypeError, ValueError):
+        limit = 60
+
+    with db() as conn:
+        counts = conn.execute(
+            """SELECT
+                 SUM(CASE WHEN mastered = 0 THEN 1 ELSE 0 END) AS active_count,
+                 SUM(CASE WHEN mastered = 1 THEN 1 ELSE 0 END) AS mastered_count
+               FROM desk_vocab
+               WHERE owner_user_id = ?""",
+            (g.owner_id,),
+        ).fetchone()
+        if status == "active":
+            rows = conn.execute(
+                """SELECT * FROM desk_vocab
+                   WHERE owner_user_id = ? AND mastered = 0
+                   ORDER BY updated_at DESC, id DESC LIMIT ?""",
+                (g.owner_id, limit),
+            ).fetchall()
+        elif status == "mastered":
+            rows = conn.execute(
+                """SELECT * FROM desk_vocab
+                   WHERE owner_user_id = ? AND mastered = 1
+                   ORDER BY updated_at DESC, id DESC LIMIT ?""",
+                (g.owner_id, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT * FROM desk_vocab
+                   WHERE owner_user_id = ?
+                   ORDER BY mastered ASC, updated_at DESC, id DESC LIMIT ?""",
+                (g.owner_id, limit),
+            ).fetchall()
+
+    return jsonify(
+        {
+            "active_count": int((counts["active_count"] if counts else 0) or 0),
+            "mastered_count": int((counts["mastered_count"] if counts else 0) or 0),
+            "items": [_serialize_vocab_row(r) for r in rows],
+        }
+    )
+
+
+@bp.post("/api/desk/vocab")
+@login_required
+def save_desk_vocab():
+    """一键收藏生词或论文专业术语（按词形去重，再次遇到自动累加 seen_count 并恢复待复习）."""
+    payload = json_body()
+    word = str(payload.get("word") or "").strip()[:80]
+    meaning = str(payload.get("meaning") or "").strip()[:160]
+    if not word or not meaning:
+        return jsonify({"error": "word_and_meaning_required"}), 400
+    word_key = word.lower()
+    phonetic = str(payload.get("phonetic") or "").strip()[:64]
+    note = str(payload.get("note") or "").strip()[:160]
+    context_en = str(payload.get("context_en") or "").strip()[:360]
+    source_title = str(payload.get("source_title") or "").strip()[:80]
+    mode = str(payload.get("mode") or "auto").strip().lower()
+    if mode not in ("auto", "paper", "exam"):
+        mode = "auto"
+
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO desk_vocab
+               (owner_user_id, word, word_key, phonetic, meaning, note, context_en, source_title, mode)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(owner_user_id, word_key) DO UPDATE SET
+                   word = excluded.word,
+                   phonetic = CASE WHEN excluded.phonetic != '' THEN excluded.phonetic ELSE desk_vocab.phonetic END,
+                   meaning = excluded.meaning,
+                   note = CASE WHEN excluded.note != '' THEN excluded.note ELSE desk_vocab.note END,
+                   context_en = CASE WHEN excluded.context_en != '' THEN excluded.context_en ELSE desk_vocab.context_en END,
+                   source_title = CASE WHEN excluded.source_title != '' THEN excluded.source_title ELSE desk_vocab.source_title END,
+                   mode = excluded.mode,
+                   seen_count = desk_vocab.seen_count + 1,
+                   mastered = 0,
+                   updated_at = CURRENT_TIMESTAMP""",
+            (g.owner_id, word, word_key, phonetic, meaning, note, context_en, source_title, mode),
+        )
+        row = conn.execute(
+            "SELECT * FROM desk_vocab WHERE owner_user_id = ? AND word_key = ?",
+            (g.owner_id, word_key),
+        ).fetchone()
+    existed = int(row["seen_count"]) > 1
+    return jsonify({"ok": True, "existed": existed, "item": _serialize_vocab_row(row)}), (200 if existed else 201)
+
+
+@bp.patch("/api/desk/vocab/<int:vocab_id>")
+@login_required
+def update_desk_vocab(vocab_id: int):
+    """切换生词本条目的已掌握/待复习状态."""
+    payload = json_body()
+    raw_m = payload.get("mastered", True)
+    if isinstance(raw_m, str):
+        mastered = 1 if raw_m.strip().lower() in ("1", "true", "yes") else 0
+    else:
+        mastered = 1 if bool(raw_m) else 0
+    with db() as conn:
+        cur = conn.execute(
+            """UPDATE desk_vocab
+               SET mastered = ?, updated_at = CURRENT_TIMESTAMP
+               WHERE id = ? AND owner_user_id = ?""",
+            (mastered, vocab_id, g.owner_id),
+        )
+        if cur.rowcount == 0:
+            return jsonify({"error": "vocab_not_found"}), 404
+        row = conn.execute(
+            "SELECT * FROM desk_vocab WHERE id = ? AND owner_user_id = ?",
+            (vocab_id, g.owner_id),
+        ).fetchone()
+    return jsonify({"ok": True, "item": _serialize_vocab_row(row)})
+
+
+@bp.delete("/api/desk/vocab/<int:vocab_id>")
+@login_required
+def delete_desk_vocab(vocab_id: int):
+    """删除生词本条目."""
+    with db() as conn:
+        cur = conn.execute(
+            "DELETE FROM desk_vocab WHERE id = ? AND owner_user_id = ?",
+            (vocab_id, g.owner_id),
+        )
+        if cur.rowcount == 0:
+            return jsonify({"error": "vocab_not_found"}), 404
+    return jsonify({"ok": True, "id": vocab_id})
+
+
 @bp.post("/api/desk/check-work")
 @login_required
 def check_desk_work_standalone():

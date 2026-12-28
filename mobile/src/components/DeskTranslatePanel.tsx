@@ -15,6 +15,7 @@ import {
   DeskCheckWorkResult,
   DeskTranslateMode,
   DeskTranslationResult,
+  DeskVocabItem,
 } from '../lib/api'
 import { NormalizedBox } from '../lib/deskPacing'
 import {
@@ -56,6 +57,17 @@ const KIND_BADGES: Record<string, string> = {
 }
 
 const QUICK_ASKS = ['拆解最难那句', '提炼核心论点', '解释重点词搭配']
+
+type MobileHistoryItem = {
+  id: number
+  kind: 'translate' | 'check'
+  label: string
+  timeStr: string
+  result: DeskTranslationResult | null
+  checkResult: DeskCheckWorkResult | null
+  wasCropped: boolean
+  qaList: Array<{ q: string; a: string; quote?: string }>
+}
 
 async function fetchLanFrameDataUrl(lanUrl: string): Promise<string | null> {
   if (!lanUrl || !lanUrl.startsWith('http://')) return null
@@ -123,9 +135,24 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   const [askLoading, setAskLoading] = useState(false)
   const [qaList, setQaList] = useState<Array<{ q: string; a: string; quote?: string }>>([])
   const [dictatingFor, setDictatingFor] = useState<'check' | 'ask' | null>(null)
+  const [history, setHistory] = useState<MobileHistoryItem[]>([])
+  const [activeHistoryId, setActiveHistoryId] = useState<number | null>(null)
+  const [vocabOpen, setVocabOpen] = useState(false)
+  const [vocabFilter, setVocabFilter] = useState<'active' | 'mastered'>('active')
+  const [vocabItems, setVocabItems] = useState<DeskVocabItem[]>([])
+  const [vocabActiveCount, setVocabActiveCount] = useState(0)
+  const [vocabMasteredCount, setVocabMasteredCount] = useState(0)
+  const [vocabLoading, setVocabLoading] = useState(false)
+  const [savedVocabKeys, setSavedVocabKeys] = useState<Record<string, boolean>>({})
+  const [savingVocabKeys, setSavingVocabKeys] = useState<Record<string, boolean>>({})
+  const [vocabQuizHide, setVocabQuizHide] = useState(false)
+  const [vocabRevealed, setVocabRevealed] = useState<Record<number, boolean>>({})
 
   const inFlightRef = useRef(false)
   const reqGenRef = useRef(0)
+  const historySeqRef = useRef(0)
+  const activeHistoryIdRef = useRef<number | null>(null)
+  activeHistoryIdRef.current = activeHistoryId
   const mountedRef = useRef(true)
   const appActiveRef = useRef(AppState.currentState !== 'background')
   const lastCropIdRef = useRef(0)
@@ -135,6 +162,8 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   const dictatingForRef = useRef<'check' | 'ask' | null>(null)
   const dictationTokenRef = useRef(0)
   const savingMistakeRef = useRef<Record<number, boolean>>({})
+  const savingVocabRef = useRef<Record<string, boolean>>({})
+  const vocabReqGenRef = useRef(0)
   const voicePrefsCacheRef = useRef<{ ttsEnabled: boolean; wakeListeningEnabled: boolean }>({
     ttsEnabled: false,
     wakeListeningEnabled: false,
@@ -158,8 +187,34 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
     if (mountedRef.current) setDictatingFor(null)
   }, [])
 
+  const refreshVocab = useCallback(async (status: 'active' | 'mastered' = 'active') => {
+    const vGen = ++vocabReqGenRef.current
+    setVocabLoading(true)
+    try {
+      const res = await api.listDeskVocab(status, 60)
+      if (!mountedRef.current || vGen !== vocabReqGenRef.current) return
+      setVocabItems(res.items || [])
+      setVocabActiveCount(res.active_count || 0)
+      setVocabMasteredCount(res.mastered_count || 0)
+      if (status === 'active') {
+        const keyMap: Record<string, boolean> = {}
+        for (const it of res.items || []) {
+          keyMap[it.word.toLowerCase()] = true
+        }
+        setSavedVocabKeys((prev) => ({ ...prev, ...keyMap }))
+      }
+    } catch {
+      /* 生词本加载失败不阻断核心翻译/核对 */
+    } finally {
+      if (mountedRef.current && vGen === vocabReqGenRef.current) {
+        setVocabLoading(false)
+      }
+    }
+  }, [])
+
   useEffect(() => {
     mountedRef.current = true
+    void refreshVocab('active')
     void loadDeskVoicePrefs().then((prefs) => {
       if (mountedRef.current) {
         voicePrefsCacheRef.current = prefs
@@ -184,7 +239,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
       sub.remove()
       if (hdTimeoutRef.current) clearTimeout(hdTimeoutRef.current)
     }
-  }, [releaseDictation])
+  }, [releaseDictation, refreshVocab])
 
   useEffect(() => {
     if (paused) releaseDictation()
@@ -244,8 +299,33 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
     savingMistakeRef.current = {}
     setSavingMistakeMap({})
     setQaList([])
+    setHistory([])
+    setActiveHistoryId(null)
     setError(null)
   }, [sessionId, releaseDictation])
+
+  const pushHistory = useCallback((entry: Omit<MobileHistoryItem, 'id' | 'timeStr'>) => {
+    const id = ++historySeqRef.current
+    const now = new Date()
+    const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+    const full: MobileHistoryItem = { ...entry, id, timeStr }
+    setHistory((prev) => [full, ...prev].slice(0, 12))
+    setActiveHistoryId(id)
+  }, [])
+
+  const handleSelectHistory = (item: MobileHistoryItem) => {
+    reqGenRef.current += 1
+    inFlightRef.current = false
+    setLoading(false)
+    setResult(item.result)
+    setCheckResult(item.checkResult)
+    setWasCropped(item.wasCropped)
+    setQaList(item.qaList)
+    setRevealedExp({})
+    setSavedMistakes({})
+    setActiveHistoryId(item.id)
+    setError(null)
+  }
 
   const runTranslate = useCallback(
     async (opts?: {
@@ -296,14 +376,23 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
           return
         }
         if (res.status === 'ok' && res.translation) {
+          const croppedFlag = Boolean(res.cropped || opts?.cropRegion)
           setResult(res.translation)
           setCheckResult(null)
           setRevealedExp({})
           setSavedMistakes({})
           setLatencyMs(res.latency_ms ?? null)
-          setWasCropped(Boolean(res.cropped || opts?.cropRegion))
+          setWasCropped(croppedFlag)
           setQaList([])
           setError(null)
+          pushHistory({
+            kind: 'translate',
+            label: (res.translation.title || res.translation.summary || '英文精译').slice(0, 14),
+            result: res.translation,
+            checkResult: null,
+            wasCropped: croppedFlag,
+            qaList: [],
+          })
           if (isAuto) {
             setAutoHint(`已自动同步新页 · ${new Date().toLocaleTimeString()}`)
           }
@@ -396,13 +485,25 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
           return
         }
         if (res.ok && res.check) {
+          const croppedFlag = Boolean(res.cropped || opts?.cropRegion)
           setCheckResult(res.check)
           setRevealedExp({})
           setSavedMistakes({})
           setLatencyMs(res.latency_ms ?? null)
-          setWasCropped(Boolean(res.cropped || opts?.cropRegion))
+          setWasCropped(croppedFlag)
           setQaList([])
           setError(null)
+          const wrongCnt = res.check.items.filter(
+            (it) => it.verdict === 'incorrect' || it.verdict === 'partial'
+          ).length
+          pushHistory({
+            kind: 'check',
+            label: `${res.check.subject || '作业'}${wrongCnt > 0 ? ` ${wrongCnt}处待改` : ' ✓'}`,
+            result: null,
+            checkResult: res.check,
+            wasCropped: croppedFlag,
+            qaList: [],
+          })
           if (isAuto) {
             setAutoHint(`已自动核对新笔迹 · ${new Date().toLocaleTimeString()}`)
           }
@@ -562,7 +663,14 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
         ? await api.askDeskTranslation(sessionId, q, mode, askCtx)
         : await api.askDeskTranslationStandalone(q, askCtx, mode)
       if (!mountedRef.current || askGen !== reqGenRef.current) return
-      setQaList((prev) => [...prev, { q, a: res.answer, quote: res.highlight_quote }])
+      const nextEntry = { q, a: res.answer, quote: res.highlight_quote }
+      setQaList((prev) => [...prev, nextEntry])
+      const curHistId = activeHistoryIdRef.current
+      if (curHistId !== null) {
+        setHistory((prev) =>
+          prev.map((h) => (h.id === curHistId ? { ...h, qaList: [...h.qaList, nextEntry] } : h))
+        )
+      }
       setAskInput('')
       if (ttsAutoRef.current && deskVoiceNative.isSupported && res.answer) {
         deskVoiceNative.speak(res.answer, { rate: 0.48, volume: 0.88 })
@@ -646,6 +754,76 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
           return next
         })
       }
+    }
+  }
+
+  const handleSaveVocab = async (g: {
+    word: string
+    phonetic?: string
+    meaning: string
+    note?: string
+  }) => {
+    const key = g.word.trim().toLowerCase()
+    if (!key || savingVocabRef.current[key]) return
+    savingVocabRef.current[key] = true
+    setSavingVocabKeys((prev) => ({ ...prev, [key]: true }))
+    try {
+      const res = await api.saveDeskVocab({
+        word: g.word,
+        phonetic: g.phonetic,
+        meaning: g.meaning,
+        note: g.note,
+        context_en: result?.key_sentence?.en || result?.paragraphs?.[0]?.en || '',
+        source_title: result?.title || '',
+        mode: modeRef.current,
+      })
+      if (mountedRef.current && res?.ok) {
+        setSavedVocabKeys((prev) => ({ ...prev, [key]: true }))
+        void refreshVocab(vocabFilter)
+      }
+    } catch (e: any) {
+      if (mountedRef.current) setError(e?.message || '收藏生词失败')
+    } finally {
+      delete savingVocabRef.current[key]
+      if (mountedRef.current) {
+        setSavingVocabKeys((prev) => {
+          const next = { ...prev }
+          delete next[key]
+          return next
+        })
+      }
+    }
+  }
+
+  const handleToggleVocabMastered = async (item: DeskVocabItem) => {
+    try {
+      await api.updateDeskVocab(item.id, !item.mastered)
+      if (!mountedRef.current) return
+      const key = item.word.toLowerCase()
+      setSavedVocabKeys((prev) => {
+        const next = { ...prev }
+        if (!item.mastered) delete next[key]
+        else next[key] = true
+        return next
+      })
+      void refreshVocab(vocabFilter)
+    } catch (e: any) {
+      if (mountedRef.current) setError(e?.message || '更新生词状态失败，请稍后重试')
+    }
+  }
+
+  const handleDeleteVocab = async (item: DeskVocabItem) => {
+    try {
+      await api.deleteDeskVocab(item.id)
+      if (!mountedRef.current) return
+      setSavedVocabKeys((prev) => {
+        const next = { ...prev }
+        delete next[item.word.toLowerCase()]
+        return next
+      })
+      void refreshVocab(vocabFilter)
+    } catch (e: any) {
+      if (mountedRef.current) setError(e?.message || '删除生词失败，请稍后重试')
     }
   }
 
@@ -800,7 +978,145 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
             <Text style={styles.chipText}>📷 拍照译</Text>
           </Pressable>
         )}
+        <Pressable
+          onPress={() => {
+            const next = !vocabOpen
+            setVocabOpen(next)
+            if (next) void refreshVocab(vocabFilter)
+          }}
+          style={[styles.chip, vocabOpen && styles.autoOnChip]}
+        >
+          <Text style={[styles.chipText, vocabOpen && styles.autoOnText]}>
+            ⭐ 生词本{vocabActiveCount > 0 ? ` (${vocabActiveCount})` : ''}
+          </Text>
+        </Pressable>
       </View>
+
+      {history.length > 1 && (
+        <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+          <View style={styles.chipRow}>
+            <Text style={styles.latencyText}>🕘 记录：</Text>
+            {history.map((h) => {
+              const active = h.id === activeHistoryId
+              return (
+                <Pressable
+                  key={h.id}
+                  onPress={() => handleSelectHistory(h)}
+                  style={[styles.chip, active && styles.chipActive]}
+                >
+                  <Text style={[styles.chipText, active && styles.chipTextActive]}>
+                    {h.kind === 'check' ? '✅ ' : '📖 '}
+                    {h.label} · {h.timeStr}
+                  </Text>
+                </Pressable>
+              )
+            })}
+          </View>
+        </ScrollView>
+      )}
+
+      {vocabOpen && (
+        <View style={styles.summaryBox}>
+          <View style={styles.topRow}>
+            <Text style={styles.summaryTitle}>⭐ 我的伴读生词本</Text>
+            <Pressable
+              onPress={() => {
+                setVocabQuizHide((v) => !v)
+                setVocabRevealed({})
+              }}
+              style={[styles.chip, vocabQuizHide && styles.autoOnChip]}
+            >
+              <Text style={[styles.chipText, vocabQuizHide && styles.autoOnText]}>
+                {vocabQuizHide ? '🙈 遮挡自测 · 开' : '🙈 遮挡自测'}
+              </Text>
+            </Pressable>
+          </View>
+          <View style={styles.chipRow}>
+            <Pressable
+              onPress={() => {
+                setVocabFilter('active')
+                void refreshVocab('active')
+              }}
+              style={[styles.chip, vocabFilter === 'active' && styles.autoOnChip]}
+            >
+              <Text style={[styles.chipText, vocabFilter === 'active' && styles.autoOnText]}>
+                待复习 ({vocabActiveCount})
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => {
+                setVocabFilter('mastered')
+                void refreshVocab('mastered')
+              }}
+              style={[styles.chip, vocabFilter === 'mastered' && styles.autoOnChip]}
+            >
+              <Text style={[styles.chipText, vocabFilter === 'mastered' && styles.autoOnText]}>
+                已掌握 ({vocabMasteredCount})
+              </Text>
+            </Pressable>
+          </View>
+          {vocabLoading ? (
+            <Text style={styles.latencyText}>加载生词本中…</Text>
+          ) : vocabItems.length === 0 ? (
+            <Text style={styles.latencyText}>
+              {vocabFilter === 'active'
+                ? '暂无待复习生词，翻译后点词汇卡旁的「+⭐」即可一键收藏。'
+                : '暂无已掌握生词。'}
+            </Text>
+          ) : (
+            <ScrollView style={{ maxHeight: 220 }} nestedScrollEnabled contentContainerStyle={{ gap: 6 }}>
+              {vocabItems.map((v) => {
+                const hidden = vocabQuizHide && !vocabRevealed[v.id]
+                return (
+                  <View key={v.id} style={styles.paraCard}>
+                    <View style={styles.topRow}>
+                      <Pressable
+                        style={{ flex: 1 }}
+                        onPress={() => {
+                          if (hidden) setVocabRevealed((p) => ({ ...p, [v.id]: true }))
+                        }}
+                      >
+                        <Text style={styles.glossWord}>
+                          {v.word}
+                          {v.phonetic ? ` ${v.phonetic}` : ''}
+                          {v.seen_count > 1 ? ` · 遇${v.seen_count}次` : ''}
+                        </Text>
+                        <Text style={styles.glossMean}>
+                          {hidden ? '轻点显示释义（先回忆一下）' : v.meaning}
+                        </Text>
+                        {!hidden && !!v.note && <Text style={styles.glossNote}>{v.note}</Text>}
+                      </Pressable>
+                      <View style={styles.chipRow}>
+                        {deskVoiceNative.isSupported && (
+                          <Pressable
+                            onPress={() =>
+                              deskVoiceNative.speakEnglish(v.word, { rate: 0.46, volume: 0.92 })
+                            }
+                            style={styles.chip}
+                          >
+                            <Text style={styles.chipText}>🔊</Text>
+                          </Pressable>
+                        )}
+                        <Pressable
+                          onPress={() => void handleToggleVocabMastered(v)}
+                          style={[styles.chip, styles.autoOnChip]}
+                        >
+                          <Text style={[styles.chipText, styles.autoOnText]}>
+                            {v.mastered ? '↺ 重练' : '✓ 记住了'}
+                          </Text>
+                        </Pressable>
+                        <Pressable onPress={() => void handleDeleteVocab(v)} style={styles.chip}>
+                          <Text style={styles.chipText}>×</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  </View>
+                )
+              })}
+            </ScrollView>
+          )}
+        </View>
+      )}
 
       {sessionId && cameraConnected && (
         <View style={styles.askRow}>
@@ -1096,24 +1412,41 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
             <View style={{ gap: 6 }}>
               <Text style={styles.secLabel}>🔤 重点术语 & 生词</Text>
               <View style={styles.glossaryWrap}>
-                {result.glossary.map((g, i) => (
-                  <Pressable
-                    key={`${g.word}-${i}`}
-                    onPress={() => {
-                      if (deskVoiceNative.isSupported) {
-                        deskVoiceNative.speakEnglish(g.word, { rate: 0.46, volume: 0.92 })
-                      }
-                    }}
-                    style={styles.glossCard}
-                  >
-                    <Text style={styles.glossWord}>
-                      {g.word}
-                      {g.phonetic ? ` ${g.phonetic}` : ''}
-                    </Text>
-                    <Text style={styles.glossMean}>{g.meaning}</Text>
-                    {!!g.note && <Text style={styles.glossNote}>{g.note}</Text>}
-                  </Pressable>
-                ))}
+                {result.glossary.map((g, i) => {
+                  const vKey = g.word.trim().toLowerCase()
+                  const isSaved = Boolean(savedVocabKeys[vKey])
+                  const isSaving = Boolean(savingVocabKeys[vKey])
+                  return (
+                    <View key={`${g.word}-${i}`} style={styles.glossCard}>
+                      <View style={styles.topRow}>
+                        <Pressable
+                          style={{ flex: 1 }}
+                          onPress={() => {
+                            if (deskVoiceNative.isSupported) {
+                              deskVoiceNative.speakEnglish(g.word, { rate: 0.46, volume: 0.92 })
+                            }
+                          }}
+                        >
+                          <Text style={styles.glossWord}>
+                            {g.word}
+                            {g.phonetic ? ` ${g.phonetic}` : ''}
+                          </Text>
+                          <Text style={styles.glossMean}>{g.meaning}</Text>
+                          {!!g.note && <Text style={styles.glossNote}>{g.note}</Text>}
+                        </Pressable>
+                        <Pressable
+                          disabled={isSaving}
+                          onPress={() => void handleSaveVocab(g)}
+                          style={[styles.chip, isSaved && styles.autoOnChip]}
+                        >
+                          <Text style={[styles.chipText, isSaved && styles.autoOnText]}>
+                            {isSaving ? '…' : isSaved ? '⭐ 已收' : '+⭐'}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  )
+                })}
               </View>
             </View>
           )}

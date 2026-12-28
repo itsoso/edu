@@ -715,4 +715,173 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
       voiceMod.deskVoiceNative.isSupported = origSupported
     }
   })
+
+  it('Build 58: DeskTranslatePanel 支持术语卡 +⭐ 收藏生词、生词本遮挡自测与翻页历史 0ms 回看', async () => {
+    jest.spyOn(api, 'getDeskLiveFrameMeta').mockResolvedValue({
+      has_live_frame: true,
+      live_revision: 9,
+      live_view: true,
+      camera_connected: true,
+      paused: false,
+      ended: false,
+      rotation: 0,
+    })
+    const trSpy = jest
+      .spyOn(api, 'translateDeskSession')
+      .mockResolvedValueOnce({
+        status: 'ok',
+        mode: 'paper',
+        latency_ms: 950,
+        translation: {
+          legible: true,
+          detected_kind: 'paper',
+          title: 'PageAlpha',
+          summary: '第一页摘要内容。',
+          paragraphs: [{ en: 'Gradient descent converges.', zh: '梯度下降收敛。' }],
+          glossary: [{ word: 'gradient', meaning: '梯度', note: '数学术语' }],
+          key_sentence: null,
+          exam_tip: '',
+        },
+      })
+      .mockResolvedValueOnce({
+        status: 'ok',
+        mode: 'paper',
+        latency_ms: 910,
+        translation: {
+          legible: true,
+          detected_kind: 'paper',
+          title: 'PageBeta',
+          summary: '第二页摘要内容。',
+          paragraphs: [{ en: 'Loss decreases.', zh: '损失下降。' }],
+          glossary: [],
+          key_sentence: null,
+          exam_tip: '',
+        },
+      })
+    jest
+      .spyOn(api, 'listDeskVocab')
+      .mockResolvedValueOnce({ active_count: 0, mastered_count: 0, items: [] })
+      .mockResolvedValue({
+        active_count: 1,
+        mastered_count: 0,
+        items: [
+          {
+            id: 601,
+            word: 'gradient',
+            phonetic: '',
+            meaning: '梯度',
+            note: '数学术语',
+            context_en: 'Gradient descent converges.',
+            source_title: 'PageAlpha',
+            mode: 'paper',
+            seen_count: 1,
+            mastered: false,
+            created_at: '2026-12-28',
+            updated_at: '2026-12-28',
+          },
+        ],
+      })
+    const saveVocabSpy = jest.spyOn(api, 'saveDeskVocab').mockResolvedValue({
+      ok: true,
+      existed: false,
+      item: {
+        id: 601,
+        word: 'gradient',
+        phonetic: '',
+        meaning: '梯度',
+        note: '数学术语',
+        context_en: 'Gradient descent converges.',
+        source_title: 'PageAlpha',
+        mode: 'paper',
+        seen_count: 1,
+        mastered: false,
+        created_at: '2026-12-28',
+        updated_at: '2026-12-28',
+      },
+    })
+    const updateVocabSpy = jest.spyOn(api, 'updateDeskVocab').mockResolvedValue({
+      ok: true,
+      item: {
+        id: 601,
+        word: 'gradient',
+        phonetic: '',
+        meaning: '梯度',
+        note: '数学术语',
+        context_en: '',
+        source_title: 'PageAlpha',
+        mode: 'paper',
+        seen_count: 1,
+        mastered: true,
+        created_at: '2026-12-28',
+        updated_at: '2026-12-28',
+      },
+    })
+
+    let tree!: renderer.ReactTestRenderer
+    await act(async () => {
+      tree = renderer.create(
+        <DeskLiveCameraView
+          sessionId="sid_b58"
+          authToken="tok"
+          cameraConnected
+          paused={false}
+          cameraSettings={{ zoom: 1, rotation: 0, dim_screen: false, exposure: 'standard', live_view: true }}
+          onToggleLiveView={jest.fn()}
+          onUpdateCameraSettings={jest.fn()}
+        />
+      )
+      await Promise.resolve()
+    })
+
+    act(() => {
+      findPressableWithText(tree.root, '📖 实时翻译').props.onPress()
+    })
+    await act(async () => {
+      findPressableWithText(tree.root, '📖 译当前画面').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(extractText(tree.root)).toContain('第一页摘要内容。')
+
+    await act(async () => {
+      findPressableWithText(tree.root, '+⭐').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(saveVocabSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ word: 'gradient', meaning: '梯度' })
+    )
+    expect(extractText(tree.root)).toContain('⭐ 已收')
+
+    // 译第 2 页 -> 历史快切条切回第 1 页（不额外调 API）
+    await act(async () => {
+      findPressableWithText(tree.root, '📖 译当前画面').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(extractText(tree.root)).toContain('第二页摘要内容。')
+    act(() => {
+      findPressableWithText(tree.root, 'PageAlpha').props.onPress()
+    })
+    expect(extractText(tree.root)).toContain('第一页摘要内容。')
+    expect(trSpy).toHaveBeenCalledTimes(2)
+
+    // 打开生词本抽屉 -> 遮挡自测 -> 点记住了
+    await act(async () => {
+      findPressableWithText(tree.root, '⭐ 生词本').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    act(() => {
+      findPressableWithText(tree.root, '🙈 遮挡自测').props.onPress()
+    })
+    expect(extractText(tree.root)).toContain('轻点显示释义')
+    await act(async () => {
+      findPressableWithText(tree.root, '✓ 记住了').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(updateVocabSpy).toHaveBeenCalledWith(601, true)
+    act(() => tree.unmount())
+  })
 })

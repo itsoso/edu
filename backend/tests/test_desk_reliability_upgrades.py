@@ -1062,5 +1062,67 @@ def test_desk_auto_check_motion_gate_and_save_mistake(client, helpers, monkeypat
     assert r_bad.status_code == 400
 
 
+def test_desk_vocab_crud_dedup_and_tenant_isolation(client, helpers):
+    """Build 58: 桌面伴读生词本 CRUD、按词形去重累次、掌握状态切换与严格租户隔离."""
+    helpers.register_student(client, username="vocab_kid_a")
+
+    # 1. 空字段返回 400
+    assert client.post("/api/desk/vocab", json={"word": "scale"}).status_code == 400
+
+    # 2. 首次收藏返回 201
+    r1 = client.post(
+        "/api/desk/vocab",
+        json={
+            "word": "Architecture",
+            "phonetic": "/ˈɑːrkɪtektʃər/",
+            "meaning": "架构；体系结构",
+            "note": "论文高频术语",
+            "source_title": "Attention Is All You Need",
+            "mode": "paper",
+        },
+    )
+    assert r1.status_code == 201
+    b1 = r1.get_json()
+    assert b1["ok"] is True and b1["existed"] is False
+    vid = b1["item"]["id"]
+    assert b1["item"]["seen_count"] == 1
+    assert b1["item"]["mastered"] is False
+
+    # 3. 标记已掌握 -> active_count=0, mastered_count=1
+    rp = client.patch(f"/api/desk/vocab/{vid}", json={"mastered": True})
+    assert rp.status_code == 200
+    assert rp.get_json()["item"]["mastered"] is True
+
+    gl_active = client.get("/api/desk/vocab?status=active").get_json()
+    assert gl_active["active_count"] == 0 and gl_active["mastered_count"] == 1
+    assert gl_active["items"] == []
+
+    # 4. 换大小写再次收藏同一词 -> 去重累加 seen_count=2 并恢复待复习 (mastered=False)
+    r2 = client.post(
+        "/api/desk/vocab",
+        json={"word": "architecture", "meaning": "网络架构"},
+    )
+    assert r2.status_code == 200
+    b2 = r2.get_json()
+    assert b2["existed"] is True
+    assert b2["item"]["id"] == vid
+    assert b2["item"]["seen_count"] == 2
+    assert b2["item"]["mastered"] is False
+    assert b2["item"]["phonetic"] == "/ˈɑːrkɪtektʃər/"
+
+    # 5. 跨账号租户隔离：另一位学生不可见、不可修改、不可删除
+    helpers.register_student(client, username="vocab_kid_b")
+    assert client.get("/api/desk/vocab?status=all").get_json()["items"] == []
+    assert client.patch(f"/api/desk/vocab/{vid}", json={"mastered": True}).status_code == 404
+    assert client.delete(f"/api/desk/vocab/{vid}").status_code == 404
+
+    # 6. 原账号删除成功
+    r_login = client.post("/api/auth/login", json={"username": "vocab_kid_a", "password": "alice1234"})
+    assert r_login.status_code == 200
+    assert client.delete(f"/api/desk/vocab/{vid}").status_code == 200
+    assert client.get("/api/desk/vocab?status=all").get_json()["items"] == []
+
+
+
 
 
