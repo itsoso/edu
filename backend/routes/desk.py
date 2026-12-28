@@ -1963,7 +1963,12 @@ def camera_status(session_id: str):
     ack_id = (request.args.get("ack_cmd_id") or "").strip() or None
     pending_cmd = desk_store.get_pending_camera_command(s.session_id, ack_cmd_id=ack_id)
     cmd_id = pending_cmd.get("id", "") if isinstance(pending_cmd, dict) else ""
-    etag = f'"cs-{s.state_version}-{int(s.paused)}-{int(s.ended)}-{cmd_id}"'
+    live_on = bool((s.camera_settings or {}).get("live_view", False))
+    rtc_wanted_at = float((s.rtc_signal or {}).get("viewer_wanted_at") or 0.0)
+    rtc_viewer_wanted = bool(
+        live_on and not s.paused and not s.ended and (time.time() - rtc_wanted_at) <= 25.0
+    )
+    etag = f'"cs-{s.state_version}-{int(s.paused)}-{int(s.ended)}-{cmd_id}-{int(rtc_viewer_wanted)}"'
     vary = "Authorization, Cookie, X-Desk-Camera-Token"
     if not ack_id and _etag_matches(etag):
         return Response(
@@ -1982,6 +1987,7 @@ def camera_status(session_id: str):
         "problem": s.public_problem_view(),
         "camera_settings": dict(s.camera_settings),
         "pending_command": pending_cmd,
+        "rtc_viewer_wanted": rtc_viewer_wanted,
     }
     resp = jsonify(body)
     resp.headers["Cache-Control"] = "private, no-cache"

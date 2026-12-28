@@ -86,6 +86,7 @@ export default function DeskCameraScreen({ navigation }: any) {
   const [lastLiveRttMs, setLastLiveRttMs] = useState<number | null>(null)
   const [lowBatteryWarn, setLowBatteryWarn] = useState(false)
   const [lanDirectActive, setLanDirectActive] = useState(false)
+  const [remoteRtcWanted, setRemoteRtcWanted] = useState(false)
   const [rtcBridgeActive, setRtcBridgeActive] = useState(false)
   const [rtcDcConnected, setRtcDcConnected] = useState(false)
   const [fgResumeTick, setFgResumeTick] = useState(0)
@@ -681,6 +682,7 @@ export default function DeskCameraScreen({ navigation }: any) {
                 '已自动续接观测台会话 · 原生观察中'
               )
               setRemotePaused(st.paused)
+              setRemoteRtcWanted(Boolean(st.rtc_viewer_wanted))
               return
             }
             await AsyncStorage.removeItem(CAM_SESSION_KEY).catch(() => {})
@@ -974,7 +976,7 @@ export default function DeskCameraScreen({ navigation }: any) {
     }
   }, [paired, remoteEnded, remotePaused, remoteLiveView, cameraReady, fgResumeTick])
 
-  // 按需侦听 WebRTC 观测台请求（仅当 HTTPS Web 观测台发起 viewer_ready 时才挂载 1×1 隐藏 WebRTC 桥，同 App MJPEG 直连零开销）
+  // 按 camera-status 的 rtc_viewer_wanted 驱动隐藏 WebRTC 桥挂载，并规避相机刚初始化 cameraReady=false 时的竞态（零空闲 /rtc/signal 轮询）
   useEffect(() => {
     if (!paired || remoteEnded || remotePaused || !remoteLiveView || !cameraReady) {
       setRtcBridgeActive(false)
@@ -982,35 +984,10 @@ export default function DeskCameraScreen({ navigation }: any) {
       rtcDcConnectedRef.current = false
       return
     }
-    if (rtcBridgeActive || !deskCameraNative.supportsLatestLanFrameBase64()) return
-    let cancelled = false
-    let timerId: ReturnType<typeof setTimeout> | null = null
-
-    const probeRtc = async () => {
-      if (cancelled) return
-      const info = pairedRef.current
-      if (info && appActiveRef.current && !remotePausedRef.current && !remoteEndedRef.current) {
-        try {
-          const sig = await api.getDeskRtcSignal(info.sessionId, 'camera', 0, info.cameraToken)
-          if (!cancelled && mountedRef.current && sig.viewer_wanted && sig.live_view) {
-            setRtcBridgeActive(true)
-            return
-          }
-        } catch {
-          /* ignore transient error */
-        }
-      }
-      if (!cancelled) {
-        timerId = setTimeout(() => void probeRtc(), 2200)
-      }
+    if (remoteRtcWanted && deskCameraNative.supportsLatestLanFrameBase64()) {
+      setRtcBridgeActive(true)
     }
-
-    timerId = setTimeout(() => void probeRtc(), 700)
-    return () => {
-      cancelled = true
-      if (timerId) clearTimeout(timerId)
-    }
-  }, [paired, remoteEnded, remotePaused, remoteLiveView, cameraReady, rtcBridgeActive])
+  }, [paired, remoteEnded, remotePaused, remoteLiveView, cameraReady, remoteRtcWanted])
 
   // 按需实时推流：优先走零快门原生预览帧直出 + 局域网 MJPEG/WebRTC 在线时自动 5s 低频兜底（省流量防发热）
   useEffect(() => {
@@ -1189,6 +1166,7 @@ export default function DeskCameraScreen({ navigation }: any) {
           return
         }
         setRemotePaused(st.paused)
+        setRemoteRtcWanted(Boolean(st.rtc_viewer_wanted))
         if (st.camera_settings) {
           const cs = st.camera_settings
           const ne = normalizeDeskExposure(cs.exposure)

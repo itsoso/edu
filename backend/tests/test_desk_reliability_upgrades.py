@@ -1123,6 +1123,44 @@ def test_desk_vocab_crud_dedup_and_tenant_isolation(client, helpers):
     assert client.get("/api/desk/vocab?status=all").get_json()["items"] == []
 
 
+def test_camera_status_exposes_rtc_viewer_wanted_and_updates_etag(client, helpers):
+    """Build 59: camera-status 透出 rtc_viewer_wanted 并纳入 ETag，手机相机零空闲 /rtc/signal 轮询."""
+    helpers.register_student(client, username="rtc_gate_kid")
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    pair = client.post("/api/desk/pair", json={"code": sess["pair_code"], "client": "ios"}).get_json()
+    cam_tok = pair["camera_token"]
+
+    # 开启 live_view
+    assert client.post(f"/api/desk/sessions/{sid}/camera-settings", json={"live_view": True}).status_code == 200
+
+    # 1. 默认无 WebRTC 请求 -> rtc_viewer_wanted=False，携带 ETag 命中 304
+    r1 = client.get(f"/api/desk/sessions/{sid}/camera-status", headers={"X-Desk-Camera-Token": cam_tok})
+    assert r1.status_code == 200
+    assert r1.get_json()["rtc_viewer_wanted"] is False
+    etag1 = r1.headers.get("ETag")
+    assert etag1
+
+    r_304 = client.get(
+        f"/api/desk/sessions/{sid}/camera-status",
+        headers={"X-Desk-Camera-Token": cam_tok, "If-None-Match": etag1},
+    )
+    assert r_304.status_code == 304
+
+    # 2. 观测台发起 viewer_ready -> ETag 立刻变更，camera-status 返回 200 且 rtc_viewer_wanted=True
+    r_sig = client.post(f"/api/desk/sessions/{sid}/rtc/signal", json={"role": "viewer", "type": "viewer_ready"})
+    assert r_sig.status_code == 200
+
+    r2 = client.get(
+        f"/api/desk/sessions/{sid}/camera-status",
+        headers={"X-Desk-Camera-Token": cam_tok, "If-None-Match": etag1},
+    )
+    assert r2.status_code == 200
+    assert r2.get_json()["rtc_viewer_wanted"] is True
+    assert r2.headers.get("ETag") != etag1
+
+
+
 
 
 

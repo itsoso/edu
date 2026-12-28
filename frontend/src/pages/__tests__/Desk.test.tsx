@@ -2454,4 +2454,68 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       expect(updateVocabSpy).toHaveBeenCalledWith(501, true)
     })
   })
+
+  it('Build 59: DeskWebTranslatePanel 支持单机无相机传图核对、粘贴截图核对与作业快捷追问芯片', async () => {
+    vi.spyOn(api, 'listDeskVocab').mockResolvedValue({ active_count: 0, mastered_count: 0, items: [] })
+    const soloCheckSpy = vi.spyOn(api, 'checkDeskWorkStandalone').mockResolvedValue({
+      ok: true,
+      status: 'ok',
+      latency_ms: 980,
+      check: {
+        legible: true,
+        subject: '数学',
+        overall_summary: '第 1 题选 B 需复核。',
+        items: [
+          {
+            question_ref: '第 1 题',
+            question_summary: '已知 x^2=4 求 x',
+            detected_answer: 'B',
+            verdict: 'incorrect',
+            feedback: '漏了负根。',
+            hint: '注意平方根有两个。',
+            correct_explanation: 'x = ±2。',
+          },
+        ],
+      },
+    })
+    const soloAskSpy = vi.spyOn(api, 'askDeskTranslationStandalone').mockResolvedValue({
+      ok: true,
+      answer: '因为 (-2)^2 也等于 4，所以不能只选正数。',
+      latency_ms: 710,
+    })
+
+    const { container } = render(
+      <DeskWebTranslatePanel sessionId={null} cameraConnected={false} paused={false} />
+    )
+
+    // 单机模式依然展示备注框与「📷 传图核对」
+    const noteInput = screen.getByPlaceholderText(/传图核对/)
+    fireEvent.change(noteInput, { target: { value: '第一题我写了B' } })
+
+    // 模拟 Cmd+V 粘贴一张作业截图 -> 因备注非空自动触发单机核对
+    const fakeBlob = new Blob(['fake-img'], { type: 'image/png' })
+    fireEvent.paste(container.firstChild as Element, {
+      clipboardData: {
+        items: [{ type: 'image/png', getAsFile: () => fakeBlob }],
+      },
+    })
+
+    await waitFor(() => {
+      expect(soloCheckSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ studentNote: '第一题我写了B', imageBlob: fakeBlob })
+      )
+      expect(screen.getByText('为什么我选的错？')).toBeInTheDocument()
+    })
+
+    // 一键点作业核对快捷追问芯片
+    fireEvent.click(screen.getByRole('button', { name: '为什么我选的错？' }))
+    await waitFor(() => {
+      expect(soloAskSpy).toHaveBeenCalledWith(
+        '为什么我选的错？',
+        expect.objectContaining({ title: '作业核对 · 数学' }),
+        'auto'
+      )
+      expect(screen.getByText(/不能只选正数/)).toBeInTheDocument()
+    })
+  })
 })

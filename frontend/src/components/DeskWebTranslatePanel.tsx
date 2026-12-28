@@ -50,6 +50,7 @@ const KIND_BADGES: Record<string, string> = {
 }
 
 const QUICK_ASKS = ['拆解最难那句', '提炼核心论点', '解释重点词搭配']
+const CHECK_QUICK_ASKS = ['为什么我选的错？', '给一道同类变式题', '翻一下这题题干', '易错点总结']
 
 type PanelHistoryItem = {
   id: number
@@ -114,6 +115,8 @@ export default function DeskWebTranslatePanel({
   const [savingVocabKeys, setSavingVocabKeys] = useState<Record<string, boolean>>({})
   const [vocabQuizHide, setVocabQuizHide] = useState(false)
   const [vocabRevealed, setVocabRevealed] = useState<Record<number, boolean>>({})
+  const [vocabCopied, setVocabCopied] = useState(false)
+  const copyTimerRef = useRef<number | null>(null)
 
   const inFlightRef = useRef(false)
   const reqGenRef = useRef(0)
@@ -177,6 +180,10 @@ export default function DeskWebTranslatePanel({
       if (hdTimerRef.current !== null) {
         window.clearTimeout(hdTimerRef.current)
         hdTimerRef.current = null
+      }
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = null
       }
     }
   }, [refreshVocab])
@@ -518,11 +525,63 @@ export default function DeskWebTranslatePanel({
     }
   }
 
-  const handleUploadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUploadFile = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    target: 'translate' | 'check' = 'translate'
+  ) => {
     const f = e.target.files?.[0]
     e.target.value = ''
     if (!f) return
-    await runTranslate({ fileBlob: f, auto: false })
+    if (target === 'check') {
+      await runCheckWork({ fileBlob: f })
+    } else {
+      await runTranslate({ fileBlob: f, auto: false })
+    }
+  }
+
+  const handlePanelPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    const items = e.clipboardData?.items
+    if (!items || loading || hdWaiting || paused) return
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i]
+      if (it.type && it.type.startsWith('image/')) {
+        const blob = it.getAsFile()
+        if (blob) {
+          e.preventDefault()
+          if (checkNoteRef.current.trim()) {
+            void runCheckWork({ fileBlob: blob })
+          } else {
+            void runTranslate({ fileBlob: blob, auto: false })
+          }
+          return
+        }
+      }
+    }
+  }
+
+  const handleCopyVocab = async () => {
+    if (!vocabItems.length) return
+    if (!navigator.clipboard?.writeText) {
+      if (mountedRef.current) setError('当前浏览器不支持一键复制，请手动选中复制')
+      return
+    }
+    const lines = vocabItems.map(
+      (v, idx) =>
+        `${idx + 1}. **${v.word}**${v.phonetic ? ` ${v.phonetic}` : ''} — ${v.meaning}${v.note ? `（${v.note}）` : ''}`
+    )
+    const text = `# 我的伴读生词本（${vocabFilter === 'active' ? '待复习' : '已掌握'} · ${vocabItems.length} 词）\n\n${lines.join('\n')}`
+    try {
+      await navigator.clipboard.writeText(text)
+      if (mountedRef.current) {
+        setVocabCopied(true)
+        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = window.setTimeout(() => {
+          if (mountedRef.current) setVocabCopied(false)
+        }, 2000)
+      }
+    } catch {
+      if (mountedRef.current) setError('浏览器未授权剪贴板，请手动选中复制')
+    }
   }
 
   const handleAsk = async (rawQ: string) => {
@@ -597,7 +656,9 @@ export default function DeskWebTranslatePanel({
         dictationHandleRef.current = null
         if (target === 'check') {
           setCheckNote(txt)
-          void runCheckWork({ note: txt })
+          if (sessionId && cameraConnected) {
+            void runCheckWork({ note: txt })
+          }
         } else {
           setAskInput(txt)
           void handleAsk(txt)
@@ -728,7 +789,10 @@ export default function DeskWebTranslatePanel({
   }
 
   return (
-    <div className="rounded-2xl border border-emerald-400/35 bg-[#0b1f1b] p-4 text-left space-y-3">
+    <div
+      onPaste={handlePanelPaste}
+      className="rounded-2xl border border-emerald-400/35 bg-[#0b1f1b] p-4 text-left space-y-3"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm font-semibold text-[#dcf5e6]">
@@ -895,7 +959,16 @@ export default function DeskWebTranslatePanel({
             type="file"
             accept="image/*"
             className="hidden"
-            onChange={(e) => void handleUploadFile(e)}
+            onChange={(e) => void handleUploadFile(e, 'translate')}
+          />
+        </label>
+        <label className="cursor-pointer rounded-xl border border-emerald-400/45 bg-[#12352c] px-3 py-1.5 text-[#daf1ce] hover:bg-[#19463a]">
+          📷 传图核对
+          <input
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => void handleUploadFile(e, 'check')}
           />
         </label>
         <button
@@ -975,20 +1048,31 @@ export default function DeskWebTranslatePanel({
                 已掌握 ({vocabMasteredCount})
               </button>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setVocabQuizHide((v) => !v)
-                setVocabRevealed({})
-              }}
-              className={`rounded-md border px-2 py-0.5 text-[11px] ${
-                vocabQuizHide
-                  ? 'border-amber-300/70 bg-amber-950/50 text-amber-200'
-                  : 'border-[#275147] text-[#b4d6c7]'
-              }`}
-            >
-              {vocabQuizHide ? '🙈 遮挡自测 · 开' : '🙈 遮挡自测'}
-            </button>
+            <div className="flex items-center gap-1.5">
+              {vocabItems.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyVocab()}
+                  className="rounded-md border border-[#275147] px-2 py-0.5 text-[11px] text-[#b4d6c7] hover:border-emerald-300/50"
+                >
+                  {vocabCopied ? '✓ 已复制' : '📋 复制词卡'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setVocabQuizHide((v) => !v)
+                  setVocabRevealed({})
+                }}
+                className={`rounded-md border px-2 py-0.5 text-[11px] ${
+                  vocabQuizHide
+                    ? 'border-amber-300/70 bg-amber-950/50 text-amber-200'
+                    : 'border-[#275147] text-[#b4d6c7]'
+                }`}
+              >
+                {vocabQuizHide ? '🙈 遮挡自测 · 开' : '🙈 遮挡自测'}
+              </button>
+            </div>
           </div>
           {vocabLoading ? (
             <div className="text-[11px] text-[#83ad9d]">加载生词本中…</div>
@@ -1065,33 +1149,37 @@ export default function DeskWebTranslatePanel({
         </div>
       )}
 
-      {/* 可选作答补充条（如“第一题我写了B”，不填则直接识别纸面手写） */}
-      {sessionId && cameraConnected && (
-        <div className="flex gap-2">
-          <input
-            type="text"
-            value={checkNote}
-            onChange={(e) => setCheckNote(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') void runCheckWork()
-            }}
-            placeholder="可选告知作答：如“第一题我写了B”，留空则直接识别纸上手写选项/步骤…"
-            className="flex-1 rounded-xl border border-[#244e44] bg-[#091915] px-3 py-1.5 text-xs text-[#e7f4ec] placeholder:text-[#668c7e] focus:border-emerald-300/60 focus:outline-none"
-          />
-          {dictationOk && (
-            <button
-              type="button"
-              disabled={loading || hdWaiting || paused}
-              onClick={() => handleToggleDictation('check')}
-              className={`rounded-xl border px-2.5 py-1.5 text-xs font-medium disabled:opacity-45 ${
-                dictatingFor === 'check'
-                  ? 'border-rose-400 bg-rose-950/70 text-rose-200'
-                  : 'border-[#2b574c] bg-[#112c26] text-[#cbe4d8]'
-              }`}
-            >
-              {dictatingFor === 'check' ? '🎙️ 听写中…' : '🎙️ 说作答'}
-            </button>
-          )}
+      {/* 可选作答补充条（如“第一题我写了B”，不填则直接识别纸面手写；单机也可先填再点“传图核对”或 Cmd+V 粘贴截图） */}
+      <div className="flex gap-2">
+        <input
+          type="text"
+          value={checkNote}
+          onChange={(e) => setCheckNote(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && sessionId && cameraConnected) void runCheckWork()
+          }}
+          placeholder={
+            sessionId && cameraConnected
+              ? '可选告知作答：如“第一题我写了B”，留空则直接识别纸上手写选项/步骤…'
+              : '可选告知作答（如“第一题我写了B”），然后点「📷 传图核对」或直接 Cmd+V 粘贴截图…'
+          }
+          className="flex-1 rounded-xl border border-[#244e44] bg-[#091915] px-3 py-1.5 text-xs text-[#e7f4ec] placeholder:text-[#668c7e] focus:border-emerald-300/60 focus:outline-none"
+        />
+        {dictationOk && (
+          <button
+            type="button"
+            disabled={loading || hdWaiting || paused}
+            onClick={() => handleToggleDictation('check')}
+            className={`rounded-xl border px-2.5 py-1.5 text-xs font-medium disabled:opacity-45 ${
+              dictatingFor === 'check'
+                ? 'border-rose-400 bg-rose-950/70 text-rose-200'
+                : 'border-[#2b574c] bg-[#112c26] text-[#cbe4d8]'
+            }`}
+          >
+            {dictatingFor === 'check' ? '🎙️ 听写中…' : '🎙️ 说作答'}
+          </button>
+        )}
+        {sessionId && cameraConnected && (
           <button
             type="button"
             disabled={loading || hdWaiting || paused}
@@ -1100,8 +1188,8 @@ export default function DeskWebTranslatePanel({
           >
             核对
           </button>
-        </div>
-      )}
+        )}
+      </div>
 
       {(autoFollow || autoCheck) && autoHint && (
         <div className="flex items-center gap-2 text-[11px] text-emerald-300/90">
@@ -1269,6 +1357,19 @@ export default function DeskWebTranslatePanel({
                   </div>
                 </div>
               ))}
+              <div className="flex flex-wrap gap-1.5">
+                {CHECK_QUICK_ASKS.map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    disabled={askLoading}
+                    onClick={() => void handleAsk(q)}
+                    className="rounded-full border border-[#295348] bg-[#102b24] px-2.5 py-0.5 text-[11px] text-[#bad8ca] hover:border-emerald-300/50"
+                  >
+                    {q}
+                  </button>
+                ))}
+              </div>
               <div className="flex gap-2">
                 <input
                   type="text"

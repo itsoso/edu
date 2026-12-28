@@ -4,6 +4,7 @@ import {
   AppState,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   TextInput,
@@ -57,6 +58,7 @@ const KIND_BADGES: Record<string, string> = {
 }
 
 const QUICK_ASKS = ['拆解最难那句', '提炼核心论点', '解释重点词搭配']
+const CHECK_QUICK_ASKS = ['为什么我选的错？', '给一道同类变式题', '翻一下这题题干', '易错点总结']
 
 type MobileHistoryItem = {
   id: number
@@ -174,6 +176,8 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   checkNoteRef.current = checkNote
   const modeRef = useRef<DeskTranslateMode>(mode)
   modeRef.current = mode
+  const sessionReadyForLiveRef = useRef(Boolean(sessionId && cameraConnected))
+  sessionReadyForLiveRef.current = Boolean(sessionId && cameraConnected)
   const runCheckWorkRef = useRef<(opts?: { note?: string }) => Promise<void>>(async () => {})
   const handleAskRef = useRef<(q: string) => Promise<void>>(async () => {})
 
@@ -262,7 +266,9 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
         if (!spoken) return
         if (target === 'check') {
           setCheckNote(spoken)
-          void runCheckWorkRef.current({ note: spoken })
+          if (sessionReadyForLiveRef.current) {
+            void runCheckWorkRef.current({ note: spoken })
+          }
         } else {
           setAskInput(spoken)
           void handleAskRef.current(spoken)
@@ -615,7 +621,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
     }
   }
 
-  const handleSnapLocalPhoto = async () => {
+  const handleSnapLocalPhoto = async (target: 'translate' | 'check' = 'translate') => {
     try {
       const res = await launchCamera({
         mediaType: 'photo',
@@ -626,10 +632,32 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
       })
       const b64 = res.assets?.[0]?.base64
       if (b64) {
-        await runTranslate({ imageB64: `data:image/jpeg;base64,${b64}`, auto: false })
+        const dataUrl = `data:image/jpeg;base64,${b64}`
+        if (target === 'check') {
+          await runCheckWork({ imageB64: dataUrl })
+        } else {
+          await runTranslate({ imageB64: dataUrl, auto: false })
+        }
       }
     } catch {
       /* user cancelled */
+    }
+  }
+
+  const handleShareVocab = async () => {
+    if (!vocabItems.length) return
+    const lines = vocabItems.map(
+      (v, idx) =>
+        `${idx + 1}. ${v.word}${v.phonetic ? ` ${v.phonetic}` : ''} — ${v.meaning}${v.note ? `（${v.note}）` : ''}`
+    )
+    const message = `我的伴读生词本（${vocabFilter === 'active' ? '待复习' : '已掌握'} · ${vocabItems.length} 词）\n\n${lines.join('\n')}`
+    try {
+      await Share.share({ message })
+    } catch (e: any) {
+      const msg = String(e?.message || '')
+      if (!/cancel|did not share/i.test(msg) && mountedRef.current) {
+        setError('分享生词卡失败，请稍后重试')
+      }
     }
   }
 
@@ -970,13 +998,22 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
           <Text style={styles.chipText}>⌨️ 贴英文译</Text>
         </Pressable>
         {!cameraConnected && (
-          <Pressable
-            disabled={loading}
-            onPress={() => void handleSnapLocalPhoto()}
-            style={styles.chip}
-          >
-            <Text style={styles.chipText}>📷 拍照译</Text>
-          </Pressable>
+          <>
+            <Pressable
+              disabled={loading}
+              onPress={() => void handleSnapLocalPhoto('translate')}
+              style={styles.chip}
+            >
+              <Text style={styles.chipText}>📷 拍照译</Text>
+            </Pressable>
+            <Pressable
+              disabled={loading}
+              onPress={() => void handleSnapLocalPhoto('check')}
+              style={[styles.chip, styles.autoOnChip]}
+            >
+              <Text style={[styles.chipText, styles.autoOnText]}>📷 拍照核对</Text>
+            </Pressable>
+          </>
         )}
         <Pressable
           onPress={() => {
@@ -1019,17 +1056,24 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
         <View style={styles.summaryBox}>
           <View style={styles.topRow}>
             <Text style={styles.summaryTitle}>⭐ 我的伴读生词本</Text>
-            <Pressable
-              onPress={() => {
-                setVocabQuizHide((v) => !v)
-                setVocabRevealed({})
-              }}
-              style={[styles.chip, vocabQuizHide && styles.autoOnChip]}
-            >
-              <Text style={[styles.chipText, vocabQuizHide && styles.autoOnText]}>
-                {vocabQuizHide ? '🙈 遮挡自测 · 开' : '🙈 遮挡自测'}
-              </Text>
-            </Pressable>
+            <View style={styles.chipRow}>
+              {vocabItems.length > 0 && (
+                <Pressable onPress={() => void handleShareVocab()} style={styles.chip}>
+                  <Text style={styles.chipText}>📤 分享词卡</Text>
+                </Pressable>
+              )}
+              <Pressable
+                onPress={() => {
+                  setVocabQuizHide((v) => !v)
+                  setVocabRevealed({})
+                }}
+                style={[styles.chip, vocabQuizHide && styles.autoOnChip]}
+              >
+                <Text style={[styles.chipText, vocabQuizHide && styles.autoOnText]}>
+                  {vocabQuizHide ? '🙈 遮挡自测 · 开' : '🙈 遮挡自测'}
+                </Text>
+              </Pressable>
+            </View>
           </View>
           <View style={styles.chipRow}>
             <Pressable
@@ -1118,32 +1162,38 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
         </View>
       )}
 
-      {sessionId && cameraConnected && (
-        <View style={styles.askRow}>
-          <TextInput
-            value={checkNote}
-            onChangeText={setCheckNote}
-            placeholder="可选告知作答：如“第一题我写了B”，留空直接看手写…"
-            placeholderTextColor="#698f81"
-            style={styles.askInput}
-            returnKeyType="send"
-            onSubmitEditing={() => void runCheckWork()}
-          />
-          {deskVoiceNative.isSupported && (
-            <Pressable
-              disabled={loading || hdWaiting || paused}
-              onPress={() => void handleToggleDictation('check')}
-              style={[
-                styles.chip,
-                dictatingFor === 'check' && styles.autoOnChip,
-                (loading || hdWaiting || paused) && { opacity: 0.45 },
-              ]}
-            >
-              <Text style={[styles.chipText, dictatingFor === 'check' && styles.autoOnText]}>
-                {dictatingFor === 'check' ? '🎙️ 听中' : '🎙️ 说作答'}
-              </Text>
-            </Pressable>
-          )}
+      <View style={styles.askRow}>
+        <TextInput
+          value={checkNote}
+          onChangeText={setCheckNote}
+          placeholder={
+            sessionId && cameraConnected
+              ? '可选告知作答：如“第一题我写了B”，留空直接看手写…'
+              : '可选告知作答（如“第一题我写了B”），再点「📷 拍照核对」…'
+          }
+          placeholderTextColor="#698f81"
+          style={styles.askInput}
+          returnKeyType="send"
+          onSubmitEditing={() => {
+            if (sessionId && cameraConnected) void runCheckWork()
+          }}
+        />
+        {deskVoiceNative.isSupported && (
+          <Pressable
+            disabled={loading || hdWaiting || paused}
+            onPress={() => void handleToggleDictation('check')}
+            style={[
+              styles.chip,
+              dictatingFor === 'check' && styles.autoOnChip,
+              (loading || hdWaiting || paused) && { opacity: 0.45 },
+            ]}
+          >
+            <Text style={[styles.chipText, dictatingFor === 'check' && styles.autoOnText]}>
+              {dictatingFor === 'check' ? '🎙️ 听中' : '🎙️ 说作答'}
+            </Text>
+          </Pressable>
+        )}
+        {sessionId && cameraConnected && (
           <Pressable
             disabled={loading || hdWaiting || paused}
             onPress={() => void runCheckWork()}
@@ -1151,8 +1201,8 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
           >
             <Text style={[styles.chipText, styles.autoOnText]}>核对</Text>
           </Pressable>
-        </View>
-      )}
+        )}
+      </View>
 
       {(autoFollow || autoCheck) && !!autoHint && (
         <Text style={styles.autoHintText}>● {autoHint}</Text>
@@ -1313,6 +1363,18 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                   <MathText text={item.a} style={styles.qaA} />
                 </View>
               ))}
+              <View style={styles.chipRow}>
+                {CHECK_QUICK_ASKS.map((q) => (
+                  <Pressable
+                    key={q}
+                    disabled={askLoading}
+                    onPress={() => void handleAsk(q)}
+                    style={styles.chip}
+                  >
+                    <Text style={styles.chipText}>{q}</Text>
+                  </Pressable>
+                ))}
+              </View>
               <View style={styles.askRow}>
                 <TextInput
                   value={askInput}

@@ -1905,6 +1905,7 @@ export const api = {
       problem: DeskProblemState | null
       camera_settings?: DeskCameraSettings
       pending_command?: DeskCameraCommand | null
+      rtc_viewer_wanted?: boolean
     }>(
       `/api/desk/sessions/${sessionId}/camera-status${ackCmdId ? `?ack_cmd_id=${encodeURIComponent(ackCmdId)}` : ''}`,
       {
@@ -1927,6 +1928,7 @@ export const api = {
       problem: DeskProblemState | null
       camera_settings?: DeskCameraSettings
       pending_command?: DeskCameraCommand | null
+      rtc_viewer_wanted?: boolean
     }>(`/api/desk/sessions/${sessionId}/camera-status`, {
       skipAuth: true,
       timeoutMs: 6500,

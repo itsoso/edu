@@ -884,4 +884,73 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
     expect(updateVocabSpy).toHaveBeenCalledWith(601, true)
     act(() => tree.unmount())
   })
+
+  it('Build 59: DeskTranslatePanel 支持单机无相机「📷 拍照核对」与核对快捷追问芯片', async () => {
+    const DeskTranslatePanel = require('../src/components/DeskTranslatePanel').default
+    const imgPicker = require('react-native-image-picker')
+    jest.spyOn(api, 'listDeskVocab').mockResolvedValue({ active_count: 0, mastered_count: 0, items: [] })
+    jest.spyOn(imgPicker, 'launchCamera').mockResolvedValue({
+      assets: [{ base64: 'ZmFrZV9qcGc=' }],
+    })
+    const soloCheckSpy = jest.spyOn(api, 'checkDeskWorkStandalone').mockResolvedValue({
+      ok: true,
+      status: 'ok',
+      latency_ms: 870,
+      check: {
+        legible: true,
+        subject: '英语',
+        overall_summary: '第一题选 B 有误。',
+        items: [
+          {
+            question_ref: '第 1 题',
+            question_summary: 'He ___ to London.',
+            detected_answer: 'B',
+            verdict: 'incorrect',
+            feedback: 'B 时态不对。',
+            hint: '注意现在完成时。',
+            correct_explanation: '选 C。',
+          },
+        ],
+      },
+    })
+    const soloAskSpy = jest.spyOn(api, 'askDeskTranslationStandalone').mockResolvedValue({
+      ok: true,
+      answer: '这里强调动作对现在的影响，应用完成时。',
+      latency_ms: 640,
+    })
+
+    let tree!: renderer.ReactTestRenderer
+    await act(async () => {
+      tree = renderer.create(
+        <DeskTranslatePanel sessionId={null} cameraConnected={false} paused={false} />
+      )
+      await Promise.resolve()
+    })
+
+    expect(extractText(tree.root)).toContain('📷 拍照核对')
+
+    await act(async () => {
+      findPressableWithText(tree.root, '📷 拍照核对').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(soloCheckSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ imageB64: 'data:image/jpeg;base64,ZmFrZV9qcGc=' })
+    )
+    expect(extractText(tree.root)).toContain('为什么我选的错？')
+
+    await act(async () => {
+      findPressableWithText(tree.root, '为什么我选的错？').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(soloAskSpy).toHaveBeenCalledWith(
+      '为什么我选的错？',
+      expect.objectContaining({ title: '作业核对 · 英语' }),
+      'auto'
+    )
+    expect(extractText(tree.root)).toContain('强调动作对现在的影响')
+    act(() => tree.unmount())
+  })
 })
