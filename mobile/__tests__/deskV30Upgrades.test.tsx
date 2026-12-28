@@ -55,7 +55,7 @@ describe('Build 30 下一笔模块化与全科/核对/PDF/硬件遥测升级', (
         />
       )
     })
-    expect(findByText(tree.root, '挑一道想认真啃的数学题').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '挑一道想认真啃的数学难题').length).toBeGreaterThan(0)
     act(() => {
       findPressableWithText(tree.root, '🔬 科学').props.onPress()
     })
@@ -79,7 +79,7 @@ describe('Build 30 下一笔模块化与全科/核对/PDF/硬件遥测升级', (
         />
       )
     })
-    expect(findByText(tree.root, '挑一道想啃透的初三科学题').length).toBeGreaterThan(0)
+    expect(findByText(tree.root, '挑一道想啃透的科学难题').length).toBeGreaterThan(0)
     act(() => tree.unmount())
   })
 

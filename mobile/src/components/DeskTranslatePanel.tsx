@@ -173,7 +173,9 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   const [latencyMs, setLatencyMs] = useState<number | null>(null)
   const [wasCropped, setWasCropped] = useState(false)
 
-  const [showTextInput, setShowTextInput] = useState(!cameraConnected)
+  const [showTextInput, setShowTextInput] = useState(false)
+  const [showMoreTools, setShowMoreTools] = useState(false)
+  const [checkFilter, setCheckFilter] = useState<'wrong' | 'all'>('all')
   const [pasteText, setPasteText] = useState('')
   const [askInput, setAskInput] = useState('')
   const [askLoading, setAskLoading] = useState(false)
@@ -444,6 +446,12 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
     setLoading(false)
     setResult(item.result)
     setCheckResult(item.checkResult)
+    if (item.checkResult) {
+      const wCnt = item.checkResult.items.filter(
+        (it) => it.verdict === 'incorrect' || it.verdict === 'partial'
+      ).length
+      setCheckFilter(wCnt > 0 ? 'wrong' : 'all')
+    }
     setWasCropped(item.wasCropped)
     setQaList(item.qaList)
     setRevealedExp({})
@@ -635,6 +643,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
           const wrongCnt = res.check.items.filter(
             (it) => it.verdict === 'incorrect' || it.verdict === 'partial'
           ).length
+          setCheckFilter(wrongCnt > 0 ? 'wrong' : 'all')
           const standaloneImg = !sessionId && imgB64 ? imgB64 : null
           activeStandaloneImageRef.current = standaloneImg
           pushHistory({
@@ -1063,7 +1072,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
     <View style={styles.panel}>
       <View style={styles.topRow}>
         <View style={styles.titleWrap}>
-          <Text style={styles.title}>📖 实时翻译 · ✅ 作业核对</Text>
+          <Text style={styles.title}>✅ 作业核对 · 📖 伴读翻译</Text>
           {result?.detected_kind && (
             <View style={styles.kindBadge}>
               <Text style={styles.kindBadgeText}>
@@ -1076,72 +1085,123 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
             <Text style={styles.latencyText}>{(latencyMs / 1000).toFixed(1)}s</Text>
           )}
         </View>
-        {onClose && (
-          <Pressable onPress={onClose} style={styles.closeBtn}>
-            <Text style={styles.closeBtnText}>收起</Text>
-          </Pressable>
-        )}
-      </View>
-
-      {/* 模式切换 + 中英对照 */}
-      <View style={styles.chipRow}>
-        {MODE_OPTIONS.map((m) => {
-          const active = mode === m.key
-          return (
+        <View style={styles.chipRow}>
+          {deskVoiceNative.isSupported && (
             <Pressable
-              key={m.key}
-              onPress={() => setMode(m.key)}
-              style={[styles.chip, active && styles.chipActive]}
+              onPress={() => {
+                const next = !ttsAutoRef.current
+                const updated = { ...voicePrefsCacheRef.current, ttsEnabled: next }
+                voicePrefsCacheRef.current = updated
+                setTtsAuto(next)
+                void saveDeskVoicePrefs(updated)
+                if (!next) {
+                  deskVoiceNative.stopSpeaking()
+                } else {
+                  deskVoiceNative.speak('语音播报已开启', { rate: 0.48, volume: 0.9 })
+                }
+              }}
+              style={[styles.chip, ttsAuto && styles.autoOnChip]}
             >
-              <Text style={[styles.chipText, active && styles.chipTextActive]}>{m.label}</Text>
+              <Text style={[styles.chipText, ttsAuto && styles.autoOnText]}>
+                {ttsAuto ? '🔊 朗读开' : '🔇 朗读关'}
+              </Text>
             </Pressable>
-          )
-        })}
-        <Pressable onPress={() => setBilingual((v) => !v)} style={styles.chip}>
-          <Text style={styles.chipText}>{bilingual ? '中英对照' : '纯中文'}</Text>
-        </Pressable>
-        {deskVoiceNative.isSupported && (
+          )}
           <Pressable
-            onPress={() => {
-              const next = !ttsAutoRef.current
-              const updated = { ...voicePrefsCacheRef.current, ttsEnabled: next }
-              voicePrefsCacheRef.current = updated
-              setTtsAuto(next)
-              void saveDeskVoicePrefs(updated)
-              if (!next) {
-                deskVoiceNative.stopSpeaking()
-              } else {
-                deskVoiceNative.speak('语音播报已开启', { rate: 0.48, volume: 0.9 })
-              }
-            }}
-            style={[styles.chip, ttsAuto && styles.autoOnChip]}
+            onPress={() => setShowMoreTools((v) => !v)}
+            style={[styles.chip, showMoreTools && styles.autoOnChip]}
           >
-            <Text style={[styles.chipText, ttsAuto && styles.autoOnText]}>
-              {ttsAuto ? '🔊 播报 · 开' : '🔇 播报'}
+            <Text style={[styles.chipText, showMoreTools && styles.autoOnText]}>
+              {showMoreTools ? '⚙️ 收起' : '⚙️ 模式/高清'}
             </Text>
           </Pressable>
-        )}
+          {onClose && (
+            <Pressable onPress={onClose} style={styles.closeBtn}>
+              <Text style={styles.closeBtnText}>收起</Text>
+            </Pressable>
+          )}
+        </View>
       </View>
 
-      {/* 动作条 */}
+      {/* 主操作条（清晰层级：查作业错题 > 翻译 > 生词本） */}
       <View style={styles.chipRow}>
-        {sessionId && cameraConnected && (
+        {sessionId && cameraConnected ? (
           <>
             <Pressable
               disabled={loading || hdWaiting || paused}
-              onPress={() => void runTranslate({ auto: false })}
+              onPress={() => void runCheckWork()}
               style={[styles.primaryBtn, (loading || hdWaiting || paused) && { opacity: 0.45 }]}
             >
               <Text style={styles.primaryBtnText}>
-                {loading ? '处理中…' : '📖 译当前画面'}
+                {loading && loadingKind === 'check' ? '核对中…' : '✅ 校验我的作答'}
               </Text>
             </Pressable>
             <Pressable
               disabled={loading || hdWaiting || paused}
-              onPress={() => void runCheckWork()}
+              onPress={() => void runTranslate({ auto: false })}
               style={[styles.chip, styles.autoOnChip, (loading || hdWaiting || paused) && { opacity: 0.45 }]}
             >
-              <Text style={[styles.chipText, styles.autoOnText]}>✅ 校验我的作答</Text>
+              <Text style={[styles.chipText, styles.autoOnText]}>
+                {loading && loadingKind === 'translate' ? '精译中…' : '📖 译当前画面'}
+              </Text>
+            </Pressable>
+          </>
+        ) : (
+          <>
+            <Pressable
+              disabled={loading}
+              onPress={() => void handleSnapLocalPhoto('check')}
+              style={[styles.primaryBtn, loading && { opacity: 0.45 }]}
+            >
+              <Text style={styles.primaryBtnText}>📷 拍照核对</Text>
+            </Pressable>
+            <Pressable
+              disabled={loading}
+              onPress={() => void handleSnapLocalPhoto('translate')}
+              style={[styles.chip, styles.autoOnChip, loading && { opacity: 0.45 }]}
+            >
+              <Text style={[styles.chipText, styles.autoOnText]}>📷 拍照译</Text>
+            </Pressable>
+          </>
+        )}
+        <Pressable
+          onPress={() => setShowTextInput((v) => !v)}
+          style={[styles.chip, showTextInput && styles.autoOnChip]}
+        >
+          <Text style={styles.chipText}>⌨️ 贴英文译</Text>
+        </Pressable>
+        <Pressable
+          onPress={() => {
+            const next = !vocabOpen
+            setVocabOpen(next)
+            if (next) void refreshVocab(vocabFilter)
+          }}
+          style={[styles.chip, vocabOpen && styles.autoOnChip]}
+        >
+          <Text style={[styles.chipText, vocabOpen && styles.autoOnText]}>
+            ⭐ 生词本{vocabActiveCount > 0 ? ` (${vocabActiveCount})` : ''}
+          </Text>
+        </Pressable>
+      </View>
+
+      {/* 轻量辅助开关条（连接摄像头或已有译文时显示，避免单机空态孤立占位） */}
+      {((sessionId && cameraConnected) || Boolean(result)) && (
+      <View style={styles.chipRow}>
+        {sessionId && cameraConnected && (
+          <>
+            <Pressable
+              disabled={paused}
+              onPress={() =>
+                setAutoCheck((v) => {
+                  if (!v) setAutoFollow(false)
+                  return !v
+                })
+              }
+              style={[styles.chip, autoCheck && styles.autoOnChip]}
+            >
+              <Text style={[styles.chipText, autoCheck && styles.autoOnText]}>
+                {autoCheck ? '⚡ 写完自动检 · 开' : '⚡ 写完自动检'}
+              </Text>
             </Pressable>
             <Pressable
               disabled={paused}
@@ -1157,31 +1217,31 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                 {autoFollow ? '🔄 翻页自动译 · 开' : '🔄 翻页自动译'}
               </Text>
             </Pressable>
-            <Pressable
-              disabled={paused}
-              onPress={() =>
-                setAutoCheck((v) => {
-                  if (!v) setAutoFollow(false)
-                  return !v
-                })
-              }
-              style={[styles.chip, autoCheck && styles.autoOnChip]}
-            >
-              <Text style={[styles.chipText, autoCheck && styles.autoOnText]}>
-                {autoCheck ? '⚡ 写完自动检 · 开' : '⚡ 写完自动检'}
-              </Text>
-            </Pressable>
-            {onRequestHdPreview && (
-              <>
+          </>
+        )}
+        <Pressable onPress={() => setBilingual((v) => !v)} style={styles.chip}>
+          <Text style={styles.chipText}>{bilingual ? '中英对照' : '纯中文'}</Text>
+        </Pressable>
+      </View>
+      )}
+
+      {showMoreTools && (
+        <View style={styles.summaryBox}>
+          <View style={styles.chipRow}>
+            {MODE_OPTIONS.map((m) => {
+              const active = mode === m.key
+              return (
                 <Pressable
-                  disabled={loading || hdWaiting || paused}
-                  onPress={() => void handleHdCapture('translate')}
-                  style={[styles.chip, (loading || hdWaiting || paused) && { opacity: 0.45 }]}
+                  key={m.key}
+                  onPress={() => setMode(m.key)}
+                  style={[styles.chip, active && styles.chipActive]}
                 >
-                  <Text style={styles.chipText}>
-                    {hdWaiting && hdActionRef.current === 'translate' ? '📷 抓拍中…' : '🔍 高清拍译'}
-                  </Text>
+                  <Text style={[styles.chipText, active && styles.chipTextActive]}>{m.label}</Text>
                 </Pressable>
+              )
+            })}
+            {sessionId && cameraConnected && onRequestHdPreview && (
+              <>
                 <Pressable
                   disabled={loading || hdWaiting || paused}
                   onPress={() => void handleHdCapture('check')}
@@ -1191,47 +1251,20 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                     {hdWaiting && hdActionRef.current === 'check' ? '📷 抓拍中…' : '🔍 高清核对'}
                   </Text>
                 </Pressable>
+                <Pressable
+                  disabled={loading || hdWaiting || paused}
+                  onPress={() => void handleHdCapture('translate')}
+                  style={[styles.chip, (loading || hdWaiting || paused) && { opacity: 0.45 }]}
+                >
+                  <Text style={styles.chipText}>
+                    {hdWaiting && hdActionRef.current === 'translate' ? '📷 抓拍中…' : '🔍 高清拍译'}
+                  </Text>
+                </Pressable>
               </>
             )}
-          </>
-        )}
-        <Pressable
-          onPress={() => setShowTextInput((v) => !v)}
-          style={[styles.chip, showTextInput && styles.autoOnChip]}
-        >
-          <Text style={styles.chipText}>⌨️ 贴英文译</Text>
-        </Pressable>
-        {!cameraConnected && (
-          <>
-            <Pressable
-              disabled={loading}
-              onPress={() => void handleSnapLocalPhoto('translate')}
-              style={styles.chip}
-            >
-              <Text style={styles.chipText}>📷 拍照译</Text>
-            </Pressable>
-            <Pressable
-              disabled={loading}
-              onPress={() => void handleSnapLocalPhoto('check')}
-              style={[styles.chip, styles.autoOnChip]}
-            >
-              <Text style={[styles.chipText, styles.autoOnText]}>📷 拍照核对</Text>
-            </Pressable>
-          </>
-        )}
-        <Pressable
-          onPress={() => {
-            const next = !vocabOpen
-            setVocabOpen(next)
-            if (next) void refreshVocab(vocabFilter)
-          }}
-          style={[styles.chip, vocabOpen && styles.autoOnChip]}
-        >
-          <Text style={[styles.chipText, vocabOpen && styles.autoOnText]}>
-            ⭐ 生词本{vocabActiveCount > 0 ? ` (${vocabActiveCount})` : ''}
-          </Text>
-        </Pressable>
-      </View>
+          </View>
+        </View>
+      )}
 
       {(history.length > 1 || (history.length > 0 && !result && !checkResult)) && (
         <ScrollView horizontal showsHorizontalScrollIndicator={false}>
@@ -1589,7 +1622,9 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
 
       {!result && !checkResult && !loading && !hdWaiting && (
         <Text style={styles.emptyTip}>
-          💡 对准作业或英文论文后点「📖 译当前画面」或「✅ 校验我的作答」（也可输入“第一题我写了B”再点核对，或轻点实时画面单题/单段精检）。
+          {sessionId && cameraConnected
+            ? '💡 对准纸面作业点「✅ 校验我的作答」，3 秒标出准确率并置顶错题（或轻点画面框选单题）。'
+            : '💡 点「📷 拍照核对」3 秒标出准确率与错题，也可点「⌨️ 贴英文译」精读论文。'}
         </Text>
       )}
 
@@ -1597,6 +1632,9 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
         const correctCnt = checkResult.items.filter((it) => it.verdict === 'correct').length
         const incorrectCnt = checkResult.items.filter((it) => it.verdict === 'incorrect').length
         const partialCnt = checkResult.items.filter((it) => it.verdict === 'partial').length
+        const wrongCnt = incorrectCnt + partialCnt
+        const gradedCnt = correctCnt + wrongCnt
+        const accuracyPct = gradedCnt > 0 ? Math.round((correctCnt / gradedCnt) * 100) : null
         const unsavedWrongCnt = checkResult.items.filter(
           (it, i) => (it.verdict === 'incorrect' || it.verdict === 'partial') && !savedMistakes[i]
         ).length
@@ -1605,48 +1643,107 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
           .filter((i) => i >= 0)
         const allExpOpen =
           explainableIdxs.length > 0 && explainableIdxs.every((i) => Boolean(revealedExp[i]))
+
+        const verdictRank = (v: string) =>
+          v === 'incorrect' ? 0 : v === 'partial' ? 1 : v === 'unanswered' ? 2 : 3
+        const indexedItems = checkResult.items
+          .map((item, idx) => ({ item, idx }))
+          .sort((a, b) => verdictRank(a.item.verdict) - verdictRank(b.item.verdict) || a.idx - b.idx)
+        const onlyWrongActive = checkFilter === 'wrong' && wrongCnt > 0
+        const visibleItems = onlyWrongActive
+          ? indexedItems.filter(({ item }) => item.verdict === 'incorrect' || item.verdict === 'partial')
+          : indexedItems
+        const correctSummaryItems = indexedItems.filter(({ item }) => item.verdict === 'correct')
+
         return (
         <View style={{ gap: 10 }}>
-          <View style={styles.summaryBox}>
+          <View style={[styles.summaryBox, wrongCnt > 0 && styles.wrongSummaryBox]}>
             <View style={styles.topRow}>
+              <Text
+                style={[
+                  styles.accuracyHeroText,
+                  accuracyPct === 100
+                    ? { color: '#6ee7b7' }
+                    : accuracyPct !== null && accuracyPct < 70
+                      ? { color: '#fda4af' }
+                      : { color: '#fde68a' },
+                ]}
+              >
+                {accuracyPct !== null ? `准确率 ${accuracyPct}%` : `✅ ${checkResult.subject}核对`}
+              </Text>
               <Text style={styles.summaryTitle}>
-                ✅ 实时作业核对 · {checkResult.subject}
+                {checkResult.subject}
                 {correctCnt > 0 ? ` · 对${correctCnt}` : ''}
                 {incorrectCnt > 0 ? ` · 错${incorrectCnt}` : ''}
                 {partialCnt > 0 ? ` · 偏${partialCnt}` : ''}
               </Text>
             </View>
-            {(unsavedWrongCnt > 0 || explainableIdxs.length > 1) && (
-              <View style={styles.chipRow}>
-                {unsavedWrongCnt > 0 && (
-                  <Pressable
-                    disabled={batchSavingMistakes}
-                    onPress={() => void handleSaveAllMistakes()}
-                    style={[styles.chip, batchSavingMistakes && { opacity: 0.45 }]}
-                  >
-                    <Text style={[styles.chipText, { color: '#fde68a' }]}>
-                      {batchSavingMistakes ? '保存中…' : `📌 全收错题 (${unsavedWrongCnt})`}
-                    </Text>
-                  </Pressable>
+            {gradedCnt > 0 && (
+              <View style={styles.accBarTrack}>
+                {correctCnt > 0 && (
+                  <View style={[styles.accBarSeg, { flex: correctCnt, backgroundColor: '#34d399' }]} />
                 )}
-                {explainableIdxs.length > 1 && (
-                  <Pressable
-                    onPress={() => {
-                      const next: Record<number, boolean> = {}
-                      if (!allExpOpen) {
-                        for (const i of explainableIdxs) next[i] = true
-                      }
-                      setRevealedExp(next)
-                    }}
-                    style={styles.chip}
-                  >
-                    <Text style={styles.chipText}>
-                      {allExpOpen ? '收起全部解析' : '👀 全展解析'}
-                    </Text>
-                  </Pressable>
+                {partialCnt > 0 && (
+                  <View style={[styles.accBarSeg, { flex: partialCnt, backgroundColor: '#fbbf24' }]} />
+                )}
+                {incorrectCnt > 0 && (
+                  <View style={[styles.accBarSeg, { flex: incorrectCnt, backgroundColor: '#fb7185' }]} />
                 )}
               </View>
             )}
+            <View style={styles.chipRow}>
+              {wrongCnt > 0 && (
+                <>
+                  <Pressable
+                    onPress={() => setCheckFilter('wrong')}
+                    style={[styles.chip, onlyWrongActive && styles.wrongFilterActive]}
+                  >
+                    <Text style={[styles.chipText, onlyWrongActive && { color: '#ffe4e6', fontWeight: '700' }]}>
+                      🔥 只看错题 ({wrongCnt})
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => setCheckFilter('all')}
+                    style={[styles.chip, !onlyWrongActive && styles.autoOnChip]}
+                  >
+                    <Text style={[styles.chipText, !onlyWrongActive && styles.autoOnText]}>
+                      全部 ({checkResult.items.length})
+                    </Text>
+                  </Pressable>
+                </>
+              )}
+              {unsavedWrongCnt > 0 ? (
+                <Pressable
+                  disabled={batchSavingMistakes}
+                  onPress={() => void handleSaveAllMistakes()}
+                  style={[styles.chip, batchSavingMistakes && { opacity: 0.45 }]}
+                >
+                  <Text style={[styles.chipText, { color: '#fde68a' }]}>
+                    {batchSavingMistakes ? '保存中…' : `📌 全收错题 (${unsavedWrongCnt})`}
+                  </Text>
+                </Pressable>
+              ) : wrongCnt > 0 && onOpenErrorBook ? (
+                <Pressable onPress={onOpenErrorBook} style={[styles.chip, styles.autoOnChip]}>
+                  <Text style={[styles.chipText, styles.autoOnText]}>📓 去错题本集中攻克 →</Text>
+                </Pressable>
+              ) : null}
+              {explainableIdxs.length > 1 && (
+                <Pressable
+                  onPress={() => {
+                    const next: Record<number, boolean> = {}
+                    if (!allExpOpen) {
+                      for (const i of explainableIdxs) next[i] = true
+                    }
+                    setRevealedExp(next)
+                  }}
+                  style={styles.chip}
+                >
+                  <Text style={styles.chipText}>
+                    {allExpOpen ? '收起全部解析' : '👀 全展解析'}
+                  </Text>
+                </Pressable>
+              )}
+            </View>
             {!checkResult.legible && (
               <View style={styles.warnBox}>
                 <Text style={styles.warnText}>⚠️ 画面略糊或角度偏斜，可一键切高清或旋转重核</Text>
@@ -1681,7 +1778,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
               <MathText text={checkResult.overall_summary} style={styles.summaryText} />
             )}
           </View>
-          {checkResult.items.map((item, idx) => {
+          {visibleItems.map(({ item, idx }) => {
             const expOpen = Boolean(revealedExp[idx])
             const verdictText =
               item.verdict === 'correct'
@@ -1692,7 +1789,14 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                     ? '⚠️ 部分偏差'
                     : '💡 待作答'
             return (
-              <View key={`${item.question_ref}-${idx}`} style={styles.paraCard}>
+              <View
+                key={`${item.question_ref}-${idx}`}
+                style={[
+                  styles.paraCard,
+                  item.verdict === 'incorrect' && styles.wrongCardIncorrect,
+                  item.verdict === 'partial' && styles.wrongCardPartial,
+                ]}
+              >
                 <View style={styles.topRow}>
                   <Text style={styles.summaryTitle}>
                     {item.question_ref} · 作答：{item.detected_answer}
@@ -1796,6 +1900,24 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
               </View>
             )
           })}
+
+          {onlyWrongActive && correctSummaryItems.length > 0 && (
+            <View style={styles.correctCollapsedBar}>
+              <Text style={styles.correctCollapsedText}>
+                ✅ 已做对 {correctSummaryItems.length} 题：
+                {correctSummaryItems
+                  .map(({ item }) =>
+                    item.detected_answer && item.detected_answer !== '未识别到作答'
+                      ? `${item.question_ref}(${item.detected_answer})`
+                      : item.question_ref
+                  )
+                  .join(' · ')}
+              </Text>
+              <Pressable onPress={() => setCheckFilter('all')} style={styles.chip}>
+                <Text style={styles.chipText}>展开全部</Text>
+              </Pressable>
+            </View>
+          )}
 
           {!result && (
             <View style={styles.askWrap}>
@@ -2194,7 +2316,59 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(110,231,183,0.28)',
     backgroundColor: '#112f27',
     padding: 10,
-    gap: 4,
+    gap: 6,
+  },
+  wrongSummaryBox: {
+    borderColor: 'rgba(251,113,133,0.38)',
+    backgroundColor: '#1d1c20',
+  },
+  accuracyHeroText: {
+    fontSize: 18,
+    fontWeight: '800',
+  },
+  accBarTrack: {
+    height: 7,
+    borderRadius: 99,
+    overflow: 'hidden',
+    flexDirection: 'row',
+    backgroundColor: 'rgba(0,0,0,0.35)',
+  },
+  accBarSeg: {
+    height: '100%',
+  },
+  wrongFilterActive: {
+    borderColor: 'rgba(253,164,175,0.75)',
+    backgroundColor: 'rgba(136,19,55,0.65)',
+  },
+  wrongCardIncorrect: {
+    borderColor: '#482831',
+    borderLeftWidth: 4,
+    borderLeftColor: '#fb7185',
+    backgroundColor: '#1b181d',
+  },
+  wrongCardPartial: {
+    borderColor: '#493c23',
+    borderLeftWidth: 4,
+    borderLeftColor: '#fbbf24',
+    backgroundColor: '#1d1d18',
+  },
+  correctCollapsedBar: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(52,211,153,0.3)',
+    backgroundColor: 'rgba(6,78,59,0.28)',
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  correctCollapsedText: {
+    flex: 1,
+    color: '#a7f3d0',
+    fontSize: 12,
   },
   summaryTitle: { color: '#a7f3d0', fontSize: 12, fontWeight: '700' },
   summaryText: { color: '#e2f7eb', fontSize: 13, lineHeight: 20 },

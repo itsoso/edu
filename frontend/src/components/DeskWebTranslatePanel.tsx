@@ -135,7 +135,9 @@ export default function DeskWebTranslatePanel({
   const [latencyMs, setLatencyMs] = useState<number | null>(null)
   const [wasCropped, setWasCropped] = useState(false)
 
-  const [showTextInput, setShowTextInput] = useState(!cameraConnected)
+  const [showTextInput, setShowTextInput] = useState(false)
+  const [showMoreTools, setShowMoreTools] = useState(false)
+  const [checkFilter, setCheckFilter] = useState<'wrong' | 'all'>('all')
   const [pasteText, setPasteText] = useState('')
   const [askInput, setAskInput] = useState('')
   const [askLoading, setAskLoading] = useState(false)
@@ -336,6 +338,12 @@ export default function DeskWebTranslatePanel({
     setLoading(false)
     setResult(item.result)
     setCheckResult(item.checkResult)
+    if (item.checkResult) {
+      const wCnt = item.checkResult.items.filter(
+        (it) => it.verdict === 'incorrect' || it.verdict === 'partial'
+      ).length
+      setCheckFilter(wCnt > 0 ? 'wrong' : 'all')
+    }
     setWasCropped(item.wasCropped)
     setQaList(item.qaList)
     setRevealedExp({})
@@ -517,6 +525,7 @@ export default function DeskWebTranslatePanel({
           const wrongCnt = res.check.items.filter(
             (it) => it.verdict === 'incorrect' || it.verdict === 'partial'
           ).length
+          setCheckFilter(wrongCnt > 0 ? 'wrong' : 'all')
           const standaloneImg = !sessionId && blob ? blob : null
           activeStandaloneImageRef.current = standaloneImg
           pushHistory({
@@ -972,7 +981,7 @@ export default function DeskWebTranslatePanel({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm font-semibold text-[#dcf5e6]">
-            📖 实时翻译 · ✅ 作业实时核对
+            ✅ 作业核对 · 📖 伴读翻译
           </span>
           {result?.detected_kind && (
             <span className="rounded-full border border-emerald-400/30 bg-[#14392f] px-2 py-0.5 text-[11px] text-emerald-200">
@@ -985,27 +994,6 @@ export default function DeskWebTranslatePanel({
           )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
-          {MODE_OPTIONS.map((m) => (
-            <button
-              key={m.key}
-              type="button"
-              onClick={() => setMode(m.key)}
-              className={`rounded-lg border px-2.5 py-1 transition ${
-                mode === m.key
-                  ? 'border-[#daf1ce] bg-[#daf1ce] font-semibold text-[#11392e]'
-                  : 'border-[#275147] bg-[#102923] text-[#bad8ca]'
-              }`}
-            >
-              {m.label}
-            </button>
-          ))}
-          <button
-            type="button"
-            onClick={() => setBilingual((v) => !v)}
-            className="rounded-lg border border-[#275147] bg-[#102923] px-2.5 py-1 text-[#cde6da]"
-          >
-            {bilingual ? '中英对照' : '纯中文'}
-          </button>
           {speechOk && (
             <button
               type="button"
@@ -1021,20 +1009,31 @@ export default function DeskWebTranslatePanel({
                   return next
                 })
               }
-              className={`rounded-lg border px-2.5 py-1 transition ${
+              className={`rounded-lg border px-2 py-1 text-[11px] transition ${
                 ttsAuto
-                  ? 'border-emerald-300 bg-[#1a5242] font-semibold text-[#e6faef]'
-                  : 'border-[#275147] bg-[#102923] text-[#cde6da]'
+                  ? 'border-emerald-300/80 bg-[#1a5242] font-semibold text-[#e6faef]'
+                  : 'border-[#23483f] bg-[#0f2520] text-[#8eb8a8]'
               }`}
             >
-              {ttsAuto ? '🔊 播报 · 开' : '🔇 播报'}
+              {ttsAuto ? '🔊 朗读开' : '🔇 朗读关'}
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setShowMoreTools((v) => !v)}
+            className={`rounded-lg border px-2 py-1 text-[11px] transition ${
+              showMoreTools
+                ? 'border-emerald-300/60 bg-[#163f34] text-[#daf1ce]'
+                : 'border-[#23483f] bg-[#0f2520] text-[#8eb8a8]'
+            }`}
+          >
+            {showMoreTools ? '⚙️ 收起选项' : '⚙️ 模式/高清'}
+          </button>
           {onClose && (
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-[#275147] px-2 py-1 text-[#95b9aa] hover:text-white"
+              className="rounded-lg border border-[#23483f] px-2 py-1 text-[11px] text-[#95b9aa] hover:text-white"
             >
               收起
             </button>
@@ -1042,25 +1041,98 @@ export default function DeskWebTranslatePanel({
         </div>
       </div>
 
-      {/* 核心操作条 */}
+      {/* 主操作条（清晰层级：查作业错题 > 翻译 > 生词本） */}
       <div className="flex flex-wrap items-center gap-2 text-xs">
-        {sessionId && cameraConnected && (
+        {sessionId && cameraConnected ? (
           <>
             <button
               type="button"
               disabled={loading || hdWaiting || paused}
-              onClick={() => void runTranslate({ auto: false })}
-              className="rounded-xl bg-[#daf1ce] px-3.5 py-1.5 font-semibold text-[#11392e] disabled:opacity-45"
+              onClick={() => void runCheckWork()}
+              className="rounded-xl bg-[#daf1ce] px-4 py-2 font-semibold text-[#11392e] shadow-sm transition hover:bg-[#cbe9bc] disabled:opacity-45"
             >
-              {loading ? '处理中…' : '📖 译当前画面'}
+              {loading && loadingKind === 'check' ? '核对中…' : '✅ 校验我的作答'}
             </button>
             <button
               type="button"
               disabled={loading || hdWaiting || paused}
-              onClick={() => void runCheckWork()}
-              className="rounded-xl border border-emerald-300/70 bg-[#174839] px-3.5 py-1.5 font-semibold text-[#e6faef] disabled:opacity-45"
+              onClick={() => void runTranslate({ auto: false })}
+              className="rounded-xl border border-emerald-300/60 bg-[#154135] px-3.5 py-2 font-semibold text-[#e6faef] transition hover:bg-[#1a4e40] disabled:opacity-45"
             >
-              ✅ 校验我的作答
+              {loading && loadingKind === 'translate' ? '精译中…' : '📖 译当前画面'}
+            </button>
+          </>
+        ) : (
+          <>
+            <label className="cursor-pointer rounded-xl bg-[#daf1ce] px-4 py-2 font-semibold text-[#11392e] shadow-sm transition hover:bg-[#cbe9bc]">
+              📷 传图核对
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => void handleUploadFile(e, 'check')}
+              />
+            </label>
+            <label className="cursor-pointer rounded-xl border border-emerald-300/55 bg-[#154135] px-3.5 py-2 font-medium text-[#e6faef] hover:bg-[#1a4e40]">
+              📷 传图译
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => void handleUploadFile(e, 'translate')}
+              />
+            </label>
+          </>
+        )}
+        <button
+          type="button"
+          onClick={() => setShowTextInput((v) => !v)}
+          className={`rounded-xl border px-3 py-2 text-xs transition ${
+            showTextInput
+              ? 'border-emerald-300/60 bg-[#163f34] text-[#daf1ce]'
+              : 'border-[#254d43] bg-[#0f2621] text-[#b4d6c7]'
+          }`}
+        >
+          ⌨️ 贴英文译
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            const next = !vocabOpen
+            setVocabOpen(next)
+            if (next) void refreshVocab(vocabFilter)
+          }}
+          className={`rounded-xl border px-3 py-2 font-medium transition ${
+            vocabOpen
+              ? 'border-amber-300/70 bg-[#2f3b1e] text-[#f7f4cf]'
+              : 'border-[#254d43] bg-[#0f2621] text-[#b4d6c7]'
+          }`}
+        >
+          ⭐ 生词本{vocabActiveCount > 0 ? ` (${vocabActiveCount})` : ''}
+        </button>
+      </div>
+
+      {/* 轻量辅助开关条（连接摄像头或已有译文时显示，避免单机空态孤立占位） */}
+      {((sessionId && cameraConnected) || Boolean(result)) && (
+      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+        {sessionId && cameraConnected && (
+          <>
+            <button
+              type="button"
+              disabled={paused}
+              onClick={() => {
+                setAutoCheck((v) => {
+                  if (!v) setAutoFollow(false)
+                  return !v
+                })
+              }}
+              className={`rounded-lg border px-2.5 py-1 transition ${
+                autoCheck
+                  ? 'border-amber-300/80 bg-[#3a3b18] font-medium text-amber-100'
+                  : 'border-[#21453c] bg-[#0c201b] text-[#8eb6a7]'
+              }`}
+            >
+              {autoCheck ? '⚡ 写完自动检 · 开' : '⚡ 写完自动检'}
             </button>
             <button
               type="button"
@@ -1071,98 +1143,89 @@ export default function DeskWebTranslatePanel({
                   return !v
                 })
               }}
-              className={`rounded-xl border px-3 py-1.5 font-medium transition ${
+              className={`rounded-lg border px-2.5 py-1 transition ${
                 autoFollow
-                  ? 'border-emerald-300 bg-[#1a5242] text-[#e1f9ec]'
-                  : 'border-[#2b574c] bg-[#112c26] text-[#c4e0d3]'
+                  ? 'border-emerald-300 bg-[#1a5242] font-medium text-[#e1f9ec]'
+                  : 'border-[#21453c] bg-[#0c201b] text-[#8eb6a7]'
               }`}
             >
               {autoFollow ? '🔄 翻页自动译 · 开' : '🔄 翻页自动译'}
             </button>
-            <button
-              type="button"
-              disabled={paused}
-              onClick={() => {
-                setAutoCheck((v) => {
-                  if (!v) setAutoFollow(false)
-                  return !v
-                })
-              }}
-              className={`rounded-xl border px-3 py-1.5 font-medium transition ${
-                autoCheck
-                  ? 'border-amber-300/80 bg-[#3a3b18] text-amber-100'
-                  : 'border-[#2b574c] bg-[#112c26] text-[#c4e0d3]'
-              }`}
-            >
-              {autoCheck ? '⚡ 写完自动检 · 开' : '⚡ 写完自动检'}
-            </button>
-            {onRequestHdPreview && (
-              <>
-                <button
-                  type="button"
-                  disabled={loading || hdWaiting || paused}
-                  onClick={() => void handleHdCapture('translate')}
-                  className="rounded-xl border border-[#2b574c] bg-[#112c26] px-3 py-1.5 text-[#cbe4d8] disabled:opacity-45"
-                >
-                  {hdWaiting && hdActionRef.current === 'translate' ? '📷 抓拍高清页…' : '🔍 高清拍译'}
-                </button>
-                <button
-                  type="button"
-                  disabled={loading || hdWaiting || paused}
-                  onClick={() => void handleHdCapture('check')}
-                  className="rounded-xl border border-[#2b574c] bg-[#112c26] px-3 py-1.5 text-[#cbe4d8] disabled:opacity-45"
-                >
-                  {hdWaiting && hdActionRef.current === 'check' ? '📷 高清核对中…' : '🔍 高清核对'}
-                </button>
-              </>
-            )}
           </>
         )}
         <button
           type="button"
-          onClick={() => setShowTextInput((v) => !v)}
-          className={`rounded-xl border px-3 py-1.5 ${
-            showTextInput
-              ? 'border-emerald-300/60 bg-[#163f34] text-[#daf1ce]'
-              : 'border-[#2b574c] bg-[#112c26] text-[#c4e0d3]'
-          }`}
+          onClick={() => setBilingual((v) => !v)}
+          className="rounded-lg border border-[#21453c] bg-[#0c201b] px-2.5 py-1 text-[#8eb6a7]"
         >
-          ⌨️ 贴英文译
+          {bilingual ? '中英对照' : '纯中文'}
         </button>
-        <label className="cursor-pointer rounded-xl border border-[#2b574c] bg-[#112c26] px-3 py-1.5 text-[#c4e0d3] hover:bg-[#173a31]">
-          📷 传图译
-          <input
-            type="file"
-            accept="image/*"
-            className="hidden"
-            onChange={(e) => void handleUploadFile(e, 'translate')}
-          />
-        </label>
-        <label className="cursor-pointer rounded-xl border border-emerald-400/45 bg-[#12352c] px-3 py-1.5 text-[#daf1ce] hover:bg-[#19463a]">
-          📷 传图核对
-          <input
-            type="file"
-            accept="image/*"
-            className="hidden"
-            onChange={(e) => void handleUploadFile(e, 'check')}
-          />
-        </label>
-        <button
-          type="button"
-          onClick={() => {
-            const next = !vocabOpen
-            setVocabOpen(next)
-            if (next) void refreshVocab(vocabFilter)
-          }}
-          className={`rounded-xl border px-3 py-1.5 font-medium transition ${
-            vocabOpen
-              ? 'border-amber-300/70 bg-[#2f3b1e] text-[#f7f4cf]'
-              : 'border-[#2b574c] bg-[#112c26] text-[#c4e0d3]'
-          }`}
-        >
-          ⭐ 生词本{vocabActiveCount > 0 ? ` (${vocabActiveCount})` : ''}
-        </button>
+        {sessionId && cameraConnected && (
+          <>
+            <label className="cursor-pointer rounded-lg border border-[#21453c] bg-[#0c201b] px-2.5 py-1 text-[#8eb6a7] hover:text-[#cde6da]">
+              📷 传图译
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => void handleUploadFile(e, 'translate')}
+              />
+            </label>
+            <label className="cursor-pointer rounded-lg border border-[#21453c] bg-[#0c201b] px-2.5 py-1 text-[#8eb6a7] hover:text-[#cde6da]">
+              📷 传图核对
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => void handleUploadFile(e, 'check')}
+              />
+            </label>
+          </>
+        )}
       </div>
+      )}
+
+      {/* 按需展开的进阶模式与高清选项 */}
+      {showMoreTools && (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[#1f443b] bg-[#0d221d] px-3 py-2 text-[11px]">
+          <span className="text-[#7da798]">译文模式：</span>
+          {MODE_OPTIONS.map((m) => (
+            <button
+              key={m.key}
+              type="button"
+              onClick={() => setMode(m.key)}
+              className={`rounded-lg border px-2 py-0.5 transition ${
+                mode === m.key
+                  ? 'border-[#daf1ce] bg-[#daf1ce] font-semibold text-[#11392e]'
+                  : 'border-[#275147] bg-[#102923] text-[#bad8ca]'
+              }`}
+            >
+              {m.label}
+            </button>
+          ))}
+          {sessionId && cameraConnected && onRequestHdPreview && (
+            <>
+              <span className="ml-1 text-[#7da798]">高清抓拍：</span>
+              <button
+                type="button"
+                disabled={loading || hdWaiting || paused}
+                onClick={() => void handleHdCapture('check')}
+                className="rounded-lg border border-[#2b574c] bg-[#112c26] px-2.5 py-0.5 text-[#cbe4d8] disabled:opacity-45"
+              >
+                {hdWaiting && hdActionRef.current === 'check' ? '📷 高清核对中…' : '🔍 高清核对'}
+              </button>
+              <button
+                type="button"
+                disabled={loading || hdWaiting || paused}
+                onClick={() => void handleHdCapture('translate')}
+                className="rounded-lg border border-[#2b574c] bg-[#112c26] px-2.5 py-0.5 text-[#cbe4d8] disabled:opacity-45"
+              >
+                {hdWaiting && hdActionRef.current === 'translate' ? '📷 抓拍高清页…' : '🔍 高清拍译'}
+              </button>
+            </>
+          )}
+        </div>
+      )}
 
       {/* 🕘 本次翻页/核对历史快切条（0ms 切回上一页/上一题，刷新后单条也可一键恢复） */}
       {(history.length > 1 || (history.length > 0 && !result && !checkResult)) && (
@@ -1574,10 +1637,16 @@ export default function DeskWebTranslatePanel({
       )}
 
       {!result && !checkResult && !loading && !hdWaiting && (
-        <div className="rounded-xl border border-dashed border-[#244c42] bg-[#0d241f]/70 px-3.5 py-3 text-xs text-[#8fb6a6] space-y-1">
-          <p>
-            💡 对准英文论文或作业后，点「<strong>📖 译当前画面</strong>」或「<strong>✅ 校验我的作答</strong>」（也可输入“第一题我写了B”再点核对，或在上方画面<strong>轻点单题/单段</strong>局部精译/精检）。
-          </p>
+        <div className="rounded-xl border border-dashed border-[#244c42] bg-[#0d241f]/70 px-3.5 py-2.5 text-xs text-[#8fb6a6]">
+          {sessionId && cameraConnected ? (
+            <p>
+              💡 对准纸面作业后点「<strong>✅ 校验我的作答</strong>」，3 秒标出<strong>准确率</strong>并置顶所有错题（或在画面轻点单题精检）。
+            </p>
+          ) : (
+            <p>
+              💡 点「<strong>📷 传图核对</strong>」或直接按 <strong>Cmd+V 粘贴截图</strong>，3 秒标出准确率并把错题置顶标红，也可点「<strong>⌨️ 贴英文译</strong>」精读论文。
+            </p>
+          )}
         </div>
       )}
 
@@ -1585,6 +1654,9 @@ export default function DeskWebTranslatePanel({
         const correctCnt = checkResult.items.filter((it) => it.verdict === 'correct').length
         const incorrectCnt = checkResult.items.filter((it) => it.verdict === 'incorrect').length
         const partialCnt = checkResult.items.filter((it) => it.verdict === 'partial').length
+        const wrongCnt = incorrectCnt + partialCnt
+        const gradedCnt = correctCnt + wrongCnt
+        const accuracyPct = gradedCnt > 0 ? Math.round((correctCnt / gradedCnt) * 100) : null
         const unsavedWrongCnt = checkResult.items.filter(
           (it, i) => (it.verdict === 'incorrect' || it.verdict === 'partial') && !savedMistakes[i]
         ).length
@@ -1593,41 +1665,142 @@ export default function DeskWebTranslatePanel({
           .filter((i) => i >= 0)
         const allExpOpen =
           explainableIdxs.length > 0 && explainableIdxs.every((i) => Boolean(revealedExp[i]))
+
+        const verdictRank = (v: string) =>
+          v === 'incorrect' ? 0 : v === 'partial' ? 1 : v === 'unanswered' ? 2 : 3
+        const indexedItems = checkResult.items
+          .map((item, idx) => ({ item, idx }))
+          .sort((a, b) => verdictRank(a.item.verdict) - verdictRank(b.item.verdict) || a.idx - b.idx)
+        const onlyWrongActive = checkFilter === 'wrong' && wrongCnt > 0
+        const visibleItems = onlyWrongActive
+          ? indexedItems.filter(({ item }) => item.verdict === 'incorrect' || item.verdict === 'partial')
+          : indexedItems
+        const correctSummaryItems = indexedItems.filter(({ item }) => item.verdict === 'correct')
+
         return (
         <div className="space-y-3">
-          <div className="rounded-xl border border-emerald-400/35 bg-[#102d25] px-3.5 py-2.5 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="font-semibold text-emerald-200">
-                  ✅ 实时作业核对 · {checkResult.subject}
+          {/* 一目了然的准确率仪表盘 + 错题聚焦筛选 */}
+          <div
+            className={`rounded-2xl border px-4 py-3 space-y-2.5 ${
+              wrongCnt > 0
+                ? 'border-rose-400/35 bg-gradient-to-br from-[#192826] to-[#23191d]'
+                : 'border-emerald-400/45 bg-gradient-to-br from-[#102f26] to-[#13382c]'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-baseline gap-2.5">
+                {accuracyPct !== null ? (
+                  <span
+                    className={`text-2xl font-bold tracking-tight ${
+                      accuracyPct === 100
+                        ? 'text-emerald-300'
+                        : accuracyPct >= 70
+                          ? 'text-amber-200'
+                          : 'text-rose-300'
+                    }`}
+                  >
+                    准确率 {accuracyPct}%
+                  </span>
+                ) : (
+                  <span className="text-base font-bold text-emerald-200">
+                    ✅ 作业核对 · {checkResult.subject}
+                  </span>
+                )}
+                <span className="text-xs text-[#a5ccc0]">
+                  {checkResult.subject} · 共 {checkResult.items.length} 题
+                  {wrongCnt > 0 ? ` · ${wrongCnt} 题待攻克` : correctCnt > 0 ? ' · 🎉 全部做对' : ''}
                 </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
                 {correctCnt > 0 && (
                   <span className="rounded-full border border-emerald-400/40 bg-emerald-950/60 px-2 py-0.5 text-[11px] text-emerald-200">
                     ✅ {correctCnt} 对
                   </span>
                 )}
                 {incorrectCnt > 0 && (
-                  <span className="rounded-full border border-rose-400/40 bg-rose-950/60 px-2 py-0.5 text-[11px] text-rose-200">
+                  <span className="rounded-full border border-rose-400/45 bg-rose-950/65 px-2 py-0.5 text-[11px] font-semibold text-rose-200">
                     ❌ {incorrectCnt} 错
                   </span>
                 )}
                 {partialCnt > 0 && (
-                  <span className="rounded-full border border-amber-400/40 bg-amber-950/60 px-2 py-0.5 text-[11px] text-amber-200">
+                  <span className="rounded-full border border-amber-400/45 bg-amber-950/60 px-2 py-0.5 text-[11px] font-semibold text-amber-200">
                     ⚠️ {partialCnt} 偏
                   </span>
                 )}
               </div>
+            </div>
+
+            {gradedCnt > 0 && (
+              <div className="flex h-2 w-full overflow-hidden rounded-full bg-black/35">
+                {correctCnt > 0 && (
+                  <div
+                    className="bg-emerald-400 transition-all"
+                    style={{ width: `${(correctCnt / gradedCnt) * 100}%` }}
+                  />
+                )}
+                {partialCnt > 0 && (
+                  <div
+                    className="bg-amber-400 transition-all"
+                    style={{ width: `${(partialCnt / gradedCnt) * 100}%` }}
+                  />
+                )}
+                {incorrectCnt > 0 && (
+                  <div
+                    className="bg-rose-400 transition-all"
+                    style={{ width: `${(incorrectCnt / gradedCnt) * 100}%` }}
+                  />
+                )}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex flex-wrap items-center gap-1.5">
-                {unsavedWrongCnt > 0 && (
+                {wrongCnt > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setCheckFilter('wrong')}
+                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                        onlyWrongActive
+                          ? 'border-rose-300/70 bg-rose-950/70 text-rose-100'
+                          : 'border-[#2b554a] bg-[#102923] text-[#9fc3b4]'
+                      }`}
+                    >
+                      🔥 只看错题 ({wrongCnt})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCheckFilter('all')}
+                      className={`rounded-lg border px-2.5 py-1 text-[11px] transition ${
+                        !onlyWrongActive
+                          ? 'border-emerald-300/60 bg-[#174638] font-medium text-[#e6faef]'
+                          : 'border-[#2b554a] bg-[#102923] text-[#9fc3b4]'
+                      }`}
+                    >
+                      全部题目 ({checkResult.items.length})
+                    </button>
+                  </>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {unsavedWrongCnt > 0 ? (
                   <button
                     type="button"
                     disabled={batchSavingMistakes}
                     onClick={() => void handleSaveAllMistakes()}
-                    className="rounded-lg border border-amber-400/50 bg-amber-950/50 px-2.5 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-950/75 disabled:opacity-50"
+                    className="rounded-lg border border-amber-400/60 bg-amber-950/55 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-950/80 disabled:opacity-50"
                   >
                     {batchSavingMistakes ? '保存中…' : `📌 全收错题 (${unsavedWrongCnt})`}
                   </button>
-                )}
+                ) : wrongCnt > 0 && onOpenErrorBook ? (
+                  <button
+                    type="button"
+                    onClick={onOpenErrorBook}
+                    className="rounded-lg border border-emerald-400/50 bg-emerald-950/60 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-900/60"
+                  >
+                    📓 去错题本集中攻克 →
+                  </button>
+                ) : null}
                 {explainableIdxs.length > 1 && (
                   <button
                     type="button"
@@ -1638,7 +1811,7 @@ export default function DeskWebTranslatePanel({
                       }
                       setRevealedExp(next)
                     }}
-                    className="rounded-lg border border-[#2d5d51] bg-[#12322a] px-2 py-0.5 text-[11px] text-[#cbe7da]"
+                    className="rounded-lg border border-[#2d5d51] bg-[#12322a] px-2.5 py-1 text-[11px] text-[#cbe7da]"
                   >
                     {allExpOpen ? '收起全部解析' : '👀 全展解析'}
                   </button>
@@ -1683,31 +1856,45 @@ export default function DeskWebTranslatePanel({
               </div>
             )}
             {checkResult.overall_summary && (
-              <div className="text-xs leading-relaxed text-[#e6f8ee]">
+              <div className="text-xs leading-relaxed text-[#d9f0e5]">
                 <MathText text={checkResult.overall_summary} />
               </div>
             )}
           </div>
 
-          {checkResult.items.map((item, idx) => {
+          {visibleItems.map(({ item, idx }) => {
             const badge =
               item.verdict === 'correct'
                 ? { text: '✅ 正确', cls: 'border-emerald-400/40 bg-emerald-950/60 text-emerald-200' }
                 : item.verdict === 'incorrect'
-                  ? { text: '❌ 有误', cls: 'border-rose-400/40 bg-rose-950/60 text-rose-200' }
+                  ? { text: '❌ 有误', cls: 'border-rose-400/50 bg-rose-950/70 text-rose-200' }
                   : item.verdict === 'partial'
-                    ? { text: '⚠️ 部分偏差', cls: 'border-amber-400/40 bg-amber-950/60 text-amber-200' }
+                    ? { text: '⚠️ 部分偏差', cls: 'border-amber-400/50 bg-amber-950/65 text-amber-200' }
                     : { text: '💡 待作答', cls: 'border-sky-400/40 bg-sky-950/60 text-sky-200' }
+            const cardAccent =
+              item.verdict === 'incorrect'
+                ? 'border-[#3e2930] border-l-4 border-l-rose-400 bg-[#1a181c]'
+                : item.verdict === 'partial'
+                  ? 'border-[#443822] border-l-4 border-l-amber-400 bg-[#1c1d18]'
+                  : 'border-[#224c41] bg-[#0e2620]'
             const expOpen = Boolean(revealedExp[idx])
             return (
               <div
                 key={`${item.question_ref}-${idx}`}
-                className="rounded-xl border border-[#224c41] bg-[#0e2620] p-3 space-y-2 text-xs"
+                className={`rounded-xl border p-3.5 space-y-2 text-xs ${cardAccent}`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-semibold text-[#e6f7ee]">{item.question_ref}</span>
-                    <span className="rounded-md bg-black/25 px-2 py-0.5 text-[11px] text-[#a7cec0]">
+                    <span className="text-sm font-bold text-[#f1faf5]">{item.question_ref}</span>
+                    <span
+                      className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                        item.verdict === 'incorrect'
+                          ? 'bg-rose-950/70 text-rose-200'
+                          : item.verdict === 'partial'
+                            ? 'bg-amber-950/70 text-amber-200'
+                            : 'bg-black/25 text-[#a7cec0]'
+                      }`}
+                    >
                       识别作答：{item.detected_answer}
                     </span>
                   </div>
@@ -1716,12 +1903,12 @@ export default function DeskWebTranslatePanel({
                   </span>
                 </div>
                 {item.question_summary && (
-                  <div className="text-[11px] text-[#8eb8a8]">
+                  <div className="text-[11px] text-[#9ac0b1]">
                     <MathText text={item.question_summary} />
                   </div>
                 )}
                 {item.feedback && (
-                  <div className="text-sm leading-relaxed text-[#edf7f1]">
+                  <div className="text-sm leading-relaxed text-[#f2faf5]">
                     <MathText text={item.feedback} />
                   </div>
                 )}
@@ -1802,6 +1989,28 @@ export default function DeskWebTranslatePanel({
               </div>
             )
           })}
+
+          {onlyWrongActive && correctSummaryItems.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-400/25 bg-emerald-950/25 px-3 py-2 text-xs text-emerald-200">
+              <span>
+                ✅ 已做对 {correctSummaryItems.length} 题：
+                {correctSummaryItems
+                  .map(({ item }) =>
+                    item.detected_answer && item.detected_answer !== '未识别到作答'
+                      ? `${item.question_ref} (${item.detected_answer})`
+                      : item.question_ref
+                  )
+                  .join(' · ')}
+              </span>
+              <button
+                type="button"
+                onClick={() => setCheckFilter('all')}
+                className="rounded-md border border-emerald-400/35 px-2 py-0.5 text-[11px] text-emerald-200 hover:bg-emerald-950/50"
+              >
+                展开全部
+              </button>
+            </div>
+          )}
 
           {!result && (
             <div className="space-y-2 border-t border-[#1e4239] pt-2.5">

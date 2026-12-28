@@ -67,7 +67,9 @@ const DeskEveningPlanCard = React.memo(function DeskEveningPlanCard({
   onOpenSheetMap,
   onStartItemInDesk,
 }: Props) {
-  const [collapsed, setCollapsed] = useState(false)
+  const initialHasItems = Boolean(plan && (plan.items || []).length > 0)
+  const [collapsed, setCollapsed] = useState(!initialHasItems)
+  const prevHasItemsRef = React.useRef(initialHasItems)
   const [draftTitle, setDraftTitle] = useState('')
   const [draftKind, setDraftKind] = useState<'base' | 'hard'>('hard')
   const [draftSubject, setDraftSubject] = useState<DeskSubject>(defaultSubject)
@@ -76,6 +78,14 @@ const DeskEveningPlanCard = React.memo(function DeskEveningPlanCard({
   useEffect(() => {
     setDraftSubject(defaultSubject)
   }, [defaultSubject])
+
+  useEffect(() => {
+    const hasItems = Boolean(plan && (plan.items || []).length > 0)
+    if (hasItems && !prevHasItemsRef.current) {
+      setCollapsed(false)
+    }
+    prevHasItemsRef.current = hasItems
+  }, [plan])
 
   const targetTime = plan?.target_finish_time || pacing?.target_finish_time || '22:30'
   const items = plan?.items || []

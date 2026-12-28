@@ -188,6 +188,9 @@ describe('Build 32 双角色持久化、实时画面窗与硬件摄像头桥接�
     })
 
     act(() => {
+      findPressableWithText(tree.root, '⚙️ 机位微调').props.onPress()
+    })
+    act(() => {
       findPressableWithText(tree.root, '1.5×').props.onPress()
       findPressableWithText(tree.root, '标准').props.onPress()
       findPressableWithText(tree.root, '定格原题').props.onPress()

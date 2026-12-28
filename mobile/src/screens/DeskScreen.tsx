@@ -43,6 +43,7 @@ import {
   DeskYesterdayReviewItem,
   getCachedToken,
   loadToken,
+  Mistake,
 } from '../lib/api'
 import {
   buildDeskStartProblemPayload,
@@ -205,6 +206,9 @@ export default function DeskScreen({ navigation, route }: any) {
   const [showSplitRail, setShowSplitRail] = useState(true)
   const [standaloneTranslateOpen, setStandaloneTranslateOpen] = useState(false)
   const [standaloneInitialVocab, setStandaloneInitialVocab] = useState(false)
+  const [openMistakeTotal, setOpenMistakeTotal] = useState(0)
+  const [recentMistakes, setRecentMistakes] = useState<Mistake[]>([])
+  const [dueVocabCount, setDueVocabCount] = useState(0)
   const [railTab, setRailTab] = useState<'clean' | 'draft' | 'preview' | 'extract'>('clean')
   const [railFocusBox, setRailFocusBox] = useState<FocusBox | null>(null)
   const [subQuestionFocus, setSubQuestionFocus] = useState<SubQuestionTag>('')
@@ -345,13 +349,17 @@ export default function DeskScreen({ navigation, route }: any) {
     let active = true
     void (async () => {
       try {
-        const [tok, cfg, activeRes, recent, st, trusted] = await Promise.all([
+        const [tok, cfg, activeRes, recent, st, trusted, mkRes, vcRes] = await Promise.all([
           loadToken(),
           api.getDeskConfig(),
           api.getActiveDeskSession().catch(() => ({ session: null })),
           api.listDeskLogs(14),
           api.getDeskStats(14).catch(() => null),
           api.listDeskTrustedCameras().catch(() => []),
+          api.listMistakesPaged
+            ? api.listMistakesPaged({ mastered: 0, limit: 3 }).catch(() => null)
+            : Promise.resolve(null),
+          api.listDeskVocab ? api.listDeskVocab('due', 1).catch(() => null) : Promise.resolve(null),
         ])
         if (!active) return
         setAuthToken(tok)
@@ -369,6 +377,13 @@ export default function DeskScreen({ navigation, route }: any) {
         setLogs(recent)
         setStats(st)
         setTrustedCameras(trusted)
+        if (mkRes && Array.isArray(mkRes.items)) {
+          setOpenMistakeTotal(Number(mkRes.total ?? mkRes.items.length))
+          setRecentMistakes(mkRes.items.slice(0, 3))
+        }
+        if (vcRes) {
+          setDueVocabCount(Number(vcRes.due_count ?? vcRes.active_count ?? 0))
+        }
       } catch (e: any) {
         if (active) setError(e?.message || '初始化失败')
       }
@@ -2870,7 +2885,7 @@ export default function DeskScreen({ navigation, route }: any) {
           </Pressable>
           <Text style={styles.brandTitle}>下一笔</Text>
           {isTablet && (
-            <Text style={styles.brandSub}>初三数学·科学纸笔陪练 · 把下一步留给自己</Text>
+            <Text style={styles.brandSub}>实时查错 · 伴读精译 · 高效攻克错题</Text>
           )}
         </View>
 
@@ -3057,9 +3072,96 @@ export default function DeskScreen({ navigation, route }: any) {
           />
         )}
 
-        {/* 场景 A: 尚未开题 -> 实时画面窗（已连摄像头时）+ 收笔小结 + 昨晚微复盘 + 今晚编排 + 开题表单 */}
+        {/* 场景 A: 尚未开题 -> 🎯 学习焦点控制台 + 实时画面窗 + 收笔/微复盘 + 极简开题与配对 + 折叠式晚间编排 */}
         {!problem && (
           <View style={{ gap: 16 }}>
+            <View style={styles.focusCard}>
+              <View style={styles.focusHeaderRow}>
+                <View style={{ flex: 1, gap: 4 }}>
+                  <Text style={styles.focusEyebrow}>🎯 学习焦点控制台</Text>
+                  <Text style={styles.focusTitle}>
+                    {openMistakeTotal > 0
+                      ? `查清本次作业准确率，优先攻克 ${openMistakeTotal} 道未掌握错题`
+                      : '拍照或对准桌面，3 秒看清做题准确率并锁定错题'}
+                  </Text>
+                </View>
+                <View style={styles.focusBtnRow}>
+                  <Pressable
+                    onPress={() => {
+                      setStandaloneInitialVocab(false)
+                      setStandaloneTranslateOpen(true)
+                    }}
+                    style={({ pressed }) => [styles.focusPrimaryBtn, pressed && styles.btnPressed]}
+                  >
+                    <Text style={styles.focusPrimaryText}>✅ 立即查作业 · 找错题</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => navigation.navigate('Mistakes')}
+                    style={({ pressed }) => [
+                      styles.focusSecBtn,
+                      openMistakeTotal > 0 && styles.focusMistakeBtn,
+                      pressed && styles.btnPressed,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.focusSecText,
+                        openMistakeTotal > 0 && { color: '#ffe4e6', fontWeight: '700' },
+                      ]}
+                    >
+                      ❌ 待攻克错题 ({openMistakeTotal})
+                    </Text>
+                  </Pressable>
+                  {dueVocabCount > 0 && (
+                    <Pressable
+                      onPress={() => {
+                        setStandaloneInitialVocab(true)
+                        setStandaloneTranslateOpen(true)
+                      }}
+                      style={({ pressed }) => [styles.focusVocabBtn, pressed && styles.btnPressed]}
+                    >
+                      <Text style={styles.focusVocabText}>⭐ 到期生词 ({dueVocabCount})</Text>
+                    </Pressable>
+                  )}
+                </View>
+              </View>
+
+              {recentMistakes.length > 0 && (
+                <View style={styles.focusMistakeStrip}>
+                  <View style={styles.focusMistakeHeader}>
+                    <Text style={styles.focusMistakeSub}>🔥 最近待攻克错题（轻点直达复盘）</Text>
+                    <Pressable onPress={() => navigation.navigate('Mistakes')}>
+                      <Text style={styles.focusLink}>查看全部 →</Text>
+                    </Pressable>
+                  </View>
+                  <View style={styles.focusMistakeList}>
+                    {recentMistakes.map((m) => (
+                      <Pressable
+                        key={m.id}
+                        onPress={() => navigation.navigate('Mistakes')}
+                        style={({ pressed }) => [styles.focusMistakeItem, pressed && styles.btnPressed]}
+                      >
+                        <View style={styles.focusMistakeTop}>
+                          <Text style={styles.focusSubjTag}>{m.subject || '综合'}</Text>
+                          <Text numberOfLines={1} style={styles.focusKpText}>
+                            {m.knowledge_point || m.reason || '待复盘'}
+                          </Text>
+                        </View>
+                        <Text numberOfLines={2} style={styles.focusQText}>
+                          {m.question_text || m.reason || `错题 #${m.id}`}
+                        </Text>
+                        {!!m.wrong_answer && (
+                          <Text numberOfLines={1} style={styles.focusWrongAns}>
+                            上次作答：{m.wrong_answer}
+                          </Text>
+                        )}
+                      </Pressable>
+                    ))}
+                  </View>
+                </View>
+              )}
+            </View>
+
             {session && !session.ended && session.camera_connected && (
               <DeskLiveCameraView
                 sessionId={session.session_id}
@@ -3114,23 +3216,6 @@ export default function DeskScreen({ navigation, route }: any) {
               onRedoErrorbook={handleRedoFromErrorbook}
               onOpenImage={openLightboxUrl}
             />
-            <DeskEveningPlanCard
-              plan={eveningPlan}
-              pacing={eveningPacing}
-              defaultSubject={defaultSubject}
-              busy={eveningPlanBusy}
-              photoBusy={eveningPhotoBusy}
-              sheetBusy={sheetScanBusy}
-              hasSheetFrame={Boolean(session?.has_sheet_frame && !session?.ended)}
-              cameraConnected={Boolean(session?.camera_connected && !session?.ended)}
-              loadError={eveningPlanLoadError}
-              onRetryLoad={reloadEveningPlan}
-              onSavePlan={handleSaveEveningPlan}
-              onParsePhoto={handleParseEveningPhoto}
-              onScanSheet={handleScanSheet}
-              onOpenSheetMap={() => setSheetMapOpen(true)}
-              onStartItemInDesk={handleStartFromEveningPlan}
-            />
             <View style={[styles.sceneGrid, isTablet && styles.sceneGridRow]}>
               <DeskStartCard
                 isTablet={isTablet}
@@ -3165,6 +3250,23 @@ export default function DeskScreen({ navigation, route }: any) {
                 onRevokeTrustedCamera={handleRevokeTrustedCameraVoid}
               />
             </View>
+            <DeskEveningPlanCard
+              plan={eveningPlan}
+              pacing={eveningPacing}
+              defaultSubject={defaultSubject}
+              busy={eveningPlanBusy}
+              photoBusy={eveningPhotoBusy}
+              sheetBusy={sheetScanBusy}
+              hasSheetFrame={Boolean(session?.has_sheet_frame && !session?.ended)}
+              cameraConnected={Boolean(session?.camera_connected && !session?.ended)}
+              loadError={eveningPlanLoadError}
+              onRetryLoad={reloadEveningPlan}
+              onSavePlan={handleSaveEveningPlan}
+              onParsePhoto={handleParseEveningPhoto}
+              onScanSheet={handleScanSheet}
+              onOpenSheetMap={() => setSheetMapOpen(true)}
+              onStartItemInDesk={handleStartFromEveningPlan}
+            />
           </View>
         )}
 
@@ -4807,5 +4909,141 @@ const styles = StyleSheet.create({
     color: '#dffaf0',
     fontSize: 14,
     fontWeight: '700',
+  },
+  focusCard: {
+    borderRadius: 24,
+    borderWidth: 1,
+    borderColor: 'rgba(52,211,153,0.32)',
+    backgroundColor: '#102b24',
+    padding: 16,
+    gap: 12,
+  },
+  focusHeaderRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  focusEyebrow: {
+    color: '#6ee7b7',
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 1,
+  },
+  focusTitle: {
+    color: '#f2f9f5',
+    fontSize: 16,
+    fontWeight: '700',
+    lineHeight: 22,
+  },
+  focusBtnRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 8,
+  },
+  focusPrimaryBtn: {
+    borderRadius: 12,
+    backgroundColor: '#daf1ce',
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+  },
+  focusPrimaryText: {
+    color: '#11392e',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  focusSecBtn: {
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#2c594e',
+    backgroundColor: '#0e241f',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  focusMistakeBtn: {
+    borderColor: 'rgba(251,113,133,0.55)',
+    backgroundColor: 'rgba(136,19,55,0.45)',
+  },
+  focusSecText: {
+    color: '#c5e2d5',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  focusVocabBtn: {
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(251,191,36,0.48)',
+    backgroundColor: 'rgba(120,53,15,0.38)',
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+  },
+  focusVocabText: {
+    color: '#fde68a',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  focusMistakeStrip: {
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255,255,255,0.08)',
+    paddingTop: 10,
+    gap: 8,
+  },
+  focusMistakeHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  focusMistakeSub: {
+    color: '#9ec4b5',
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  focusLink: {
+    color: '#6ee7b7',
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  focusMistakeList: {
+    gap: 8,
+  },
+  focusMistakeItem: {
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: 'rgba(251,113,133,0.28)',
+    backgroundColor: '#191d1f',
+    padding: 11,
+    gap: 4,
+  },
+  focusMistakeTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  focusSubjTag: {
+    borderRadius: 6,
+    backgroundColor: 'rgba(136,19,55,0.6)',
+    color: '#fecdd3',
+    fontSize: 10,
+    fontWeight: '700',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    overflow: 'hidden',
+  },
+  focusKpText: {
+    flex: 1,
+    color: '#8fb6a6',
+    fontSize: 11,
+  },
+  focusQText: {
+    color: '#eef6f1',
+    fontSize: 12,
+    fontWeight: '600',
+    lineHeight: 18,
+  },
+  focusWrongAns: {
+    color: '#fde68a',
+    fontSize: 11,
   },
 })

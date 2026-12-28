@@ -113,6 +113,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   const rotation = cameraSettings?.rotation ?? 0
   const [autoRotating, setAutoRotating] = useState(false)
   const [autoRotateTip, setAutoRotateTip] = useState<string | null>(null)
+  const [showCamTune, setShowCamTune] = useState(false)
   const autoRotateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const autoRotateGenRef = useRef(0)
   const sessionIdRef = useRef(sessionId)
@@ -987,44 +988,62 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
 
       <View style={styles.controlsRow}>
         <View style={styles.ctrlGroup}>
-          {([1, 1.5, 2] as const).map((z) => {
-            const active = zoom === z
-            return (
-              <Pressable
-                key={z}
-                onPress={() => onUpdateCameraSettings({ zoom: z }, false)}
-                style={[styles.zoomChip, active && styles.zoomChipActive]}
-              >
-                <Text style={[styles.zoomChipText, active && styles.zoomChipTextActive]}>{z}×</Text>
-              </Pressable>
-            )
-          })}
           <Pressable
-            onPress={() => stepRotation(270)}
-            style={({ pressed }) => [styles.miniChip, pressed && styles.pressed]}
-            accessibilityRole="button"
-            accessibilityLabel="向左旋转画面90度"
-          >
-            <Text style={styles.miniChipText}>↺ 左转</Text>
-          </Pressable>
-          <Pressable
-            onPress={() => stepRotation(90)}
+            onPress={() => setShowCamTune((v) => !v)}
             style={({ pressed }) => [
               styles.miniChip,
-              rotation !== 0 && styles.rotateChipActive,
+              showCamTune && styles.rotateChipActive,
               pressed && styles.pressed,
             ]}
-            accessibilityRole="button"
-            accessibilityLabel="向右旋转画面90度"
           >
-            <Text style={styles.miniChipText}>↻ 右转 {rotation}°</Text>
+            <Text style={styles.miniChipText}>
+              {showCamTune ? '⚙️ 收起微调' : `⚙️ 机位微调 (${zoom}×·${rotation}°)`}
+            </Text>
           </Pressable>
-          <Pressable
-            onPress={() => onUpdateCameraSettings({ exposure: nextDeskExposure(exposure) }, false)}
-            style={styles.miniChip}
-          >
-            <Text style={styles.miniChipText}>{DESK_EXPOSURE_LABELS[exposure]}</Text>
-          </Pressable>
+          {showCamTune && (
+            <>
+              {([1, 1.5, 2] as const).map((z) => {
+                const active = zoom === z
+                return (
+                  <Pressable
+                    key={z}
+                    onPress={() => onUpdateCameraSettings({ zoom: z }, false)}
+                    style={[styles.zoomChip, active && styles.zoomChipActive]}
+                  >
+                    <Text style={[styles.zoomChipText, active && styles.zoomChipTextActive]}>
+                      {z}×
+                    </Text>
+                  </Pressable>
+                )
+              })}
+              <Pressable
+                onPress={() => stepRotation(270)}
+                style={({ pressed }) => [styles.miniChip, pressed && styles.pressed]}
+                accessibilityRole="button"
+                accessibilityLabel="向左旋转画面90度"
+              >
+                <Text style={styles.miniChipText}>↺ 左转</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => stepRotation(90)}
+                style={({ pressed }) => [
+                  styles.miniChip,
+                  rotation !== 0 && styles.rotateChipActive,
+                  pressed && styles.pressed,
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel="向右旋转画面90度"
+              >
+                <Text style={styles.miniChipText}>↻ 右转 {rotation}°</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => onUpdateCameraSettings({ exposure: nextDeskExposure(exposure) }, false)}
+                style={styles.miniChip}
+              >
+                <Text style={styles.miniChipText}>{DESK_EXPOSURE_LABELS[exposure]}</Text>
+              </Pressable>
+            </>
+          )}
         </View>
 
         <View style={styles.ctrlGroup}>

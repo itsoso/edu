@@ -55,6 +55,7 @@ describe('DeskWebLiveView', () => {
     fireEvent.click(screen.getByRole('button', { name: /旋转$/ }))
     expect(onUpdateSettings).toHaveBeenCalledWith({ rotation: 90 }, false)
 
+    fireEvent.click(screen.getByRole('button', { name: /机位微调/ }))
     fireEvent.click(screen.getByRole('button', { name: /左转/ }))
     expect(onUpdateSettings).toHaveBeenCalledWith({ rotation: 270 }, false)
 

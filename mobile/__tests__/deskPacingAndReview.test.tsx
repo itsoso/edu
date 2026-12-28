@@ -704,6 +704,9 @@ describe('DeskStartCard 与 DeskParkModal 局部状态隔离', () => {
       )
     })
     act(() => {
+      findPressableWithText(emptyTree.root, '展开').props.onPress()
+    })
+    act(() => {
       findPressableWithText(emptyTree.root, '常规晚自习模板').props.onPress()
     })
     expect(onSavePlan).toHaveBeenCalledWith(

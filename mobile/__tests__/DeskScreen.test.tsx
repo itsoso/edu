@@ -491,6 +491,9 @@ describe('EduMobile 原生下一笔双屏', () => {
 
     // 切换个人节奏到「温和 5/12分」和「21点」后开题，正确传递参数
     await act(async () => {
+      findPressableWithText(tree.root, '▸ 进阶设置').props.onPress()
+    })
+    await act(async () => {
       findPressableWithText(tree.root, '温和 5/12分').props.onPress()
       findPressableWithText(tree.root, '21点').props.onPress()
     })

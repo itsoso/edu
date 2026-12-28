@@ -128,6 +128,7 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       </MemoryRouter>
     )
 
+    fireEvent.click(screen.getByText(/进阶设置/))
     fireEvent.click(screen.getByText('压轴 6/14分'))
     fireEvent.click(screen.getByText('开始这一题'))
 
@@ -2058,6 +2059,7 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       />
     )
 
+    fireEvent.click(screen.getByRole('button', { name: '⚙️ 模式/高清' }))
     fireEvent.click(screen.getByText('📄 论文精读'))
     fireEvent.click(screen.getByRole('button', { name: '📖 译当前画面' }))
 
@@ -2300,9 +2302,9 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       )
 
       // 点击开启面板播报 -> 同步持久化全局开关并立即试播确认
-      fireEvent.click(screen.getByRole('button', { name: '🔇 播报' }))
+      fireEvent.click(screen.getByRole('button', { name: '🔇 朗读关' }))
       expect(getWebTtsEnabled()).toBe(true)
-      expect(screen.getByRole('button', { name: '🔊 播报 · 开' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '🔊 朗读开' })).toBeInTheDocument()
       expect(mockResume).toHaveBeenCalled()
       expect(speakCalls.some((c) => c.text.includes('语音播报已开启'))).toBe(true)
 
@@ -2708,7 +2710,11 @@ describe('Desk (下一笔 iPad 副屏)', () => {
     })
 
     // 3. 单机传图核对 -> 收入错题本时携带原图 Blob
-    const fileInput = document.querySelectorAll('input[type="file"]')[1] as HTMLInputElement
+    const checkUploadLabel = screen
+      .getAllByText('📷 传图核对')
+      .map((el) => el.closest('label'))
+      .find((el): el is HTMLLabelElement => Boolean(el))!
+    const fileInput = checkUploadLabel.querySelector('input[type="file"]') as HTMLInputElement
     const fakePhoto = new File(['fake-jpeg'], 'physics.jpg', { type: 'image/jpeg' })
     fireEvent.change(fileInput, { target: { files: [fakePhoto] } })
     expect(await screen.findByText('应选 C。')).toBeInTheDocument()
@@ -2726,7 +2732,9 @@ describe('Desk (下一笔 iPad 副屏)', () => {
   })
 
   it('Build 62: Web 低电提示、AI 自动摆正、单题追问、错题直达、生词 SRS/听音辨义/CSV 导出与本地历史持久化', async () => {
-    window.localStorage.clear()
+    if (typeof window.localStorage?.clear === 'function') {
+      window.localStorage.clear()
+    }
     const sampleVocab = [
       {
         id: 811,
@@ -2845,5 +2853,163 @@ describe('Desk (下一笔 iPad 副屏)', () => {
     await waitFor(() => {
       expect(updateVocabSpy).toHaveBeenCalledWith(811, { review_result: 'good' })
     })
+  })
+
+  it('Build 63: 焦点优先控制台、默认折叠低频项与作业准确率/只看错题优先视图', async () => {
+    vi.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen4-max-secret-id',
+      solver_configured: true,
+      solver_model: 'qwen4-max-secret-id',
+      hint_model: 'qwen4-max-secret-id',
+      solver_protocol: 'openai',
+    })
+    vi.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    vi.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+    })
+    vi.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: null })
+    vi.spyOn(api, 'getDeskEveningPlan').mockResolvedValue({
+      study_date: '2026-12-29',
+      plan: { study_date: '2026-12-29', target_finish_time: '22:30', items: [] },
+      pacing: {
+        total_count: 0,
+        done_count: 0,
+        parked_count: 0,
+        remaining_count: 0,
+        remaining_est_min: 0,
+        remaining_hard_count: 0,
+        remaining_base_count: 0,
+        target_finish_time: '22:30',
+        projected_finish_time: '21:30',
+        buffer_min: 60,
+        recommended_hard_budget_min: 12,
+        needs_easy_first_sort: false,
+        tone: 'ahead',
+        message: '今晚还未添加任务。',
+      },
+    })
+    vi.spyOn(api, 'listMistakesPaged').mockResolvedValue({
+      total: 2,
+      items: [
+        {
+          id: 901,
+          subject: '物理',
+          exam_name: '期中卷',
+          question_text: '第 18 题机械效率计算',
+          wrong_answer: 'B',
+          correct_answer: 'C',
+          reason: '漏算额外功',
+          knowledge_point: '机械效率',
+          mastered: 0,
+          created_at: '2026-12-29',
+        },
+        {
+          id: 902,
+          subject: '英语',
+          exam_name: 'Unit 5',
+          question_text: 'Where is Tom?',
+          wrong_answer: 'has been',
+          correct_answer: 'has gone',
+          reason: '时态混淆',
+          knowledge_point: '现在完成时',
+          mastered: 0,
+          created_at: '2026-12-29',
+        },
+      ],
+    } as any)
+    vi.spyOn(api, 'listDeskVocab').mockResolvedValue({
+      due_count: 3,
+      active_count: 5,
+      mastered_count: 1,
+      items: [],
+    })
+
+    const { unmount } = render(
+      <MemoryRouter>
+        <Desk />
+      </MemoryRouter>
+    )
+
+    // 1. 首屏学习焦点控制台、未掌握错题数、到期生词数与最近错题直达条
+    expect(await screen.findByText('🎯 学习焦点控制台')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '✅ 立即查作业 · 找错题' })).toBeInTheDocument()
+    expect(await screen.findByText('❌ 待攻克错题 (2)')).toBeInTheDocument()
+    expect(await screen.findByText('⭐ 到期生词 (3)')).toBeInTheDocument()
+    expect(screen.getByText('机械效率')).toBeInTheDocument()
+    expect(screen.getByText('现在完成时')).toBeInTheDocument()
+
+    // 2. 隐藏开发者模型 ID、空防熬夜清单默认折叠、进阶设置默认折叠
+    expect(screen.queryByText(/qwen4-max-secret-id/)).not.toBeInTheDocument()
+    expect(screen.queryByPlaceholderText(/写一项今晚要做的/)).not.toBeInTheDocument()
+    expect(screen.queryByText('压轴 6/14分')).not.toBeInTheDocument()
+    unmount()
+
+    // 3. 作业批改：准确率 50% 仪表盘 + 默认只看错题 + 对题折叠绿条 + 全收错题直达错题本
+    vi.spyOn(api, 'checkDeskWork').mockResolvedValue({
+      ok: true,
+      status: 'ok',
+      latency_ms: 680,
+      check: {
+        legible: true,
+        subject: '物理',
+        overall_summary: '2 题中 1 对 1 错，重点复盘第 2 题。',
+        items: [
+          {
+            question_ref: '第 1 题',
+            question_summary: '基础力学概念',
+            detected_answer: 'A',
+            verdict: 'correct',
+            feedback: '第1题做得很稳！',
+            hint: '',
+            correct_explanation: '第1题标准解析。',
+          },
+          {
+            question_ref: '第 2 题',
+            question_summary: '滑轮组效率计算',
+            detected_answer: 'B',
+            verdict: 'incorrect',
+            feedback: '第2题漏算动滑轮自重。',
+            hint: '先区分有用功与总功。',
+            correct_explanation: '第2题应选 C。',
+          },
+        ],
+      },
+    })
+    vi.spyOn(api, 'saveDeskCheckMistake').mockResolvedValue({
+      ok: true,
+      mistake_id: 993,
+      has_image: true,
+    })
+    const onOpenErrorBook = vi.fn()
+    render(
+      <DeskWebTranslatePanel
+        sessionId="desk_b63"
+        cameraConnected
+        paused={false}
+        onOpenErrorBook={onOpenErrorBook}
+      />
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '✅ 校验我的作答' }))
+    expect(await screen.findByText('准确率 50%')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '🔥 只看错题 (1)' })).toBeInTheDocument()
+    // 错题置顶立即可见，已做对题默认折叠成紧凑绿条
+    expect(screen.getByText('第2题漏算动滑轮自重。')).toBeInTheDocument()
+    expect(screen.getByText(/已做对 1 题/)).toBeInTheDocument()
+    expect(screen.queryByText('第1题做得很稳！')).not.toBeInTheDocument()
+
+    // 展开全部后显示已做对题目完整反馈
+    fireEvent.click(screen.getByRole('button', { name: '展开全部' }))
+    expect(screen.getByText('第1题做得很稳！')).toBeInTheDocument()
+
+    // 全收错题后出现直达错题本攻克按钮
+    fireEvent.click(screen.getByRole('button', { name: '📌 全收错题 (1)' }))
+    const goErrorBookBtn = await screen.findByRole('button', { name: '📓 去错题本集中攻克 →' })
+    fireEvent.click(goErrorBookBtn)
+    expect(onOpenErrorBook).toHaveBeenCalledTimes(1)
   })
 })

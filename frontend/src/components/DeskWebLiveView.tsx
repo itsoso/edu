@@ -96,6 +96,7 @@ export default function DeskWebLiveView({
   const exposure: DeskCameraExposure = cameraSettings?.exposure ?? 'standard'
   const [autoRotating, setAutoRotating] = useState(false)
   const [autoRotateTip, setAutoRotateTip] = useState<string | null>(null)
+  const [showCamTune, setShowCamTune] = useState(false)
   const autoRotateTimerRef = useRef<number | null>(null)
   const autoRotateGenRef = useRef(0)
   const sessionIdRef = useRef(sessionId)
@@ -1060,47 +1061,62 @@ export default function DeskWebLiveView({
 
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
-          {([1, 1.5, 2] as const).map((z) => (
-            <button
-              key={z}
-              type="button"
-              onClick={() => onUpdateCameraSettings({ zoom: z }, false)}
-              className={`rounded-lg border px-2 py-1 font-mono ${
-                zoom === z
-                  ? 'border-[#daf1ce] bg-[#daf1ce] font-semibold text-[#11392e]'
-                  : 'border-[#2b584d] text-[#c0ddd0]'
-              }`}
-            >
-              {z}×
-            </button>
-          ))}
           <button
             type="button"
-            onClick={() => stepRotation(270)}
-            className="rounded-lg border border-[#2a544b] bg-[#112a24] px-2.5 py-1 text-[#d0e6dc]"
-          >
-            ↺ 左转
-          </button>
-          <button
-            type="button"
-            onClick={() => stepRotation(90)}
-            className={`rounded-lg border px-2.5 py-1 ${
-              rotation !== 0
-                ? 'border-emerald-300/70 bg-[#174237] text-[#daf1ce]'
-                : 'border-[#2a544b] bg-[#112a24] text-[#d0e6dc]'
+            onClick={() => setShowCamTune((v) => !v)}
+            className={`rounded-lg border px-2.5 py-1 transition ${
+              showCamTune
+                ? 'border-emerald-300/60 bg-[#174237] text-[#daf1ce]'
+                : 'border-[#2a544b] bg-[#112a24] text-[#9fc3b4]'
             }`}
           >
-            ↻ 右转 {rotation}°
+            {showCamTune ? '⚙️ 收起机位微调' : `⚙️ 机位微调 (${zoom}× · ${rotation}°)`}
           </button>
-          <button
-            type="button"
-            onClick={() =>
-              onUpdateCameraSettings({ exposure: nextExposure(exposure) }, false)
-            }
-            className="rounded-lg border border-[#2a544b] bg-[#112a24] px-2.5 py-1 text-[#d0e6dc]"
-          >
-            {EXPOSURE_LABELS[exposure]}
-          </button>
+          {showCamTune && (
+            <>
+              {([1, 1.5, 2] as const).map((z) => (
+                <button
+                  key={z}
+                  type="button"
+                  onClick={() => onUpdateCameraSettings({ zoom: z }, false)}
+                  className={`rounded-lg border px-2 py-1 font-mono ${
+                    zoom === z
+                      ? 'border-[#daf1ce] bg-[#daf1ce] font-semibold text-[#11392e]'
+                      : 'border-[#2b584d] text-[#c0ddd0]'
+                  }`}
+                >
+                  {z}×
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => stepRotation(270)}
+                className="rounded-lg border border-[#2a544b] bg-[#112a24] px-2.5 py-1 text-[#d0e6dc]"
+              >
+                ↺ 左转
+              </button>
+              <button
+                type="button"
+                onClick={() => stepRotation(90)}
+                className={`rounded-lg border px-2.5 py-1 ${
+                  rotation !== 0
+                    ? 'border-emerald-300/70 bg-[#174237] text-[#daf1ce]'
+                    : 'border-[#2a544b] bg-[#112a24] text-[#d0e6dc]'
+                }`}
+              >
+                ↻ 右转 {rotation}°
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateCameraSettings({ exposure: nextExposure(exposure) }, false)
+                }
+                className="rounded-lg border border-[#2a544b] bg-[#112a24] px-2.5 py-1 text-[#d0e6dc]"
+              >
+                {EXPOSURE_LABELS[exposure]}
+              </button>
+            </>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">

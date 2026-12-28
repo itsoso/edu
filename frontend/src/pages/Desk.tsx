@@ -21,6 +21,7 @@ import {
   DeskWeekendDrillResponse,
   DeskYesterdayReviewItem,
   DeskYesterdayReviewResponse,
+  Mistake,
 } from '../api'
 import { useAuth } from '../auth'
 import DeskParentWeeklyCard from '../components/DeskParentWeeklyCard'
@@ -143,6 +144,10 @@ export default function Desk() {
   const [showHwGuide, setShowHwGuide] = useState(false)
   const [standaloneTranslateOpen, setStandaloneTranslateOpen] = useState(false)
   const [standaloneInitialVocab, setStandaloneInitialVocab] = useState(false)
+  const [showAdvancedStart, setShowAdvancedStart] = useState(false)
+  const [openMistakeTotal, setOpenMistakeTotal] = useState(0)
+  const [recentMistakes, setRecentMistakes] = useState<Mistake[]>([])
+  const [dueVocabCount, setDueVocabCount] = useState(0)
   const [copiedHwCmd, setCopiedHwCmd] = useState(false)
   const [sheetModalOpen, setSheetModalOpen] = useState(false)
   const [sheetBusy, setSheetBusy] = useState(false)
@@ -217,7 +222,7 @@ export default function Desk() {
     let active = true
     void (async () => {
       try {
-        const [cfg, activeRes, recent, st, yr, ep, tc] = await Promise.all([
+        const [cfg, activeRes, recent, st, yr, ep, tc, mkRes, vcRes] = await Promise.all([
           api.getDeskConfig(),
           api.getActiveDeskSession().catch(() => ({ session: null })),
           api.listDeskLogs(14),
@@ -225,6 +230,10 @@ export default function Desk() {
           api.getDeskYesterdayReview ? api.getDeskYesterdayReview(5, 14).catch(() => null) : Promise.resolve(null),
           api.getDeskEveningPlan ? api.getDeskEveningPlan().catch(() => null) : Promise.resolve(null),
           api.listDeskTrustedCameras ? api.listDeskTrustedCameras().catch(() => []) : Promise.resolve([]),
+          api.listMistakesPaged
+            ? api.listMistakesPaged({ mastered: 0, limit: 3 }).catch(() => null)
+            : Promise.resolve(null),
+          api.listDeskVocab ? api.listDeskVocab('due', 1).catch(() => null) : Promise.resolve(null),
         ])
         if (!active) return
         setConfig(cfg)
@@ -241,6 +250,13 @@ export default function Desk() {
           setEveningPacing(ep.pacing || null)
         }
         if (Array.isArray(tc)) setTrustedCameras(tc)
+        if (mkRes && Array.isArray(mkRes.items)) {
+          setOpenMistakeTotal(Number(mkRes.total ?? mkRes.items.length))
+          setRecentMistakes(mkRes.items.slice(0, 3))
+        }
+        if (vcRes) {
+          setDueVocabCount(Number(vcRes.due_count ?? vcRes.active_count ?? 0))
+        }
 
         // 支持从首页一键深链 ?panel=vocab 或 ?panel=translate 直达伴读生词本/实时翻译（消费后清除 query 避免关掉再弹出）
         const panelParam = searchParams.get('panel')
@@ -1539,7 +1555,7 @@ export default function Desk() {
             <div className="flex items-center gap-2">
               <span className="text-lg font-semibold tracking-wide">下一笔</span>
               <span className="hidden text-xs text-[#8cb0a1] sm:inline">
-                初三数学·科学纸笔陪练 · 把下一步留给自己
+                实时查错 · 伴读精译 · 高效攻克错题
               </span>
             </div>
           </div>
@@ -1611,10 +1627,9 @@ export default function Desk() {
                 🌙 睡眠守护中（单题上限 {problem?.effective_late_min || 9} 分）
               </span>
             )}
-            {config && (
-              <span className="hidden rounded-full border border-[#234840] bg-[#122b26] px-3 py-1 text-[#8db2a2] md:inline">
-                视觉:{config.vision_configured ? config.vision_model : '未配'} · 解题:
-                {config.solver_configured ? config.solver_model : '未配'}
+            {config && (!config.vision_configured || !config.solver_configured) && (
+              <span className="rounded-full border border-amber-500/45 bg-amber-950/50 px-3 py-1 text-amber-200">
+                ⚠️ 模型未完整配置
               </span>
             )}
           </div>
@@ -1656,33 +1671,102 @@ export default function Desk() {
           />
         )}
 
-        {/* 场景 A: 尚未开题 -> 收笔小结 + 实时摄像头窗 + 今晚防熬夜编排 + 极简开题与多端配对面板 */}
+        {/* 场景 A: 尚未开题 -> 今日学习焦点（一键查错+待攻克错题）+ 实时画面 + 极简开题与配对 + 折叠式晚间编排 */}
         {!problem && (
           <div className="space-y-5">
-            {lastFinishSummary && (
-              <DeskWebFinishSummaryCard
-                summary={lastFinishSummary}
-                formatDuration={formatDuration}
-                nextPlanTitle={
-                  (eveningPlan?.items || []).find((it) => it.status === 'pending')?.title ||
-                  (session?.sheet_items || []).find((it) => it.status === 'pending')?.label ||
-                  null
-                }
-                startingNext={startingNext}
-                onStartNextProblem={() => void handleStartNextFromSummary()}
-                onDismiss={() => setLastFinishSummary(null)}
-              />
-            )}
-            <DeskWebEveningPlanCard
-              plan={eveningPlan}
-              pacing={eveningPacing}
-              defaultSubject={subject}
-              busy={planBusy}
-              photoBusy={photoPlanBusy}
-              onSavePlan={(p) => void handleSaveEveningPlan(p)}
-              onStartItemInDesk={(it) => void handleStartPlanItem(it)}
-              onParsePhoto={(f) => void handleParseHomeworkListPhoto(f)}
-            />
+            {/* 🎯 今日学习焦点：一眼看清下一步 + 待攻克错题直达 */}
+            <section className="rounded-3xl border border-emerald-400/30 bg-gradient-to-br from-[#12332a] via-[#102923] to-[#0d221d] p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-medium tracking-wider text-emerald-300/90">
+                    🎯 学习焦点控制台
+                  </div>
+                  <h2 className="mt-1 text-lg font-semibold text-[#f3f8f4]">
+                    {openMistakeTotal > 0
+                      ? `查清本次作业准确率，优先攻克 ${openMistakeTotal} 道未掌握错题`
+                      : '拍照或对准桌面，3 秒看清做题准确率并锁定错题'}
+                  </h2>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStandaloneInitialVocab(false)
+                      setStandaloneTranslateOpen(true)
+                    }}
+                    className="rounded-xl bg-[#daf1ce] px-4 py-2 text-xs font-semibold text-[#11392e] shadow-sm transition hover:bg-[#c9e9ba]"
+                  >
+                    ✅ 立即查作业 · 找错题
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigate('/mistakes')}
+                    className={`rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
+                      openMistakeTotal > 0
+                        ? 'border-rose-400/50 bg-rose-950/45 text-rose-100 hover:bg-rose-950/65'
+                        : 'border-[#2c594e] bg-[#102b24] text-[#c5e2d5]'
+                    }`}
+                  >
+                    ❌ 待攻克错题 ({openMistakeTotal})
+                  </button>
+                  {dueVocabCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStandaloneInitialVocab(true)
+                        setStandaloneTranslateOpen(true)
+                      }}
+                      className="rounded-xl border border-amber-400/45 bg-amber-950/40 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-amber-950/65"
+                    >
+                      ⭐ 到期生词 ({dueVocabCount})
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {recentMistakes.length > 0 && (
+                <div className="space-y-1.5 border-t border-white/10 pt-3">
+                  <div className="flex items-center justify-between text-[11px] text-[#9ec4b5]">
+                    <span>🔥 最近待攻克错题（点一下直达复盘）</span>
+                    <button
+                      type="button"
+                      onClick={() => navigate('/mistakes')}
+                      className="text-emerald-300 hover:underline"
+                    >
+                      查看全部 →
+                    </button>
+                  </div>
+                  <div className="grid gap-2 sm:grid-cols-3">
+                    {recentMistakes.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => navigate('/mistakes')}
+                        className="flex flex-col justify-between gap-1.5 rounded-2xl border border-rose-400/25 bg-[#191d1f]/80 p-3 text-left transition hover:border-rose-300/55 hover:bg-[#222227]"
+                      >
+                        <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                          <span className="rounded-md bg-rose-950/70 px-1.5 py-0.5 font-semibold text-rose-200">
+                            {m.subject || '综合'}
+                          </span>
+                          <span className="truncate text-[#8fb6a6]">
+                            {m.knowledge_point || m.reason || '待复盘'}
+                          </span>
+                        </div>
+                        <div className="line-clamp-2 text-xs font-medium text-[#eef6f1]">
+                          {m.question_text || m.reason || `错题 #${m.id}`}
+                        </div>
+                        {m.wrong_answer && (
+                          <div className="truncate text-[11px] text-amber-200/85">
+                            上次作答：{m.wrong_answer}
+                          </div>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+
             {session && !session.ended && session.camera_connected && (
               <DeskWebLiveView
                 sessionId={session.session_id}
@@ -1708,8 +1792,22 @@ export default function Desk() {
                 onRequestHdPreview={() => handleRemoteCameraCapture('capture_preview')}
               />
             )}
+            {lastFinishSummary && (
+              <DeskWebFinishSummaryCard
+                summary={lastFinishSummary}
+                formatDuration={formatDuration}
+                nextPlanTitle={
+                  (eveningPlan?.items || []).find((it) => it.status === 'pending')?.title ||
+                  (session?.sheet_items || []).find((it) => it.status === 'pending')?.label ||
+                  null
+                }
+                startingNext={startingNext}
+                onStartNextProblem={() => void handleStartNextFromSummary()}
+                onDismiss={() => setLastFinishSummary(null)}
+              />
+            )}
             <div className="grid gap-5 lg:grid-cols-5">
-              <section className="lg:col-span-3 rounded-3xl border border-[#21473f] bg-[#122d27] p-6 sm:p-8 space-y-6">
+              <section className="lg:col-span-3 rounded-3xl border border-[#21473f] bg-[#122d27] p-6 sm:p-7 space-y-5">
                 <div>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-xs uppercase tracking-[0.18em] text-[#89b5a2]">难题陪练模式</p>
@@ -1730,17 +1828,17 @@ export default function Desk() {
                       ))}
                     </div>
                   </div>
-                  <h1 className="mt-2 text-2xl font-semibold text-[#f5f6ee]">
-                    {subject === '科学' ? '挑一道想啃透的初三科学题' : '挑一道想认真啃的数学题'}
+                  <h1 className="mt-2 text-xl font-semibold text-[#f5f6ee]">
+                    {subject === '科学' ? '挑一道想啃透的科学难题' : '挑一道想认真啃的数学难题'}
                   </h1>
-                  <p className="mt-1.5 text-sm text-[#9dbab0]">
+                  <p className="mt-1 text-xs text-[#9dbab0]">
                     {subject === '科学'
-                      ? '覆盖浙教版初三物理力学/电学与化学酸碱盐综合题，支持不剧透启发提示与写完秒核对解答。'
-                      : '普通基础题照常写就好。遇到几何综合或二次函数难题再开陪练，一次最多给 2 句短问句，绝不剧透答案。'}
+                      ? '卡壳时给不剧透短提示，写完立刻核对步骤。'
+                      : '遇到几何或函数难题再开陪练，一次最多给 2 句短问句，绝不剧透答案。'}
                   </p>
                 </div>
 
-              <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-3">
                 <label className="block space-y-1.5 text-sm">
                   <span className="text-[#a8c5b8]">题号（可空）</span>
                   <input
@@ -1756,66 +1854,79 @@ export default function Desk() {
                   />
                 </label>
 
-                <div className="space-y-1.5 text-sm">
-                  <span className="text-[#a8c5b8]">时间节奏</span>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setPreset('standard')}
-                      className={`min-h-12 rounded-2xl border px-3 text-sm font-medium transition ${
-                        preset === 'standard'
-                          ? 'border-[#b9e6b2] bg-[#daf1ce] text-[#11392e]'
-                          : 'border-[#2a544b] bg-[#0e231f] text-[#b9d3c7]'
-                      }`}
-                    >
-                      常规 4/10分
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPreset('challenge')}
-                      className={`min-h-12 rounded-2xl border px-3 text-sm font-medium transition ${
-                        preset === 'challenge'
-                          ? 'border-[#b9e6b2] bg-[#daf1ce] text-[#11392e]'
-                          : 'border-[#2a544b] bg-[#0e231f] text-[#b9d3c7]'
-                      }`}
-                    >
-                      压轴 6/14分
-                    </button>
-                  </div>
-                </div>
-              </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedStart((v) => !v)}
+                  className="text-xs text-[#8bb5a6] hover:text-[#d7f0e2]"
+                >
+                  {showAdvancedStart
+                    ? '▾ 收起进阶节奏设置'
+                    : `▸ 进阶设置（${preset === 'challenge' ? '压轴 6/14分' : '常规 4/10分'}${sleepGuard ? ' · 22:00 睡眠守护' : ''}）`}
+                </button>
 
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#1f413a] bg-[#0f2521] px-4 py-3 text-xs text-[#a8c5b8]">
-                <div className="flex items-center gap-2">
-                  <span>实验模式:</span>
-                  <button
-                    type="button"
-                    onClick={() => setExperimentMode('A_timer')}
-                    className={`rounded-xl px-2.5 py-1 ${
-                      experimentMode === 'A_timer' ? 'bg-[#225849] text-white' : 'hover:bg-[#193b33]'
-                    }`}
-                  >
-                    A 固定时间
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setExperimentMode('B_vision')}
-                    className={`rounded-xl px-2.5 py-1 ${
-                      experimentMode === 'B_vision' ? 'bg-[#225849] text-white' : 'hover:bg-[#193b33]'
-                    }`}
-                  >
-                    B 纸面进度
-                  </button>
-                </div>
-                <label className="inline-flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={sleepGuard}
-                    onChange={(e) => setSleepGuard(e.target.checked)}
-                    className="accent-emerald-400"
-                  />
-                  <span>22:00 后收紧止损</span>
-                </label>
+                {showAdvancedStart && (
+                  <div className="space-y-3 rounded-2xl border border-[#1f413a] bg-[#0f2521] p-3.5 text-xs text-[#a8c5b8]">
+                    <div className="space-y-1.5">
+                      <span>时间节奏</span>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setPreset('standard')}
+                          className={`min-h-10 rounded-xl border px-3 text-xs font-medium transition ${
+                            preset === 'standard'
+                              ? 'border-[#b9e6b2] bg-[#daf1ce] text-[#11392e]'
+                              : 'border-[#2a544b] bg-[#0e231f] text-[#b9d3c7]'
+                          }`}
+                        >
+                          常规 4/10分
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPreset('challenge')}
+                          className={`min-h-10 rounded-xl border px-3 text-xs font-medium transition ${
+                            preset === 'challenge'
+                              ? 'border-[#b9e6b2] bg-[#daf1ce] text-[#11392e]'
+                              : 'border-[#2a544b] bg-[#0e231f] text-[#b9d3c7]'
+                          }`}
+                        >
+                          压轴 6/14分
+                        </button>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <div className="flex items-center gap-1.5">
+                        <span>引导模式:</span>
+                        <button
+                          type="button"
+                          onClick={() => setExperimentMode('A_timer')}
+                          className={`rounded-lg px-2 py-1 ${
+                            experimentMode === 'A_timer' ? 'bg-[#225849] text-white' : 'hover:bg-[#193b33]'
+                          }`}
+                        >
+                          A 固定时间
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setExperimentMode('B_vision')}
+                          className={`rounded-lg px-2 py-1 ${
+                            experimentMode === 'B_vision' ? 'bg-[#225849] text-white' : 'hover:bg-[#193b33]'
+                          }`}
+                        >
+                          B 纸面进度
+                        </button>
+                      </div>
+                      <label className="inline-flex cursor-pointer items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={sleepGuard}
+                          onChange={(e) => setSleepGuard(e.target.checked)}
+                          className="accent-emerald-400"
+                        />
+                        <span>22:00 后收紧止损</span>
+                      </label>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <button
@@ -2141,6 +2252,16 @@ export default function Desk() {
               </div>
             </aside>
             </div>
+            <DeskWebEveningPlanCard
+              plan={eveningPlan}
+              pacing={eveningPacing}
+              defaultSubject={subject}
+              busy={planBusy}
+              photoBusy={photoPlanBusy}
+              onSavePlan={(p) => void handleSaveEveningPlan(p)}
+              onStartItemInDesk={(it) => void handleStartPlanItem(it)}
+              onParsePhoto={(f) => void handleParseHomeworkListPhoto(f)}
+            />
           </div>
         )}
 

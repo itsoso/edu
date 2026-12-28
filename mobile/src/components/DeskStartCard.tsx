@@ -44,6 +44,7 @@ const DeskStartCard = React.memo(function DeskStartCard({
   onStartProblem,
 }: Props) {
   const [problemLabel, setProblemLabel] = useState('')
+  const [showAdvanced, setShowAdvanced] = useState(false)
   const isScience = subject === '科学'
 
   const triggerStart = () => {
@@ -77,103 +78,115 @@ const DeskStartCard = React.memo(function DeskStartCard({
         </View>
       </View>
       <Text style={styles.heroTitle}>
-        {isScience ? '挑一道想啃透的初三科学题' : '挑一道想认真啃的数学题'}
+        {isScience ? '挑一道想啃透的科学难题' : '挑一道想认真啃的数学难题'}
       </Text>
       <Text style={styles.heroDesc}>
         {isScience
-          ? '覆盖浙教版初三物理力学/电学与化学酸碱盐综合题，支持不剧透启发提示与写完秒核对解答。'
-          : '普通基础题照常写就好。遇到几何综合或二次函数难题再开陪练，一次最多给 2 句短问句，绝不剧透答案。'}
+          ? '卡壳时给不剧透短提示，写完立刻核对步骤。'
+          : '遇到几何或函数难题再开陪练，一次最多给 2 句短问句，绝不剧透答案。'}
       </Text>
 
-      <View style={styles.formRow}>
-        <View style={{ flex: 1, gap: 6 }}>
-          <Text style={styles.label}>题号（可空）</Text>
-          <TextInput
-            value={problemLabel}
-            onChangeText={setProblemLabel}
-            placeholder="例如 第 22 题"
-            placeholderTextColor="#5f8276"
-            maxLength={24}
-            onSubmitEditing={triggerStart}
-            style={styles.input}
-          />
-        </View>
-
-        <View style={{ flex: 1.4, gap: 6 }}>
-          <Text style={styles.label}>个人时间节奏（自动记忆）</Text>
-          <View style={[styles.segmentRow, { flexWrap: 'wrap' }]}>
-            {DESK_RHYTHM_PRESETS.map((p) => {
-              const active = rhythmKey === p.key
-              return (
-                <Pressable
-                  key={p.key}
-                  onPress={() => onChangeRhythm(p.key)}
-                  style={({ pressed }) => [
-                    styles.segmentBtn,
-                    { minWidth: '46%' },
-                    active && styles.segmentBtnActive,
-                    pressed && styles.pressed,
-                  ]}
-                >
-                  <Text style={[styles.segmentText, active && styles.segmentTextActive]}>
-                    {p.label}
-                  </Text>
-                </Pressable>
-              )
-            })}
-          </View>
-        </View>
+      <View style={{ gap: 8 }}>
+        <Text style={styles.label}>题号（可空）</Text>
+        <TextInput
+          value={problemLabel}
+          onChangeText={setProblemLabel}
+          placeholder="例如 第 22 题"
+          placeholderTextColor="#5f8276"
+          maxLength={24}
+          onSubmitEditing={triggerStart}
+          style={styles.input}
+        />
+        <Pressable
+          onPress={() => setShowAdvanced((v) => !v)}
+          style={({ pressed }) => [pressed && styles.pressed]}
+        >
+          <Text style={styles.mutedSmall}>
+            {showAdvanced
+              ? '▾ 收起进阶节奏设置'
+              : `▸ 进阶设置（${DESK_RHYTHM_PRESETS.find((p) => p.key === rhythmKey)?.label || '常规'}${sleepGuard ? ` · ${sleepGuardHour}:00 睡眠守护` : ''}）`}
+          </Text>
+        </Pressable>
       </View>
 
-      <View style={styles.modeBar}>
-        <View style={styles.modeBtns}>
-          <Text style={styles.mutedSmall}>实验:</Text>
-          <Pressable
-            onPress={() => onChangeExperimentMode('A_timer')}
-            style={({ pressed }) => [
-              styles.miniTab,
-              experimentMode === 'A_timer' && styles.miniTabActive,
-              pressed && styles.pressed,
-            ]}
-          >
-            <Text style={styles.miniTabText}>A 固定时间</Text>
-          </Pressable>
-          <Pressable
-            onPress={() => onChangeExperimentMode('B_vision')}
-            style={({ pressed }) => [
-              styles.miniTab,
-              experimentMode === 'B_vision' && styles.miniTabActive,
-              pressed && styles.pressed,
-            ]}
-          >
-            <Text style={styles.miniTabText}>B 纸面进度</Text>
-          </Pressable>
-        </View>
-        <View style={[styles.switchRow, { flexWrap: 'wrap' }]}>
-          <Text style={styles.mutedSmall}>{sleepGuardHour}:00 后收紧</Text>
-          <View style={styles.modeBtns}>
-            {DESK_SLEEP_HOURS.map((hr) => (
+      {showAdvanced && (
+        <View style={{ gap: 10 }}>
+          <View style={{ gap: 6 }}>
+            <Text style={styles.label}>个人时间节奏（自动记忆）</Text>
+            <View style={[styles.segmentRow, { flexWrap: 'wrap' }]}>
+              {DESK_RHYTHM_PRESETS.map((p) => {
+                const active = rhythmKey === p.key
+                return (
+                  <Pressable
+                    key={p.key}
+                    onPress={() => onChangeRhythm(p.key)}
+                    style={({ pressed }) => [
+                      styles.segmentBtn,
+                      { minWidth: '46%' },
+                      active && styles.segmentBtnActive,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <Text style={[styles.segmentText, active && styles.segmentTextActive]}>
+                      {p.label}
+                    </Text>
+                  </Pressable>
+                )
+              })}
+            </View>
+          </View>
+
+          <View style={styles.modeBar}>
+            <View style={styles.modeBtns}>
+              <Text style={styles.mutedSmall}>引导:</Text>
               <Pressable
-                key={hr}
-                onPress={() => onChangeSleepGuardHour(hr)}
+                onPress={() => onChangeExperimentMode('A_timer')}
                 style={({ pressed }) => [
                   styles.miniTab,
-                  sleepGuardHour === hr && styles.miniTabActive,
+                  experimentMode === 'A_timer' && styles.miniTabActive,
                   pressed && styles.pressed,
                 ]}
               >
-                <Text style={styles.miniTabText}>{hr}点</Text>
+                <Text style={styles.miniTabText}>A 固定时间</Text>
               </Pressable>
-            ))}
+              <Pressable
+                onPress={() => onChangeExperimentMode('B_vision')}
+                style={({ pressed }) => [
+                  styles.miniTab,
+                  experimentMode === 'B_vision' && styles.miniTabActive,
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text style={styles.miniTabText}>B 纸面进度</Text>
+              </Pressable>
+            </View>
+            <View style={[styles.switchRow, { flexWrap: 'wrap' }]}>
+              <Text style={styles.mutedSmall}>{sleepGuardHour}:00 后收紧</Text>
+              <View style={styles.modeBtns}>
+                {DESK_SLEEP_HOURS.map((hr) => (
+                  <Pressable
+                    key={hr}
+                    onPress={() => onChangeSleepGuardHour(hr)}
+                    style={({ pressed }) => [
+                      styles.miniTab,
+                      sleepGuardHour === hr && styles.miniTabActive,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <Text style={styles.miniTabText}>{hr}点</Text>
+                  </Pressable>
+                ))}
+              </View>
+              <Switch
+                value={sleepGuard}
+                onValueChange={onChangeSleepGuard}
+                trackColor={{ false: '#23453d', true: '#3f8c73' }}
+                thumbColor="#daf1ce"
+              />
+            </View>
           </View>
-          <Switch
-            value={sleepGuard}
-            onValueChange={onChangeSleepGuard}
-            trackColor={{ false: '#23453d', true: '#3f8c73' }}
-            thumbColor="#daf1ce"
-          />
         </View>
-      </View>
+      )}
 
       <Pressable
         disabled={starting}

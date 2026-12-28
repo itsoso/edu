@@ -62,6 +62,9 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
 
     act(() => {
       findPressableWithText(tree.root, '🔄 旋转').props.onPress()
+      findPressableWithText(tree.root, '⚙️ 机位微调').props.onPress()
+    })
+    act(() => {
       findPressableWithText(tree.root, '↺ 左转').props.onPress()
       findPressableWithText(tree.root, '↻ 右转 0°').props.onPress()
     })
@@ -442,6 +445,9 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
     expect(extractText(tree.root)).toContain('📖 译当前画面')
 
     act(() => {
+      findPressableWithText(tree.root, '⚙️ 模式/高清').props.onPress()
+    })
+    act(() => {
       findPressableWithText(tree.root, '📝 英语做题').props.onPress()
     })
     await act(async () => {
@@ -694,9 +700,9 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
 
       // 开启播报开关 -> 立即试播确认并持久化偏好
       act(() => {
-        findPressableWithText(tree.root, '🔇 播报').props.onPress()
+        findPressableWithText(tree.root, '🔇 朗读关').props.onPress()
       })
-      expect(extractText(tree.root)).toContain('🔊 播报 · 开')
+      expect(extractText(tree.root)).toContain('🔊 朗读开')
       expect(speakSpy).toHaveBeenCalledWith('语音播报已开启', expect.objectContaining({ rate: 0.48 }))
 
       // 执行核对 -> 自动朗读核对结果与提示
@@ -1309,6 +1315,149 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
       await Promise.resolve()
     })
     expect(updateVocabSpy).toHaveBeenCalledWith(901, { review_result: 'good' })
+    act(() => tree.unmount())
+  })
+
+  it('Build 63: 移动端准确率仪表盘、默认只看错题优先视图、对题折叠绿条与默认折叠低频设置', async () => {
+    const DeskTranslatePanel = require('../src/components/DeskTranslatePanel').default
+    const DeskEveningPlanCard = require('../src/components/DeskEveningPlanCard').default
+    const DeskStartCard = require('../src/components/DeskStartCard').default
+    jest.spyOn(api, 'listDeskVocab').mockResolvedValue({
+      due_count: 0,
+      active_count: 0,
+      mastered_count: 0,
+      items: [],
+    })
+    jest.spyOn(api, 'checkDeskWork').mockResolvedValue({
+      ok: true,
+      status: 'ok',
+      latency_ms: 540,
+      check: {
+        legible: true,
+        subject: '物理',
+        overall_summary: '1 对 1 错，重点攻克第 2 题。',
+        items: [
+          {
+            question_ref: '第 1 题',
+            question_summary: '基础力学',
+            detected_answer: 'A',
+            verdict: 'correct',
+            feedback: '第1题思路正确。',
+            hint: '',
+            correct_explanation: '第1题解析。',
+          },
+          {
+            question_ref: '第 2 题',
+            question_summary: '动滑轮机械效率',
+            detected_answer: 'B',
+            verdict: 'incorrect',
+            feedback: '第2题漏算额外功。',
+            hint: '先算有用功。',
+            correct_explanation: '第2题选 C。',
+          },
+        ],
+      },
+    })
+    jest.spyOn(api, 'saveDeskCheckMistake').mockResolvedValue({
+      ok: true,
+      mistake_id: 963,
+      has_image: true,
+    })
+
+    const onOpenErrorBook = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    await act(async () => {
+      tree = renderer.create(
+        <DeskTranslatePanel
+          sessionId="sid_b63"
+          cameraConnected
+          paused={false}
+          onOpenErrorBook={onOpenErrorBook}
+        />
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    await act(async () => {
+      findPressableWithText(tree.root, '✅ 校验我的作答').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    const wrongOnlyText = extractText(tree.root)
+    expect(wrongOnlyText).toContain('50%')
+    expect(wrongOnlyText).toContain('🔥 只看错题 (1)')
+    expect(wrongOnlyText).toContain('第2题漏算额外功。')
+    expect(wrongOnlyText).toContain('已做对 1 题')
+    expect(wrongOnlyText).not.toContain('第1题思路正确。')
+
+    // 点击展开全部 -> 展示已做对题目的完整反馈
+    act(() => {
+      findPressableWithText(tree.root, '展开全部').props.onPress()
+    })
+    expect(extractText(tree.root)).toContain('第1题思路正确。')
+
+    // 一键全收错题 -> 出现直达错题本按钮并触发跳转
+    await act(async () => {
+      findPressableWithText(tree.root, '📌 全收错题 (1)').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    act(() => {
+      findPressableWithText(tree.root, '📓 去错题本集中攻克 →').props.onPress()
+    })
+    expect(onOpenErrorBook).toHaveBeenCalledTimes(1)
+    act(() => tree.unmount())
+
+    // 空防熬夜清单默认折叠，且 DeskStartCard 进阶设置默认折叠
+    act(() => {
+      tree = renderer.create(
+        <DeskEveningPlanCard
+          plan={{ study_date: '2026-12-29', target_finish_time: '22:30', items: [] }}
+          pacing={null}
+          busy={false}
+          cameraConnected={false}
+          onAddItem={jest.fn()}
+          onImportPlanImage={jest.fn()}
+          onPickItem={jest.fn()}
+          onToggleDone={jest.fn()}
+          onRemoveItem={jest.fn()}
+          onSortEasyFirst={jest.fn()}
+          onSetTargetTime={jest.fn()}
+        />
+      )
+    })
+    expect(extractText(tree.root)).toContain('展开')
+    expect(extractText(tree.root)).not.toContain('先易后难')
+    act(() => tree.unmount())
+
+    act(() => {
+      tree = renderer.create(
+        <DeskStartCard
+          subject="数学"
+          label=""
+          rhythmKey="standard"
+          experimentMode="B_vision"
+          sleepGuard
+          sleepGuardHour={22}
+          busy={false}
+          cameraConnected={false}
+          onChangeSubject={jest.fn()}
+          onChangeLabel={jest.fn()}
+          onChangeRhythm={jest.fn()}
+          onToggleExperimentMode={jest.fn()}
+          onToggleSleepGuard={jest.fn()}
+          onStart={jest.fn()}
+        />
+      )
+    })
+    expect(extractText(tree.root)).toContain('▸ 进阶设置')
+    expect(extractText(tree.root)).not.toContain('实验模式')
+    act(() => {
+      findPressableWithText(tree.root, '▸ 进阶设置').props.onPress()
+    })
+    expect(extractText(tree.root)).toContain('引导:')
     act(() => tree.unmount())
   })
 })
