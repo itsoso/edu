@@ -1309,10 +1309,10 @@ export const api = {
       if (payload.hint) fd.append('hint', payload.hint)
       if (payload.correct_explanation) fd.append('correct_explanation', payload.correct_explanation)
       fd.append('include_image', '1')
-      return requestForm<{ ok: boolean; mistake_id: number; has_image: boolean }>(endpoint, fd)
+      return requestForm<{ ok: boolean; existed?: boolean; mistake_id: number; has_image: boolean }>(endpoint, fd)
     }
     const { imageBlob: _omitBlob, imageB64, ...rest } = payload
-    return request<{ ok: boolean; mistake_id: number; has_image: boolean }>(endpoint, {
+    return request<{ ok: boolean; existed?: boolean; mistake_id: number; has_image: boolean }>(endpoint, {
       method: 'POST',
       body: JSON.stringify({
         ...rest,
@@ -1320,11 +1320,13 @@ export const api = {
       }),
     })
   },
-  listDeskVocab: (status: 'active' | 'mastered' | 'all' = 'active', limit = 60, q?: string) => {
+  listDeskVocab: (status: 'due' | 'active' | 'mastered' | 'all' = 'active', limit = 60, q?: string) => {
     const qs = new URLSearchParams({ status, limit: String(limit) })
     if (q && q.trim()) qs.set('q', q.trim())
     return request<DeskVocabListResponse>(`/desk/vocab?${qs.toString()}`)
   },
+  deskVocabExportUrl: (status: 'due' | 'active' | 'mastered' | 'all' = 'all') =>
+    `/api/desk/vocab/export?status=${encodeURIComponent(status)}`,
   saveDeskVocab: (payload: {
     word: string
     meaning: string
@@ -1338,15 +1340,39 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  updateDeskVocab: (vocabId: number, mastered: boolean) =>
+  updateDeskVocab: (
+    vocabId: number,
+    update: boolean | { mastered?: boolean; review_result?: 'good' | 'again' | 'mastered' }
+  ) =>
     request<{ ok: boolean; item: DeskVocabItem }>(`/desk/vocab/${vocabId}`, {
       method: 'PATCH',
-      body: JSON.stringify({ mastered }),
+      body: JSON.stringify(typeof update === 'boolean' ? { mastered: update } : update),
     }),
   deleteDeskVocab: (vocabId: number) =>
     request<{ ok: boolean; id: number }>(`/desk/vocab/${vocabId}`, {
       method: 'DELETE',
     }),
+  routeDeskVoiceCommand: (payload: {
+    transcript: string
+    has_problem?: boolean
+    has_context?: boolean
+    require_wake_word?: boolean
+  }) =>
+    request<DeskVoiceRouteResponse>('/desk/voice-route', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  autoRotateDeskCamera: (sessionId: string, imageBlob?: Blob | null) => {
+    if (imageBlob) {
+      const fd = new FormData()
+      fd.append('file', imageBlob, 'orient.jpg')
+      return requestForm<DeskAutoRotateResponse>(`/desk/sessions/${sessionId}/auto-rotate`, fd)
+    }
+    return request<DeskAutoRotateResponse>(`/desk/sessions/${sessionId}/auto-rotate`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    })
+  },
   checkDeskWorkStandalone: (opts: {
     studentNote?: string
     imageBlob?: Blob | null
@@ -2387,14 +2413,49 @@ export type DeskVocabItem = {
   mode: string
   seen_count: number
   mastered: boolean
+  interval_days?: number
+  next_review_date?: string
+  review_count?: number
+  is_due?: boolean
   created_at: string
   updated_at: string
 }
 
 export type DeskVocabListResponse = {
+  due_count?: number
   active_count: number
   mastered_count: number
   items: DeskVocabItem[]
+}
+
+export type DeskVoiceRouteResponse = {
+  ok: boolean
+  matched: boolean
+  intent:
+    | 'check_work'
+    | 'translate'
+    | 'ask_followup'
+    | 'verify'
+    | 'hint'
+    | 'misread'
+    | 'capture_clean'
+    | 'park'
+    | 'finish'
+    | 'pause'
+    | 'none'
+  student_note: string
+  question: string
+  latency_ms?: number
+}
+
+export type DeskAutoRotateResponse = {
+  ok: boolean
+  applied_delta: number
+  rotation: 0 | 90 | 180 | 270
+  confidence: 'high' | 'medium' | 'low'
+  reason: string
+  latency_ms?: number
+  state?: DeskSessionState
 }
 
 export type DeskCameraSettings = {

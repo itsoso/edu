@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api, DeskCameraExposure, DeskCameraSettings } from '../api'
+import { api, DeskCameraExposure, DeskCameraSettings, DeskCameraTelemetry } from '../api'
 import {
   DeskRtcConnectionStatus,
   DeskWebRtcViewer,
@@ -52,6 +52,7 @@ type Props = {
   cameraConnected: boolean
   paused: boolean
   cameraSettings?: DeskCameraSettings
+  cameraTelemetry?: DeskCameraTelemetry | null
   lanPreviewUrl?: string | null
   previewRevision?: number
   remoteShutterBusy?: boolean
@@ -61,6 +62,8 @@ type Props = {
   onCaptureCleanCropped?: (box: WebCropBox) => void
   onCaptureDraft?: () => void
   onRequestHdPreview?: () => Promise<void> | void
+  onOpenErrorBook?: () => void
+  userId?: string | number | null
 }
 
 /**
@@ -74,6 +77,7 @@ export default function DeskWebLiveView({
   cameraConnected,
   paused,
   cameraSettings,
+  cameraTelemetry = null,
   lanPreviewUrl = null,
   previewRevision = 0,
   remoteShutterBusy = false,
@@ -83,11 +87,36 @@ export default function DeskWebLiveView({
   onCaptureCleanCropped,
   onCaptureDraft,
   onRequestHdPreview,
+  onOpenErrorBook,
+  userId = null,
 }: Props) {
   const liveViewOn = Boolean(cameraSettings?.live_view)
   const zoom = cameraSettings?.zoom ?? 1
   const rotation = cameraSettings?.rotation ?? 0
   const exposure: DeskCameraExposure = cameraSettings?.exposure ?? 'standard'
+  const [autoRotating, setAutoRotating] = useState(false)
+  const [autoRotateTip, setAutoRotateTip] = useState<string | null>(null)
+  const autoRotateTimerRef = useRef<number | null>(null)
+  const autoRotateGenRef = useRef(0)
+  const sessionIdRef = useRef(sessionId)
+  sessionIdRef.current = sessionId
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      autoRotateGenRef.current += 1
+      if (autoRotateTimerRef.current !== null) {
+        window.clearTimeout(autoRotateTimerRef.current)
+        autoRotateTimerRef.current = null
+      }
+    }
+  }, [])
+  useEffect(() => {
+    autoRotateGenRef.current += 1
+    setAutoRotating(false)
+    setAutoRotateTip(null)
+  }, [sessionId])
 
   // HTTPS 页面禁止加载非加密 http:// 局域网地址，避免浏览器 Mixed Content 静默拦截
   const allowLanDirect = useMemo(() => {
@@ -523,6 +552,38 @@ export default function DeskWebLiveView({
     return null
   }, [rtcLiveActive, rtcMode, allowLanDirect, useLanDirect, lanPreviewUrl])
 
+  const handleAutoRotate = useCallback(async () => {
+    if (paused || autoRotating) return
+    const sid = sessionId
+    const gen = ++autoRotateGenRef.current
+    setAutoRotating(true)
+    setAutoRotateTip(null)
+    try {
+      const blob = await captureCurrentFrameBlob().catch(() => null)
+      if (!mountedRef.current || gen !== autoRotateGenRef.current || sid !== sessionIdRef.current) return
+      const res = await api.autoRotateDeskCamera(sid, blob)
+      if (!mountedRef.current || gen !== autoRotateGenRef.current || sid !== sessionIdRef.current) return
+      if (res?.ok) {
+        if (res.applied_delta && res.applied_delta !== 0) {
+          onUpdateCameraSettings({ rotation: res.rotation }, false)
+          setAutoRotateTip(`🧭 已自动摆正（旋转 ${res.applied_delta}° → ${res.rotation}°）`)
+        } else {
+          setAutoRotateTip(res.reason ? `🧭 ${res.reason}` : '🧭 当前画面已正向，无需旋转')
+        }
+        if (autoRotateTimerRef.current !== null) window.clearTimeout(autoRotateTimerRef.current)
+        autoRotateTimerRef.current = window.setTimeout(() => {
+          if (mountedRef.current) setAutoRotateTip(null)
+        }, 3200)
+      }
+    } catch {
+      if (mountedRef.current && gen === autoRotateGenRef.current && sid === sessionIdRef.current) {
+        setAutoRotateTip('⚠️ 自动摆正暂不可用，可手动点 🔄 旋转')
+      }
+    } finally {
+      if (mountedRef.current && gen === autoRotateGenRef.current) setAutoRotating(false)
+    }
+  }, [paused, autoRotating, captureCurrentFrameBlob, sessionId, onUpdateCameraSettings])
+
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (paused || !effectiveLiveReady) return
     const rect = e.currentTarget.getBoundingClientRect()
@@ -645,6 +706,32 @@ export default function DeskWebLiveView({
                         : `实时画面${shownRev > 0 ? ` · #${shownRev}` : ''}`
                   : '连接实时画面中…'}
           </span>
+          {cameraTelemetry && typeof cameraTelemetry.battery_pct === 'number' && (
+            <span
+              className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                cameraTelemetry.battery_pct <= 20 && !cameraTelemetry.charging
+                  ? 'border-amber-400/60 bg-amber-950/60 text-amber-200'
+                  : 'border-[#275147] bg-[#102923] text-[#a9d1c2]'
+              }`}
+            >
+              {cameraTelemetry.charging
+                ? `⚡ ${cameraTelemetry.battery_pct}%`
+                : cameraTelemetry.battery_pct <= 20
+                  ? `🪫 低电 ${cameraTelemetry.battery_pct}%·建议插电`
+                  : `🔋 ${cameraTelemetry.battery_pct}%`}
+            </span>
+          )}
+          {cameraTelemetry &&
+            (cameraTelemetry.thermal === 'serious' || cameraTelemetry.thermal === 'critical') && (
+              <span className="rounded-full border border-rose-400/50 bg-rose-950/50 px-2 py-0.5 text-[11px] text-rose-200">
+                🌡️ 相机偏热已降帧
+              </span>
+            )}
+          {autoRotateTip && (
+            <span className="rounded-full border border-emerald-400/45 bg-emerald-950/55 px-2 py-0.5 text-[11px] text-emerald-200">
+              {autoRotateTip}
+            </span>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {!rtcLiveActive && rtcStatus === 'fallback' && !lanMjpegActive && !paused && isWebRtcSupported() && (
@@ -711,6 +798,14 @@ export default function DeskWebLiveView({
                 }`}
               >
                 🔄 旋转{rotation !== 0 ? ` ${rotation}°` : ''}
+              </button>
+              <button
+                type="button"
+                disabled={autoRotating}
+                onClick={() => void handleAutoRotate()}
+                className="rounded-xl border border-[#367563] bg-[#14382f] px-2.5 py-1 text-xs font-medium text-[#daf1ce] disabled:opacity-45"
+              >
+                {autoRotating ? '🧭 摆正中…' : '🧭 自动摆正'}
               </button>
               <button
                 type="button"
@@ -1040,6 +1135,9 @@ export default function DeskWebLiveView({
           captureFrameBlob={captureCurrentFrameBlob}
           onRequestHdPreview={onRequestHdPreview}
           onRotate90={() => stepRotation(90)}
+          onAutoRotate={() => void handleAutoRotate()}
+          onOpenErrorBook={onOpenErrorBook}
+          userId={userId}
           pendingCropRequest={translateCropReq}
           onClose={() => {
             setTranslateOpen(false)

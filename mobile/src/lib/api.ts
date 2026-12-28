@@ -1662,7 +1662,7 @@ export const api = {
       image_b64?: string
     }
   ) =>
-    request<{ ok: boolean; mistake_id: number; has_image: boolean }>(
+    request<{ ok: boolean; existed?: boolean; mistake_id: number; has_image: boolean }>(
       sessionId
         ? `/api/desk/sessions/${sessionId}/check-work/save-mistake`
         : '/api/desk/check-work/save-mistake',
@@ -1672,7 +1672,7 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
-  listDeskVocab: (status: 'active' | 'mastered' | 'all' = 'active', limit = 60, q?: string) => {
+  listDeskVocab: (status: 'due' | 'active' | 'mastered' | 'all' = 'active', limit = 60, q?: string) => {
     const qPart = q && q.trim() ? `&q=${encodeURIComponent(q.trim())}` : ''
     return request<DeskVocabListResponse>(`/api/desk/vocab?status=${status}&limit=${limit}${qPart}`, {
       timeoutMs: 12000,
@@ -1692,16 +1692,36 @@ export const api = {
       timeoutMs: 12000,
       body: JSON.stringify(payload),
     }),
-  updateDeskVocab: (vocabId: number, mastered: boolean) =>
+  updateDeskVocab: (
+    vocabId: number,
+    update: boolean | { mastered?: boolean; review_result?: 'good' | 'again' | 'mastered' }
+  ) =>
     request<{ ok: boolean; item: DeskVocabItem }>(`/api/desk/vocab/${vocabId}`, {
       method: 'PATCH',
       timeoutMs: 12000,
-      body: JSON.stringify({ mastered }),
+      body: JSON.stringify(typeof update === 'boolean' ? { mastered: update } : update),
     }),
   deleteDeskVocab: (vocabId: number) =>
     request<{ ok: boolean; id: number }>(`/api/desk/vocab/${vocabId}`, {
       method: 'DELETE',
       timeoutMs: 12000,
+    }),
+  routeDeskVoiceCommand: (payload: {
+    transcript: string
+    has_problem?: boolean
+    has_context?: boolean
+    require_wake_word?: boolean
+  }) =>
+    request<DeskVoiceRouteResponse>('/api/desk/voice-route', {
+      method: 'POST',
+      timeoutMs: 10000,
+      body: JSON.stringify(payload),
+    }),
+  autoRotateDeskCamera: (sessionId: string, imageB64?: string | null) =>
+    request<DeskAutoRotateResponse>(`/api/desk/sessions/${sessionId}/auto-rotate`, {
+      method: 'POST',
+      timeoutMs: 16000,
+      body: JSON.stringify(imageB64 ? { image_b64: imageB64 } : {}),
     }),
   checkDeskWorkStandalone: (opts: {
     studentNote?: string
@@ -3073,12 +3093,47 @@ export type DeskVocabItem = {
   mode: string
   seen_count: number
   mastered: boolean
+  interval_days?: number
+  next_review_date?: string
+  review_count?: number
+  is_due?: boolean
   created_at: string
   updated_at: string
 }
 
 export type DeskVocabListResponse = {
+  due_count?: number
   active_count: number
   mastered_count: number
   items: DeskVocabItem[]
+}
+
+export type DeskVoiceRouteResponse = {
+  ok: boolean
+  matched: boolean
+  intent:
+    | 'check_work'
+    | 'translate'
+    | 'ask_followup'
+    | 'verify'
+    | 'hint'
+    | 'misread'
+    | 'capture_clean'
+    | 'park'
+    | 'finish'
+    | 'pause'
+    | 'none'
+  student_note: string
+  question: string
+  latency_ms?: number
+}
+
+export type DeskAutoRotateResponse = {
+  ok: boolean
+  applied_delta: number
+  rotation: 0 | 90 | 180 | 270
+  confidence: 'high' | 'medium' | 'low'
+  reason: string
+  latency_ms?: number
+  state?: DeskSessionState
 }

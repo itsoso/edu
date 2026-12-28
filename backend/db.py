@@ -691,20 +691,23 @@ CREATE INDEX IF NOT EXISTS idx_desk_fire_mastery_due
 
 -- 下一笔 · 桌面实时伴读生词本与学术术语收藏 (论文精读/英语做题一键收集，支持遮挡自测与已掌握打卡)
 CREATE TABLE IF NOT EXISTS desk_vocab (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    owner_user_id INTEGER NOT NULL,
-    word          TEXT    NOT NULL,
-    word_key      TEXT    NOT NULL,
-    phonetic      TEXT    DEFAULT '',
-    meaning       TEXT    NOT NULL,
-    note          TEXT    DEFAULT '',
-    context_en    TEXT    DEFAULT '',
-    source_title  TEXT    DEFAULT '',
-    mode          TEXT    DEFAULT 'auto',
-    seen_count    INTEGER NOT NULL DEFAULT 1,
-    mastered      INTEGER NOT NULL DEFAULT 0,
-    created_at    TEXT    DEFAULT CURRENT_TIMESTAMP,
-    updated_at    TEXT    DEFAULT CURRENT_TIMESTAMP,
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_user_id    INTEGER NOT NULL,
+    word             TEXT    NOT NULL,
+    word_key         TEXT    NOT NULL,
+    phonetic         TEXT    DEFAULT '',
+    meaning          TEXT    NOT NULL,
+    note             TEXT    DEFAULT '',
+    context_en       TEXT    DEFAULT '',
+    source_title     TEXT    DEFAULT '',
+    mode             TEXT    DEFAULT 'auto',
+    seen_count       INTEGER NOT NULL DEFAULT 1,
+    mastered         INTEGER NOT NULL DEFAULT 0,
+    interval_days    REAL    NOT NULL DEFAULT 1.0,
+    next_review_date TEXT,
+    review_count     INTEGER NOT NULL DEFAULT 0,
+    created_at       TEXT    DEFAULT CURRENT_TIMESTAMP,
+    updated_at       TEXT    DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(owner_user_id, word_key),
     FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
 );
@@ -823,6 +826,15 @@ def _run_migrations(conn):
         _add_column_if_missing(conn, "desk_problem_logs", "fire_snoozed_until", "TEXT")
         _add_column_if_missing(conn, "desk_problem_logs", "fire_implicit_count", "INTEGER DEFAULT 0")
         _add_column_if_missing(conn, "desk_problem_logs", "subject", "TEXT DEFAULT '数学'")
+    # desk_vocab: 间隔复习调度列 (interval_days / next_review_date / review_count)
+    if _table_exists(conn, "desk_vocab"):
+        _add_column_if_missing(conn, "desk_vocab", "interval_days", "REAL NOT NULL DEFAULT 1.0")
+        _add_column_if_missing(conn, "desk_vocab", "next_review_date", "TEXT")
+        _add_column_if_missing(conn, "desk_vocab", "review_count", "INTEGER NOT NULL DEFAULT 0")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_desk_vocab_due "
+            "ON desk_vocab(owner_user_id, mastered, next_review_date)"
+        )
 
 
 def init_db():

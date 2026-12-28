@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import AsyncStorage from '@react-native-async-storage/async-storage'
 import {
   ActivityIndicator,
   AppState,
@@ -29,8 +30,9 @@ import MathText from './MathText'
 
 export type MobileTranslateCropRequest = {
   id: number
-  kind?: 'translate' | 'check'
+  kind?: 'translate' | 'check' | 'ask'
   box?: NormalizedBox | null
+  note?: string
 }
 
 type Props = {
@@ -42,6 +44,9 @@ type Props = {
   previewRevision?: number
   onRequestHdPreview?: () => Promise<void> | void
   onRotate90?: () => void
+  onAutoRotate?: () => Promise<void> | void
+  onOpenErrorBook?: () => void
+  userId?: string | number | null
   initialVocabOpen?: boolean
   pendingCropRequest?: MobileTranslateCropRequest | null
   onClose?: () => void
@@ -73,6 +78,33 @@ type MobileHistoryItem = {
   wasCropped: boolean
   qaList: Array<{ q: string; a: string; quote?: string }>
   standaloneImageB64?: string | null
+}
+
+const MOBILE_HISTORY_PREFIX = 'edu.desk.translateHistory.v1:'
+
+async function loadMobilePersistedHistory(scopeKey: string | null): Promise<MobileHistoryItem[]> {
+  if (!scopeKey) return []
+  try {
+    const raw = await AsyncStorage.getItem(`${MOBILE_HISTORY_PREFIX}${scopeKey}`)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter((it) => it && typeof it.id === 'number' && (it.kind === 'translate' || it.kind === 'check'))
+      .slice(0, 12)
+  } catch {
+    return []
+  }
+}
+
+function saveMobilePersistedHistory(scopeKey: string | null, items: MobileHistoryItem[]) {
+  if (!scopeKey) return
+  try {
+    const compact = items.slice(0, 12).map(({ standaloneImageB64: _omit, ...rest }) => rest)
+    void AsyncStorage.setItem(`${MOBILE_HISTORY_PREFIX}${scopeKey}`, JSON.stringify(compact)).catch(() => {})
+  } catch {
+    /* ignore storage errors */
+  }
 }
 
 async function fetchLanFrameDataUrl(lanUrl: string): Promise<string | null> {
@@ -116,6 +148,9 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   previewRevision = 0,
   onRequestHdPreview,
   onRotate90,
+  onAutoRotate,
+  onOpenErrorBook,
+  userId = null,
   initialVocabOpen = false,
   pendingCropRequest = null,
   onClose,
@@ -149,16 +184,20 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   const [vocabOpen, setVocabOpen] = useState(Boolean(initialVocabOpen))
   const [batchSavingMistakes, setBatchSavingMistakes] = useState(false)
   const [batchSavingVocab, setBatchSavingVocab] = useState(false)
-  const [vocabFilter, setVocabFilter] = useState<'active' | 'mastered'>('active')
+  const [vocabFilter, setVocabFilter] = useState<'due' | 'active' | 'mastered'>('active')
   const [vocabItems, setVocabItems] = useState<DeskVocabItem[]>([])
+  const [vocabDueCount, setVocabDueCount] = useState(0)
   const [vocabActiveCount, setVocabActiveCount] = useState(0)
   const [vocabMasteredCount, setVocabMasteredCount] = useState(0)
   const [vocabLoading, setVocabLoading] = useState(false)
   const [savedVocabKeys, setSavedVocabKeys] = useState<Record<string, boolean>>({})
   const [savingVocabKeys, setSavingVocabKeys] = useState<Record<string, boolean>>({})
   const [vocabQuizHide, setVocabQuizHide] = useState(false)
+  const [vocabAudioQuiz, setVocabAudioQuiz] = useState(false)
   const [vocabRevealed, setVocabRevealed] = useState<Record<number, boolean>>({})
   const [vocabQuery, setVocabQuery] = useState('')
+  const [loadingKind, setLoadingKind] = useState<'translate' | 'check' | null>(null)
+  const [loadingDeep, setLoadingDeep] = useState(false)
 
   const inFlightRef = useRef(false)
   const reqGenRef = useRef(0)
@@ -167,10 +206,16 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   activeHistoryIdRef.current = activeHistoryId
   const vocabQueryRef = useRef('')
   vocabQueryRef.current = vocabQuery
-  const vocabFilterRef = useRef<'active' | 'mastered'>('active')
+  const vocabFilterRef = useRef<'due' | 'active' | 'mastered'>('active')
   vocabFilterRef.current = vocabFilter
   const vocabSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const loadingStageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const activeStandaloneImageRef = useRef<string | null>(null)
+  const historyScopeKey = userId
+    ? `u${userId}:${sessionId || 'standalone'}`
+    : sessionId
+      ? `s:${sessionId}`
+      : null
   const mountedRef = useRef(true)
   const appActiveRef = useRef(AppState.currentState !== 'background')
   const lastCropIdRef = useRef(0)
@@ -208,7 +253,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   }, [])
 
   const refreshVocab = useCallback(
-    async (status: 'active' | 'mastered' = 'active', query?: string) => {
+    async (status: 'due' | 'active' | 'mastered' = 'active', query?: string) => {
       const vGen = ++vocabReqGenRef.current
       const q = (query !== undefined ? query : vocabQueryRef.current).trim()
       setVocabLoading(true)
@@ -216,9 +261,10 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
         const res = await api.listDeskVocab(status, 60, q || undefined)
         if (!mountedRef.current || vGen !== vocabReqGenRef.current) return
         setVocabItems(res.items || [])
+        setVocabDueCount(Number(res.due_count ?? res.active_count ?? 0))
         setVocabActiveCount(res.active_count || 0)
         setVocabMasteredCount(res.mastered_count || 0)
-        if (status === 'active') {
+        if (status === 'active' || status === 'due') {
           const keyMap: Record<string, boolean> = {}
           for (const it of res.items || []) {
             keyMap[it.word.toLowerCase()] = true
@@ -263,8 +309,30 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
       sub.remove()
       if (hdTimeoutRef.current) clearTimeout(hdTimeoutRef.current)
       if (vocabSearchTimerRef.current) clearTimeout(vocabSearchTimerRef.current)
+      if (loadingStageTimerRef.current) clearTimeout(loadingStageTimerRef.current)
     }
   }, [releaseDictation, refreshVocab])
+
+  useEffect(() => {
+    if (!loading) {
+      setLoadingDeep(false)
+      if (loadingStageTimerRef.current) {
+        clearTimeout(loadingStageTimerRef.current)
+        loadingStageTimerRef.current = null
+      }
+      return
+    }
+    setLoadingDeep(false)
+    loadingStageTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setLoadingDeep(true)
+    }, 2000)
+    return () => {
+      if (loadingStageTimerRef.current) {
+        clearTimeout(loadingStageTimerRef.current)
+        loadingStageTimerRef.current = null
+      }
+    }
+  }, [loading])
 
   useEffect(() => {
     if (paused) releaseDictation()
@@ -337,16 +405,38 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
     setActiveHistoryId(null)
     activeStandaloneImageRef.current = null
     setError(null)
-  }, [sessionId, releaseDictation])
+    let cancelled = false
+    void loadMobilePersistedHistory(historyScopeKey).then((restored) => {
+      if (cancelled || !mountedRef.current || restored.length === 0) return
+      setHistory((prev) => {
+        if (prev.length > 0) return prev
+        historySeqRef.current = Math.max(
+          historySeqRef.current,
+          restored.reduce((mx, it) => Math.max(mx, it.id), 0)
+        )
+        return restored
+      })
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [sessionId, historyScopeKey, releaseDictation])
 
-  const pushHistory = useCallback((entry: Omit<MobileHistoryItem, 'id' | 'timeStr'>) => {
-    const id = ++historySeqRef.current
-    const now = new Date()
-    const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
-    const full: MobileHistoryItem = { ...entry, id, timeStr }
-    setHistory((prev) => [full, ...prev].slice(0, 12))
-    setActiveHistoryId(id)
-  }, [])
+  const pushHistory = useCallback(
+    (entry: Omit<MobileHistoryItem, 'id' | 'timeStr'>) => {
+      const id = ++historySeqRef.current
+      const now = new Date()
+      const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+      const full: MobileHistoryItem = { ...entry, id, timeStr }
+      setHistory((prev) => {
+        const next = [full, ...prev].slice(0, 12)
+        saveMobilePersistedHistory(historyScopeKey, next)
+        return next
+      })
+      setActiveHistoryId(id)
+    },
+    [historyScopeKey]
+  )
 
   const handleSelectHistory = (item: MobileHistoryItem) => {
     reqGenRef.current += 1
@@ -376,6 +466,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
       const gen = ++reqGenRef.current
       inFlightRef.current = true
       if (!isAuto) {
+        setLoadingKind('translate')
         setLoading(true)
         setError(null)
       }
@@ -492,6 +583,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
       const gen = ++reqGenRef.current
       inFlightRef.current = true
       if (!isAuto) {
+        setLoadingKind('check')
         setLoading(true)
         setError(null)
       }
@@ -582,12 +674,19 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   )
   runCheckWorkRef.current = runCheckWork
 
-  // 响应点击实时画面「✅ 核对作答 / 校验框中这题」或「📖 翻译框中这段」
+  // 响应点击实时画面或语音路由「✅ 核对作答 / 📖 实时翻译 / 💬 语音追问」
   useEffect(() => {
     if (!pendingCropRequest || pendingCropRequest.id === lastCropIdRef.current) return
     lastCropIdRef.current = pendingCropRequest.id
     if (pendingCropRequest.kind === 'check') {
-      void runCheckWork({ cropRegion: pendingCropRequest.box ?? null })
+      if (pendingCropRequest.note) setCheckNote(pendingCropRequest.note)
+      void runCheckWork({
+        cropRegion: pendingCropRequest.box ?? null,
+        note: pendingCropRequest.note || undefined,
+      })
+    } else if (pendingCropRequest.kind === 'ask' && pendingCropRequest.note) {
+      setAskInput(pendingCropRequest.note)
+      void handleAskRef.current(pendingCropRequest.note)
     } else {
       void runTranslate({ cropRegion: pendingCropRequest.box ?? null, auto: false })
     }
@@ -919,18 +1018,27 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
     }
   }
 
-  const handleToggleVocabMastered = async (item: DeskVocabItem) => {
+  const handleReviewVocab = async (
+    item: DeskVocabItem,
+    update: boolean | { review_result: 'good' | 'again' | 'mastered' }
+  ) => {
     try {
-      await api.updateDeskVocab(item.id, !item.mastered)
+      const res = await api.updateDeskVocab(item.id, update)
       if (!mountedRef.current) return
       const key = item.word.toLowerCase()
+      const nowMastered =
+        res?.item?.mastered !== undefined
+          ? Boolean(res.item.mastered)
+          : typeof update === 'boolean'
+            ? update
+            : update.review_result === 'mastered'
       setSavedVocabKeys((prev) => {
         const next = { ...prev }
-        if (!item.mastered) delete next[key]
+        if (nowMastered) delete next[key]
         else next[key] = true
         return next
       })
-      void refreshVocab(vocabFilter)
+      void refreshVocab(vocabFilterRef.current)
     } catch (e: any) {
       if (mountedRef.current) setError(e?.message || '更新生词状态失败，请稍后重试')
     }
@@ -1125,7 +1233,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
         </Pressable>
       </View>
 
-      {history.length > 1 && (
+      {(history.length > 1 || (history.length > 0 && !result && !checkResult)) && (
         <ScrollView horizontal showsHorizontalScrollIndicator={false}>
           <View style={styles.chipRow}>
             <Text style={styles.latencyText}>🕘 记录：</Text>
@@ -1158,7 +1266,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                   <Text style={styles.chipText}>📤 分享词卡</Text>
                 </Pressable>
               )}
-              {vocabQuizHide && vocabItems.length > 0 && (
+              {(vocabQuizHide || vocabAudioQuiz) && vocabItems.length > 0 && (
                 <>
                   <View style={styles.chip}>
                     <Text style={styles.chipText}>
@@ -1187,6 +1295,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
               <Pressable
                 onPress={() => {
                   setVocabQuizHide((v) => !v)
+                  setVocabAudioQuiz(false)
                   setVocabRevealed({})
                 }}
                 style={[styles.chip, vocabQuizHide && styles.autoOnChip]}
@@ -1195,9 +1304,38 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                   {vocabQuizHide ? '🙈 遮挡自测 · 开' : '🙈 遮挡自测'}
                 </Text>
               </Pressable>
+              {deskVoiceNative.isSupported && (
+                <Pressable
+                  onPress={() => {
+                    setVocabAudioQuiz((v) => !v)
+                    setVocabQuizHide(false)
+                    setVocabRevealed({})
+                  }}
+                  style={[styles.chip, vocabAudioQuiz && styles.autoOnChip]}
+                >
+                  <Text style={[styles.chipText, vocabAudioQuiz && styles.autoOnText]}>
+                    {vocabAudioQuiz ? '🎧 听音辨义 · 开' : '🎧 听音辨义'}
+                  </Text>
+                </Pressable>
+              )}
             </View>
           </View>
           <View style={styles.chipRow}>
+            <Pressable
+              onPress={() => {
+                if (vocabSearchTimerRef.current) {
+                  clearTimeout(vocabSearchTimerRef.current)
+                  vocabSearchTimerRef.current = null
+                }
+                setVocabFilter('due')
+                void refreshVocab('due')
+              }}
+              style={[styles.chip, vocabFilter === 'due' && styles.autoOnChip]}
+            >
+              <Text style={[styles.chipText, vocabFilter === 'due' && styles.autoOnText]}>
+                今日到期 ({vocabDueCount})
+              </Text>
+            </Pressable>
             <Pressable
               onPress={() => {
                 if (vocabSearchTimerRef.current) {
@@ -1284,22 +1422,24 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
           ) : (
             <ScrollView style={{ maxHeight: 220 }} nestedScrollEnabled contentContainerStyle={{ gap: 6 }}>
               {vocabItems.map((v) => {
-                const hidden = vocabQuizHide && !vocabRevealed[v.id]
+                const hidden = (vocabQuizHide || vocabAudioQuiz) && !vocabRevealed[v.id]
+                const audioMasked = vocabAudioQuiz && !vocabRevealed[v.id]
+                const ivDays = Math.max(1, Math.round(v.interval_days || 1))
                 return (
                   <View key={v.id} style={styles.paraCard}>
                     <View style={styles.topRow}>
                       <Pressable
                         style={{ flex: 1 }}
                         onPress={() => {
-                          if (vocabQuizHide) {
+                          if (vocabQuizHide || vocabAudioQuiz) {
                             setVocabRevealed((p) => ({ ...p, [v.id]: !p[v.id] }))
                           }
                         }}
                       >
                         <Text style={styles.glossWord}>
-                          {v.word}
-                          {v.phonetic ? ` ${v.phonetic}` : ''}
-                          {v.seen_count > 1 ? ` · 遇${v.seen_count}次` : ''}
+                          {audioMasked
+                            ? '🎧 听音回忆拼写与释义（轻点揭晓）'
+                            : `${v.word}${v.phonetic ? ` ${v.phonetic}` : ''}${v.seen_count > 1 ? ` · 遇${v.seen_count}次` : ''}${!v.mastered ? ` · ${v.is_due ? '今日到期' : `${ivDays}天间隔`}` : ''}`}
                         </Text>
                         <Text style={styles.glossMean}>
                           {hidden ? '轻点显示释义（先回忆一下）' : v.meaning}
@@ -1317,8 +1457,24 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                             <Text style={styles.chipText}>🔊</Text>
                           </Pressable>
                         )}
+                        {!v.mastered && (
+                          <>
+                            <Pressable
+                              onPress={() => void handleReviewVocab(v, { review_result: 'again' })}
+                              style={styles.chip}
+                            >
+                              <Text style={styles.chipText}>😓 忘了</Text>
+                            </Pressable>
+                            <Pressable
+                              onPress={() => void handleReviewVocab(v, { review_result: 'good' })}
+                              style={styles.chip}
+                            >
+                              <Text style={styles.chipText}>⏩ 延后</Text>
+                            </Pressable>
+                          </>
+                        )}
                         <Pressable
-                          onPress={() => void handleToggleVocabMastered(v)}
+                          onPress={() => void handleReviewVocab(v, !v.mastered)}
                           style={[styles.chip, styles.autoOnChip]}
                         >
                           <Text style={[styles.chipText, styles.autoOnText]}>
@@ -1414,11 +1570,19 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
         </View>
       )}
 
-      {(loading || hdWaiting) && !result && !checkResult && (
+      {(loading || hdWaiting) && (
         <View style={styles.loadingRow}>
           <ActivityIndicator size="small" color="#daf1ce" />
           <Text style={styles.loadingText}>
-            {hdWaiting ? '正在请灯杆手机拍 1440px 高清页…' : 'Qwen 视觉分析中，约 2~3 秒…'}
+            {hdWaiting
+              ? '正在请灯杆手机拍 1440px 高清页…'
+              : loadingKind === 'check'
+                ? loadingDeep
+                  ? '✨ 正在比对步骤与生成错因反馈…'
+                  : '🔍 正在读题与识别手写答案…'
+                : loadingDeep
+                  ? '✨ 正在组织双语译文与重点词汇…'
+                  : '📖 正在读取英文段落与术语…'}
           </Text>
         </View>
       )}
@@ -1496,6 +1660,15 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                       <Text style={[styles.chipText, styles.autoOnText]}>🔍 立即高清核对</Text>
                     </Pressable>
                   )}
+                  {onAutoRotate && (
+                    <Pressable
+                      disabled={paused || loading}
+                      onPress={() => void onAutoRotate()}
+                      style={[styles.chip, styles.autoOnChip, (paused || loading) && { opacity: 0.45 }]}
+                    >
+                      <Text style={[styles.chipText, styles.autoOnText]}>🧭 自动摆正</Text>
+                    </Pressable>
+                  )}
                   {onRotate90 && (
                     <Pressable disabled={paused} onPress={onRotate90} style={styles.chip}>
                       <Text style={styles.chipText}>🔄 旋转 90°</Text>
@@ -1569,28 +1742,50 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                       <Text style={styles.chipText}>🔊 播报</Text>
                     </Pressable>
                   )}
+                  <Pressable
+                    disabled={askLoading}
+                    onPress={() =>
+                      void handleAsk(
+                        `针对${item.question_ref}（我的作答：${item.detected_answer || '未写'}），请一步步讲清错因与正确思路`
+                      )
+                    }
+                    style={[styles.chip, askLoading && { opacity: 0.45 }]}
+                  >
+                    <Text style={styles.chipText}>💬 追问这题</Text>
+                  </Pressable>
                   {(item.verdict === 'incorrect' || item.verdict === 'partial') && (
-                    <Pressable
-                      disabled={Boolean(savingMistakeMap[idx]) || Boolean(savedMistakes[idx])}
-                      onPress={() => void handleSaveMistake(idx)}
-                      style={[
-                        styles.chip,
-                        savedMistakes[idx] ? styles.autoOnChip : undefined,
-                      ]}
-                    >
-                      <Text
+                    savedMistakes[idx] && onOpenErrorBook ? (
+                      <Pressable
+                        onPress={onOpenErrorBook}
+                        style={[styles.chip, styles.autoOnChip]}
+                      >
+                        <Text style={[styles.chipText, styles.autoOnText]}>
+                          ✓ 已收错题本 #{savedMistakes[idx]} · 查看
+                        </Text>
+                      </Pressable>
+                    ) : (
+                      <Pressable
+                        disabled={Boolean(savingMistakeMap[idx]) || Boolean(savedMistakes[idx])}
+                        onPress={() => void handleSaveMistake(idx)}
                         style={[
-                          styles.chipText,
-                          savedMistakes[idx] ? styles.autoOnText : { color: '#fde68a' },
+                          styles.chip,
+                          savedMistakes[idx] ? styles.autoOnChip : undefined,
                         ]}
                       >
-                        {savedMistakes[idx]
-                          ? `✓ 已收错题本 #${savedMistakes[idx]}`
-                          : savingMistakeMap[idx]
-                            ? '保存中…'
-                            : '📌 收进错题本'}
-                      </Text>
-                    </Pressable>
+                        <Text
+                          style={[
+                            styles.chipText,
+                            savedMistakes[idx] ? styles.autoOnText : { color: '#fde68a' },
+                          ]}
+                        >
+                          {savedMistakes[idx]
+                            ? `✓ 已收错题本 #${savedMistakes[idx]}`
+                            : savingMistakeMap[idx]
+                              ? '保存中…'
+                              : '📌 收进错题本'}
+                        </Text>
+                      </Pressable>
+                    )
                   )}
                 </View>
                 {!!item.correct_explanation && expOpen && (
@@ -1673,6 +1868,15 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                       style={[styles.chip, styles.autoOnChip, (loading || hdWaiting || paused) && { opacity: 0.45 }]}
                     >
                       <Text style={[styles.chipText, styles.autoOnText]}>🔍 立即高清拍译</Text>
+                    </Pressable>
+                  )}
+                  {onAutoRotate && (
+                    <Pressable
+                      disabled={paused || loading}
+                      onPress={() => void onAutoRotate()}
+                      style={[styles.chip, styles.autoOnChip, (paused || loading) && { opacity: 0.45 }]}
+                    >
+                      <Text style={[styles.chipText, styles.autoOnText]}>🧭 自动摆正</Text>
                     </Pressable>
                   )}
                   {onRotate90 && (

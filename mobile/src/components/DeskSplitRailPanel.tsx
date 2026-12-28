@@ -21,6 +21,7 @@ import {
 } from '../lib/deskDeviceRole'
 import { isValidBbox } from '../lib/deskPacing'
 import DeskLiveCameraView from './DeskLiveCameraView'
+import { MobileTranslateCropRequest } from './DeskTranslatePanel'
 import MathText from './MathText'
 
 export type RailTabKey = 'clean' | 'draft' | 'preview' | 'extract'
@@ -62,6 +63,9 @@ type Props = {
     patch: Partial<DeskCameraSettings>,
     triggerPreview?: boolean
   ) => void
+  onOpenErrorBook?: () => void
+  userId?: string | number | null
+  externalPanelRequest?: MobileTranslateCropRequest | null
 }
 
 /**
@@ -95,6 +99,9 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
   onCaptureClean,
   onCaptureCleanCropped,
   onUpdateCameraSettings,
+  onOpenErrorBook,
+  userId = null,
+  externalPanelRequest = null,
 }: Props) {
   const exposure = normalizeDeskExposure(session.camera_settings?.exposure)
   const liveViewOn = Boolean(session.camera_settings?.live_view)
@@ -474,6 +481,9 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
             onCaptureCleanCropped={onCaptureCleanCropped}
             onRequestHdPreview={onCapturePreview}
             onOpenLightbox={onOpenLightbox}
+            onOpenErrorBook={onOpenErrorBook}
+            userId={userId}
+            externalPanelRequest={externalPanelRequest}
           />
         ) : null}
         {!liveViewOn && !session.paused && previewImgSource ? (

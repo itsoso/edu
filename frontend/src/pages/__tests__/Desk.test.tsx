@@ -2724,4 +2724,126 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       )
     })
   })
+
+  it('Build 62: Web 低电提示、AI 自动摆正、单题追问、错题直达、生词 SRS/听音辨义/CSV 导出与本地历史持久化', async () => {
+    window.localStorage.clear()
+    const sampleVocab = [
+      {
+        id: 811,
+        word: 'Entropy',
+        phonetic: '/ˈentrəpi/',
+        meaning: '熵',
+        note: '热力学',
+        context_en: '',
+        source_title: 'Thermo',
+        mode: 'paper' as const,
+        seen_count: 1,
+        mastered: false,
+        interval_days: 1,
+        next_review_date: '2026-12-29',
+        review_count: 0,
+        is_due: true,
+        created_at: '2026-12-29',
+        updated_at: '2026-12-29',
+      },
+    ]
+    vi.spyOn(api, 'listDeskVocab').mockResolvedValue({
+      due_count: 1,
+      active_count: 1,
+      mastered_count: 0,
+      items: sampleVocab,
+    })
+    const updateVocabSpy = vi.spyOn(api, 'updateDeskVocab').mockResolvedValue({
+      ok: true,
+      item: { ...sampleVocab[0], interval_days: 3, is_due: false },
+    })
+    const autoRotSpy = vi.spyOn(api, 'autoRotateDeskCamera').mockResolvedValue({
+      ok: true,
+      applied_delta: 90,
+      rotation: 90,
+      confidence: 'high',
+      reason: '文字朝左',
+    })
+    vi.spyOn(api, 'checkDeskWork').mockResolvedValue({
+      ok: true,
+      status: 'ok',
+      latency_ms: 610,
+      check: {
+        legible: true,
+        subject: '物理',
+        overall_summary: '第1题待改。',
+        items: [
+          {
+            question_ref: '第1题',
+            question_summary: '机械效率',
+            detected_answer: 'B',
+            verdict: 'incorrect',
+            feedback: '应选 C。',
+            hint: '注意有用功。',
+            correct_explanation: '公式解析。',
+          },
+        ],
+      },
+    })
+    const askSpy = vi.spyOn(api, 'askDeskTranslation').mockResolvedValue({
+      ok: true,
+      answer: '因为忽略了额外功。',
+      highlight_quote: '',
+    })
+    vi.spyOn(api, 'saveDeskCheckMistake').mockResolvedValue({
+      ok: true,
+      existed: false,
+      mistake_id: 621,
+      has_image: true,
+    })
+
+    const onUpdateSettings = vi.fn()
+    const onOpenErrorBook = vi.fn()
+    const { unmount } = render(
+      <DeskWebLiveView
+        sessionId="desk_b62"
+        cameraConnected
+        paused={false}
+        cameraSettings={{ zoom: 1, rotation: 0, dim_screen: false, exposure: 'standard', live_view: true }}
+        cameraTelemetry={{ battery_pct: 15, charging: false, thermal: 'nominal' }}
+        onToggleLiveView={vi.fn()}
+        onUpdateCameraSettings={onUpdateSettings}
+        onOpenErrorBook={onOpenErrorBook}
+      />
+    )
+
+    // 1. 低电提示 + 自动摆正
+    expect(screen.getByText('🪫 低电 15%·建议插电')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '🧭 自动摆正' }))
+    await waitFor(() => {
+      expect(autoRotSpy).toHaveBeenCalledWith('desk_b62', null)
+      expect(onUpdateSettings).toHaveBeenCalledWith({ rotation: 90 }, false)
+    })
+
+    // 2. 核对作答 -> 单题追问 + 错题直达 + 历史落盘 localStorage
+    fireEvent.click(screen.getByRole('button', { name: '✅ 核对作答' }))
+    expect(await screen.findByText('应选 C。')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '💬 追问这题' }))
+    await waitFor(() => {
+      expect(askSpy).toHaveBeenCalledWith('desk_b62', expect.stringContaining('第1题'), 'auto', expect.anything())
+      expect(screen.getByText('因为忽略了额外功。')).toBeInTheDocument()
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '📌 收进错题本' }))
+    const viewBtn = await screen.findByRole('button', { name: '✓ 已收错题本 #621 · 查看' })
+    fireEvent.click(viewBtn)
+    expect(onOpenErrorBook).toHaveBeenCalledTimes(1)
+    unmount()
+
+    // 3. 重新挂载面板：验证历史已从 localStorage 恢复 + 生词本 SRS/CSV 导出
+    render(<DeskWebTranslatePanel sessionId="desk_b62" cameraConnected initialVocabOpen />)
+    expect(await screen.findByText('🕘 本次记录：')).toBeInTheDocument()
+    expect(screen.getByText('今日到期 (1)')).toBeInTheDocument()
+    expect(screen.getByText('⬇️ 导出CSV')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '⏩ 延后' }))
+    await waitFor(() => {
+      expect(updateVocabSpy).toHaveBeenCalledWith(811, { review_result: 'good' })
+    })
+  })
 })

@@ -71,8 +71,6 @@ import {
   deskVoiceNative,
   DeskVoicePrefs,
   loadDeskVoicePrefs,
-  ParsedVoiceCommand,
-  parseVoiceCommand,
   saveDeskVoicePrefs,
   subscribeDeskVoicePrefs,
 } from '../lib/deskVoice'
@@ -91,7 +89,7 @@ import DeskPhoneThumbBar from '../components/DeskPhoneThumbBar'
 import DeskSheetMapModal from '../components/DeskSheetMapModal'
 import DeskSplitRailPanel from '../components/DeskSplitRailPanel'
 import DeskStartCard from '../components/DeskStartCard'
-import DeskTranslatePanel from '../components/DeskTranslatePanel'
+import DeskTranslatePanel, { MobileTranslateCropRequest } from '../components/DeskTranslatePanel'
 import DeskVerifyBanner from '../components/DeskVerifyBanner'
 import DeskYesterdayReviewCard from '../components/DeskYesterdayReviewCard'
 import ImageLightboxModal from '../components/ImageLightboxModal'
@@ -99,6 +97,23 @@ import MathText from '../components/MathText'
 
 type FocusBox = { x1: number; y1: number; x2: number; y2: number }
 type SubQuestionTag = '' | '第(1)问' | '第(2)问' | '第(3)问'
+type DeskRoutedVoiceCmd = {
+  matched: boolean
+  intent:
+    | 'check_work'
+    | 'translate'
+    | 'ask_followup'
+    | 'verify'
+    | 'hint'
+    | 'misread'
+    | 'capture_clean'
+    | 'park'
+    | 'finish'
+    | 'pause'
+    | 'none'
+  studentNote: string
+  question: string
+}
 
 function formatDuration(sec: number): string {
   const s = Math.max(0, Math.floor(sec))
@@ -263,7 +278,15 @@ export default function DeskScreen({ navigation, route }: any) {
   activeHintRef.current = activeHint
   const hintLoadingRef = useRef(false)
   hintLoadingRef.current = hintLoading
-  const handleVoiceCommandRef = useRef<(cmd: ParsedVoiceCommand) => void>(() => {})
+  const handleVoiceCommandRef = useRef<(cmd: DeskRoutedVoiceCmd) => void>(() => {})
+  const voiceRouteGenRef = useRef(0)
+  const voicePanelSeqRef = useRef(0)
+  const voicePanelCtxRef = useRef(false)
+  const [voicePanelReq, setVoicePanelReq] = useState<MobileTranslateCropRequest | null>(null)
+  useEffect(() => {
+    voicePanelCtxRef.current = false
+    setVoicePanelReq(null)
+  }, [session?.session_id])
   const confirmedSettingsRef = useRef<DeskCameraSettings | null>(null)
   const confirmedPausedRef = useRef<boolean>(false)
   const pacingPrefsRef = useRef({
@@ -437,13 +460,15 @@ export default function DeskScreen({ navigation, route }: any) {
   const startWakeListeningIfEligible = useCallback(async () => {
     if (!deskVoiceNative.isSupported || voiceStartingRef.current) return
     const cur = sessionRef.current
+    const canListenSession = Boolean(
+      cur &&
+        !cur.ended &&
+        !cur.paused &&
+        ((cur.problem && (cur.problem.max_hints ?? 2) > 0) || (!cur.problem && cur.camera_connected))
+    )
     if (
       !voicePrefsRef.current.wakeListeningEnabled ||
-      !cur ||
-      cur.ended ||
-      cur.paused ||
-      !cur.problem ||
-      (cur.problem.max_hints ?? 2) <= 0 ||
+      !canListenSession ||
       voiceSpeakingRef.current ||
       hintLoadingRef.current ||
       voiceListeningModeRef.current !== null ||
@@ -511,12 +536,35 @@ export default function DeskScreen({ navigation, route }: any) {
       } else if (ev.type === 'final') {
         if (deskVoiceNative.getDictationOwner() === 'translate_panel') return
         setVoicePartialText('')
-        const parsed = parseVoiceCommand(ev.text, ev.mode === 'wake')
-        if (parsed.matched) {
-          handleVoiceCommandRef.current(parsed)
-        } else if (ev.mode === 'oneshot') {
-          showToastNotice('没听清刚才那句，可以再轻点一次慢慢说', 2600)
-        }
+        const spokenText = String(ev.text || '').trim()
+        if (spokenText.length < 2) return
+        const routeGen = ++voiceRouteGenRef.current
+        const cur = sessionRef.current
+        void api
+          .routeDeskVoiceCommand({
+            transcript: spokenText,
+            has_problem: Boolean(cur?.problem),
+            has_context: Boolean(voicePanelCtxRef.current),
+            require_wake_word: ev.mode === 'wake',
+          })
+          .then((res) => {
+            if (routeGen !== voiceRouteGenRef.current) return
+            if (res?.ok && res.matched && res.intent !== 'none') {
+              handleVoiceCommandRef.current({
+                matched: true,
+                intent: res.intent,
+                studentNote: res.student_note || '',
+                question: res.question || '',
+              })
+            } else if (ev.mode === 'oneshot') {
+              showToastNotice('没听清刚才那句，可以再轻点一次慢慢说', 2600)
+            }
+          })
+          .catch(() => {
+            if (routeGen === voiceRouteGenRef.current && ev.mode === 'oneshot') {
+              showToastNotice('语音路由网络波动，请稍后再试', 2600)
+            }
+          })
       } else if (ev.type === 'listening_stop') {
         if (deskVoiceNative.getDictationOwner() === 'translate_panel') return
         setVoiceListeningMode(null)
@@ -555,15 +603,15 @@ export default function DeskScreen({ navigation, route }: any) {
     }
   }, [session?.paused, session?.ended])
 
-  // 免唤醒监听心流守卫：仅管理麦克风唤醒监听，不误杀翻译/作业核对语音播报
+  // 免唤醒监听心流守卫：仅管理麦克风唤醒监听（支持做题中 & 已连相机免开题伴读/核对），不误杀播报
   useEffect(() => {
     if (!deskVoiceNative.isSupported) return
     const canListen = Boolean(
       session &&
         !session.ended &&
         !session.paused &&
-        session.problem &&
-        (session.problem.max_hints ?? 2) > 0
+        ((session.problem && (session.problem.max_hints ?? 2) > 0) ||
+          (!session.problem && session.camera_connected))
     )
     if (!canListen) {
       if (voiceWakeResumeTimerRef.current) {
@@ -584,6 +632,7 @@ export default function DeskScreen({ navigation, route }: any) {
     session?.session_id,
     session?.ended,
     session?.paused,
+    session?.camera_connected,
     session?.problem?.problem_id,
     session?.problem?.max_hints,
     voicePrefs.wakeListeningEnabled,
@@ -2650,10 +2699,10 @@ export default function DeskScreen({ navigation, route }: any) {
     [rotateCleanBusy, showToastNotice]
   )
 
-  // 实时绑定最新语音命令回调，避免事件订阅闭包陈旧
-  handleVoiceCommandRef.current = (cmd: ParsedVoiceCommand) => {
+  // 实时绑定最新模型语音意图路由回调，避免事件订阅闭包陈旧（同时支持未开题伴读/核对与开题陪练）
+  handleVoiceCommandRef.current = (cmd: DeskRoutedVoiceCmd) => {
     const cur = sessionRef.current
-    if (!cur || cur.ended || !cur.problem) return
+    if (!cur || cur.ended) return
     if (cmd.intent === 'pause') {
       if (!cur.paused) {
         showToastNotice('🎙️ 收到：先暂停休息一下', 2400)
@@ -2662,6 +2711,49 @@ export default function DeskScreen({ navigation, route }: any) {
       return
     }
     if (cur.paused) return
+
+    const dispatchPanelVoice = (kind: 'check' | 'translate' | 'ask', note?: string) => {
+      voicePanelSeqRef.current += 1
+      voicePanelCtxRef.current = true
+      const req: MobileTranslateCropRequest = {
+        id: voicePanelSeqRef.current,
+        kind,
+        box: null,
+        note: note || undefined,
+      }
+      setVoicePanelReq(req)
+      if (!cur.camera_connected) {
+        setStandaloneTranslateOpen(true)
+      } else if (cur.problem) {
+        setRailTab('preview')
+      }
+    }
+
+    if (cmd.intent === 'check_work' || (cmd.intent === 'verify' && !cur.problem)) {
+      showToastNotice(
+        cmd.studentNote
+          ? `🎙️ 收到：“${cmd.studentNote}” · 正在核对作答…`
+          : '🎙️ 收到：正在核对当前画面作答…',
+        2600
+      )
+      dispatchPanelVoice('check', cmd.studentNote)
+      return
+    }
+    if (cmd.intent === 'translate') {
+      showToastNotice('🎙️ 收到：正在实时翻译当前画面…', 2400)
+      dispatchPanelVoice('translate')
+      return
+    }
+    if (cmd.intent === 'ask_followup') {
+      const q = cmd.question || cmd.studentNote
+      if (q) {
+        showToastNotice(`🎙️ 收到追问：“${q}”`, 2400)
+        dispatchPanelVoice('ask', q)
+        return
+      }
+    }
+
+    if (!cur.problem) return
     if (cmd.intent === 'misread') {
       if (activeHintRef.current?.action === 'ask_question') {
         void handleMisread()
@@ -2800,6 +2892,47 @@ export default function DeskScreen({ navigation, route }: any) {
               📖 实时翻译
             </Text>
           </Pressable>
+          {!problem && session && !session.ended && session.camera_connected && deskVoiceNative.isSupported && (
+            <>
+              <Pressable
+                onPress={() => void handleTapOneShotVoice()}
+                style={({ pressed }) => [
+                  styles.outlineChip,
+                  voiceListeningMode === 'oneshot' && {
+                    backgroundColor: '#daf1ce',
+                    borderColor: '#daf1ce',
+                  },
+                  pressed && styles.btnPressed,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.outlineChipText,
+                    voiceListeningMode === 'oneshot' && { color: '#11392e', fontWeight: '700' },
+                  ]}
+                >
+                  {voiceListeningMode === 'oneshot' ? '🎙️ 听写中…' : '🎙️ 轻声说'}
+                </Text>
+              </Pressable>
+              {(voiceCaps.onDeviceSupported || voicePrefs.wakeListeningEnabled) && (
+                <Pressable
+                  onPress={handleToggleWakeListening}
+                  style={({ pressed }) => [
+                    styles.outlineChip,
+                    voicePrefs.wakeListeningEnabled && {
+                      backgroundColor: '#1a4a3c',
+                      borderColor: '#6ee7b7',
+                    },
+                    pressed && styles.btnPressed,
+                  ]}
+                >
+                  <Text style={styles.outlineChipText}>
+                    {voicePrefs.wakeListeningEnabled ? '👂 免唤醒·开' : '👂 免唤醒'}
+                  </Text>
+                </Pressable>
+              )}
+            </>
+          )}
           {!problem && (
             <Pressable
               onPress={() => {
@@ -2909,6 +3042,9 @@ export default function DeskScreen({ navigation, route }: any) {
             lanPreviewUrl={session?.camera_telemetry?.lan_preview_url}
             previewRevision={session?.preview_revision ?? 0}
             initialVocabOpen={standaloneInitialVocab}
+            userId={user?.id}
+            onOpenErrorBook={() => navigation.navigate('Mistakes')}
+            pendingCropRequest={!session?.camera_connected ? voicePanelReq : null}
             onRequestHdPreview={
               session && !session.ended && session.camera_connected
                 ? handleCapturePreviewFromPanel
@@ -2941,6 +3077,9 @@ export default function DeskScreen({ navigation, route }: any) {
                 onScanSheet={handleScanSheetVoid}
                 onRequestHdPreview={handleCapturePreviewFromPanel}
                 onOpenLightbox={openLightboxSource}
+                userId={user?.id}
+                onOpenErrorBook={() => navigation.navigate('Mistakes')}
+                externalPanelRequest={voicePanelReq}
               />
             )}
             {lastFinishSummary && (
@@ -3218,6 +3357,9 @@ export default function DeskScreen({ navigation, route }: any) {
                   onCaptureDraft={triggerCaptureDraftFromStrip}
                   onRequestHdPreview={handleCapturePreviewFromPanel}
                   onOpenLightbox={openLightboxSource}
+                  userId={user?.id}
+                  onOpenErrorBook={() => navigation.navigate('Mistakes')}
+                  externalPanelRequest={voicePanelReq}
                 />
               )}
 
@@ -4074,6 +4216,9 @@ export default function DeskScreen({ navigation, route }: any) {
                 session={session}
                 authToken={authToken}
                 railTab={railTab}
+                userId={user?.id}
+                onOpenErrorBook={() => navigation.navigate('Mistakes')}
+                externalPanelRequest={voicePanelReq}
                 cleanImgSource={cleanImgSource}
                 draftImgSource={draftImgSource}
                 previewImgSource={previewImgSource}

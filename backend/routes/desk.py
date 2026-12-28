@@ -12,8 +12,10 @@
 from __future__ import annotations
 
 import base64
+import csv
 import datetime as dt
 import hashlib
+import io
 import json
 import logging
 import secrets
@@ -1317,9 +1319,35 @@ def _insert_check_work_mistake(
         steps_parts.append(f"**解析**：{explanation}")
     solution_steps = "\n\n".join(steps_parts)[:4000]
 
-    saved_image_path = _save_mistake_clean_image(frame_bytes) if (include_image and frame_bytes) else None
     today_str = dt.date.today().isoformat()
+    exam_name = f"桌面实时核对 · {today_str}"
+    clean_q_text = question_text[:4000]
     with db() as conn:
+        existing = conn.execute(
+            """SELECT id, image_path FROM mistakes
+               WHERE owner_user_id = ? AND subject = ? AND exam_name = ? AND question_text = ?
+               ORDER BY id DESC LIMIT 1""",
+            (owner_user_id, subject, exam_name, clean_q_text),
+        ).fetchone()
+        if existing:
+            ex_id = int(existing["id"])
+            ex_img = str(existing["image_path"] or "")
+            if not ex_img and include_image and frame_bytes:
+                saved_image_path = _save_mistake_clean_image(frame_bytes)
+                if saved_image_path:
+                    conn.execute(
+                        "UPDATE mistakes SET image_path = ? WHERE id = ? AND owner_user_id = ?",
+                        (saved_image_path, ex_id, owner_user_id),
+                    )
+                    ex_img = saved_image_path
+            return {
+                "ok": True,
+                "existed": True,
+                "mistake_id": ex_id,
+                "has_image": bool(ex_img),
+            }, None
+
+        saved_image_path = _save_mistake_clean_image(frame_bytes) if (include_image and frame_bytes) else None
         cur = conn.execute(
             """INSERT INTO mistakes
                (owner_user_id, subject, exam_name, question_text, wrong_answer,
@@ -1328,8 +1356,8 @@ def _insert_check_work_mistake(
             (
                 owner_user_id,
                 subject,
-                f"桌面实时核对 · {today_str}",
-                question_text[:4000],
+                exam_name,
+                clean_q_text,
                 wrong_answer[:1000],
                 explanation[:500] if explanation else "",
                 reason[:500],
@@ -1339,13 +1367,13 @@ def _insert_check_work_mistake(
             ),
         )
         mistake_id = int(cur.lastrowid)
-    return {"ok": True, "mistake_id": mistake_id, "has_image": bool(saved_image_path)}, None
+    return {"ok": True, "existed": False, "mistake_id": mistake_id, "has_image": bool(saved_image_path)}, None
 
 
 @bp.post("/api/desk/sessions/<session_id>/check-work/save-mistake")
 @student_only
 def save_desk_check_mistake(session_id: str):
-    """一键将实时作业核对发现的错题收入错题本（自动附带刚核对的题目/裁切照片，进入复习闭环）."""
+    """一键将实时作业核对发现的错题收入错题本（自动附带刚核对的题目/裁切照片，当天同题自动去重）."""
     s = desk_store.get_session_for_student(session_id, g.owner_id)
     if not s or s.ended:
         return jsonify({"error": "session_not_found"}), 404
@@ -1357,22 +1385,39 @@ def save_desk_check_mistake(session_id: str):
     result, err = _insert_check_work_mistake(g.owner_id, payload, frame_bytes)
     if err:
         return jsonify({"error": err}), 400
-    return jsonify(result), 201
+    return jsonify(result), (200 if result.get("existed") else 201)
 
 
 @bp.post("/api/desk/check-work/save-mistake")
 @login_required
 def save_desk_check_mistake_standalone():
-    """免会话实时作业核对一键收入错题本（可选附带单机拍照/粘贴的题目图片，进入完整图文错题本闭环）."""
+    """免会话实时作业核对一键收入错题本（可选附带单机拍照/粘贴的题目图片，当天同题自动去重）."""
     payload = json_body() if request.is_json else dict(request.form)
     frame_bytes = _read_uploaded_image_bytes(max_bytes=MAX_FRAME_BYTES)
     result, err = _insert_check_work_mistake(g.owner_id, payload, frame_bytes)
     if err:
         return jsonify({"error": err}), 400
-    return jsonify(result), 201
+    return jsonify(result), (200 if result.get("existed") else 201)
 
 
-def _serialize_vocab_row(row) -> dict[str, Any]:
+def _safe_csv_cell(val: Any) -> str:
+    s = str(val if val is not None else "")
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
+
+
+def _serialize_vocab_row(row, today_iso: str | None = None) -> dict[str, Any]:
+    today = today_iso or dt.date.today().isoformat()
+    mastered = bool(row["mastered"])
+    raw_iv = row["interval_days"] if "interval_days" in row.keys() else 1.0
+    try:
+        interval_days = float(raw_iv if raw_iv is not None else 1.0)
+    except (TypeError, ValueError):
+        interval_days = 1.0
+    next_rev = str((row["next_review_date"] if "next_review_date" in row.keys() else "") or "")
+    review_cnt = int((row["review_count"] if "review_count" in row.keys() else 0) or 0)
+    is_due = (not mastered) and (not next_rev or next_rev <= today)
     return {
         "id": int(row["id"]),
         "word": str(row["word"] or ""),
@@ -1383,7 +1428,11 @@ def _serialize_vocab_row(row) -> dict[str, Any]:
         "source_title": str(row["source_title"] or ""),
         "mode": str(row["mode"] or "auto"),
         "seen_count": int(row["seen_count"] or 1),
-        "mastered": bool(row["mastered"]),
+        "mastered": mastered,
+        "interval_days": interval_days,
+        "next_review_date": next_rev,
+        "review_count": review_cnt,
+        "is_due": is_due,
         "created_at": str(row["created_at"] or ""),
         "updated_at": str(row["updated_at"] or ""),
     }
@@ -1392,9 +1441,9 @@ def _serialize_vocab_row(row) -> dict[str, Any]:
 @bp.get("/api/desk/vocab")
 @login_required
 def list_desk_vocab():
-    """获取当前用户的桌面伴读生词本/学术术语本（支持 active/mastered/all 筛选、关键词检索与计数）."""
+    """获取当前用户的桌面伴读生词本/学术术语本（支持 due/active/mastered/all 筛选、关键词检索与 SRS 到期计数）."""
     status = str(request.args.get("status") or "active").strip().lower()
-    if status not in ("active", "mastered", "all"):
+    if status not in ("due", "active", "mastered", "all"):
         status = "active"
     q_raw = str(request.args.get("q") or "").strip()[:80]
     try:
@@ -1402,9 +1451,13 @@ def list_desk_vocab():
     except (TypeError, ValueError):
         limit = 60
 
+    today_iso = dt.date.today().isoformat()
     where_clauses = ["owner_user_id = ?"]
     params: list[Any] = [g.owner_id]
-    if status == "active":
+    if status == "due":
+        where_clauses.append("mastered = 0 AND (next_review_date IS NULL OR next_review_date = '' OR next_review_date <= ?)")
+        params.append(today_iso)
+    elif status == "active":
         where_clauses.append("mastered = 0")
     elif status == "mastered":
         where_clauses.append("mastered = 1")
@@ -1420,6 +1473,8 @@ def list_desk_vocab():
     order_sql = (
         "mastered ASC, updated_at DESC, id DESC"
         if status == "all"
+        else "COALESCE(NULLIF(next_review_date, ''), '0000-01-01') ASC, updated_at DESC, id DESC"
+        if status == "due"
         else "updated_at DESC, id DESC"
     )
     where_sql = " AND ".join(where_clauses)
@@ -1429,10 +1484,11 @@ def list_desk_vocab():
         counts = conn.execute(
             """SELECT
                  SUM(CASE WHEN mastered = 0 THEN 1 ELSE 0 END) AS active_count,
-                 SUM(CASE WHEN mastered = 1 THEN 1 ELSE 0 END) AS mastered_count
+                 SUM(CASE WHEN mastered = 1 THEN 1 ELSE 0 END) AS mastered_count,
+                 SUM(CASE WHEN mastered = 0 AND (next_review_date IS NULL OR next_review_date = '' OR next_review_date <= ?) THEN 1 ELSE 0 END) AS due_count
                FROM desk_vocab
                WHERE owner_user_id = ?""",
-            (g.owner_id,),
+            (today_iso, g.owner_id),
         ).fetchone()
         rows = conn.execute(
             f"""SELECT * FROM desk_vocab
@@ -1443,17 +1499,74 @@ def list_desk_vocab():
 
     return jsonify(
         {
+            "due_count": int((counts["due_count"] if counts else 0) or 0),
             "active_count": int((counts["active_count"] if counts else 0) or 0),
             "mastered_count": int((counts["mastered_count"] if counts else 0) or 0),
-            "items": [_serialize_vocab_row(r) for r in rows],
+            "items": [_serialize_vocab_row(r, today_iso) for r in rows],
         }
     )
+
+
+@bp.get("/api/desk/vocab/export")
+@login_required
+def export_desk_vocab_csv():
+    """导出个人伴读生词本为 UTF-8 BOM CSV（兼容 Excel 与 Anki 一键导入）."""
+    status = str(request.args.get("status") or "all").strip().lower()
+    if status not in ("due", "active", "mastered", "all"):
+        status = "all"
+    today_iso = dt.date.today().isoformat()
+    where_clauses = ["owner_user_id = ?"]
+    params: list[Any] = [g.owner_id]
+    if status == "due":
+        where_clauses.append("mastered = 0 AND (next_review_date IS NULL OR next_review_date = '' OR next_review_date <= ?)")
+        params.append(today_iso)
+    elif status == "active":
+        where_clauses.append("mastered = 0")
+    elif status == "mastered":
+        where_clauses.append("mastered = 1")
+    where_sql = " AND ".join(where_clauses)
+
+    with db() as conn:
+        rows = conn.execute(
+            f"""SELECT * FROM desk_vocab
+                WHERE {where_sql}
+                ORDER BY mastered ASC, updated_at DESC, id DESC LIMIT 1000""",
+            tuple(params),
+        ).fetchall()
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        ["word", "phonetic", "meaning", "note", "context_en", "source_title", "interval_days", "next_review_date", "mastered"]
+    )
+    for r in rows:
+        item = _serialize_vocab_row(r, today_iso)
+        writer.writerow(
+            [
+                _safe_csv_cell(item["word"]),
+                _safe_csv_cell(item["phonetic"]),
+                _safe_csv_cell(item["meaning"]),
+                _safe_csv_cell(item["note"]),
+                _safe_csv_cell(item["context_en"]),
+                _safe_csv_cell(item["source_title"]),
+                int(round(item["interval_days"])),
+                item["next_review_date"] or today_iso,
+                "1" if item["mastered"] else "0",
+            ]
+        )
+
+    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    resp = Response(csv_bytes, mimetype="text/csv; charset=utf-8")
+    resp.headers["Content-Disposition"] = f'attachment; filename="desk-vocab-{today_iso}.csv"'
+    resp.headers["Cache-Control"] = "no-store, max-age=0"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
 
 
 @bp.post("/api/desk/vocab")
 @login_required
 def save_desk_vocab():
-    """一键收藏生词或论文专业术语（按词形去重，再次遇到自动累加 seen_count 并恢复待复习）."""
+    """一键收藏生词或论文专业术语（按词形去重，再次遇到自动累加 seen_count 并恢复今日待复习）."""
     payload = json_body()
     word = str(payload.get("word") or "").strip()[:80]
     meaning = str(payload.get("meaning") or "").strip()[:160]
@@ -1467,12 +1580,13 @@ def save_desk_vocab():
     mode = str(payload.get("mode") or "auto").strip().lower()
     if mode not in ("auto", "paper", "exam"):
         mode = "auto"
+    today_iso = dt.date.today().isoformat()
 
     with db() as conn:
         conn.execute(
             """INSERT INTO desk_vocab
-               (owner_user_id, word, word_key, phonetic, meaning, note, context_en, source_title, mode)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               (owner_user_id, word, word_key, phonetic, meaning, note, context_en, source_title, mode, interval_days, next_review_date)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, ?)
                ON CONFLICT(owner_user_id, word_key) DO UPDATE SET
                    word = excluded.word,
                    phonetic = CASE WHEN excluded.phonetic != '' THEN excluded.phonetic ELSE desk_vocab.phonetic END,
@@ -1483,41 +1597,92 @@ def save_desk_vocab():
                    mode = excluded.mode,
                    seen_count = desk_vocab.seen_count + 1,
                    mastered = 0,
+                   interval_days = 1.0,
+                   next_review_date = excluded.next_review_date,
                    updated_at = CURRENT_TIMESTAMP""",
-            (g.owner_id, word, word_key, phonetic, meaning, note, context_en, source_title, mode),
+            (g.owner_id, word, word_key, phonetic, meaning, note, context_en, source_title, mode, today_iso),
         )
         row = conn.execute(
             "SELECT * FROM desk_vocab WHERE owner_user_id = ? AND word_key = ?",
             (g.owner_id, word_key),
         ).fetchone()
     existed = int(row["seen_count"]) > 1
-    return jsonify({"ok": True, "existed": existed, "item": _serialize_vocab_row(row)}), (200 if existed else 201)
+    return jsonify({"ok": True, "existed": existed, "item": _serialize_vocab_row(row, today_iso)}), (200 if existed else 201)
 
 
 @bp.patch("/api/desk/vocab/<int:vocab_id>")
 @login_required
 def update_desk_vocab(vocab_id: int):
-    """切换生词本条目的已掌握/待复习状态."""
+    """更新生词本状态：支持间隔复习打卡 review_result (good/again/mastered) 与兼容 mastered 布尔切换."""
     payload = json_body()
-    raw_m = payload.get("mastered", True)
-    if isinstance(raw_m, str):
-        mastered = 1 if raw_m.strip().lower() in ("1", "true", "yes") else 0
-    else:
-        mastered = 1 if bool(raw_m) else 0
+    review_result = str(payload.get("review_result") or "").strip().lower()
+    today = dt.date.today()
+    today_iso = today.isoformat()
+
     with db() as conn:
-        cur = conn.execute(
-            """UPDATE desk_vocab
-               SET mastered = ?, updated_at = CURRENT_TIMESTAMP
-               WHERE id = ? AND owner_user_id = ?""",
-            (mastered, vocab_id, g.owner_id),
-        )
-        if cur.rowcount == 0:
+        existing = conn.execute(
+            "SELECT * FROM desk_vocab WHERE id = ? AND owner_user_id = ?",
+            (vocab_id, g.owner_id),
+        ).fetchone()
+        if not existing:
             return jsonify({"error": "vocab_not_found"}), 404
+
+        if review_result in ("good", "again", "mastered"):
+            cur_iv = float((existing["interval_days"] if "interval_days" in existing.keys() else 1.0) or 1.0)
+            if review_result == "again":
+                new_mastered = 0
+                new_iv = 1.0
+                new_next = today_iso
+            elif review_result == "mastered":
+                new_mastered = 1
+                new_iv = 15.0
+                new_next = (today + dt.timedelta(days=15)).isoformat()
+            else:
+                if cur_iv < 2.0:
+                    new_iv = 3.0
+                    new_mastered = 0
+                elif cur_iv < 5.0:
+                    new_iv = 7.0
+                    new_mastered = 0
+                elif cur_iv < 11.0:
+                    new_iv = 15.0
+                    new_mastered = 0
+                else:
+                    new_iv = 30.0
+                    new_mastered = 1
+                new_next = (today + dt.timedelta(days=int(round(new_iv)))).isoformat()
+            conn.execute(
+                """UPDATE desk_vocab
+                   SET mastered = ?,
+                       interval_days = ?,
+                       next_review_date = ?,
+                       review_count = COALESCE(review_count, 0) + 1,
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND owner_user_id = ?""",
+                (new_mastered, new_iv, new_next, vocab_id, g.owner_id),
+            )
+        else:
+            raw_m = payload.get("mastered", True)
+            if isinstance(raw_m, str):
+                mastered = 1 if raw_m.strip().lower() in ("1", "true", "yes", "on") else 0
+            else:
+                mastered = 1 if bool(raw_m) else 0
+            new_iv = 15.0 if mastered else 1.0
+            new_next = (today + dt.timedelta(days=15)).isoformat() if mastered else today_iso
+            conn.execute(
+                """UPDATE desk_vocab
+                   SET mastered = ?,
+                       interval_days = ?,
+                       next_review_date = ?,
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ? AND owner_user_id = ?""",
+                (mastered, new_iv, new_next, vocab_id, g.owner_id),
+            )
         row = conn.execute(
             "SELECT * FROM desk_vocab WHERE id = ? AND owner_user_id = ?",
             (vocab_id, g.owner_id),
         ).fetchone()
-    return jsonify({"ok": True, "item": _serialize_vocab_row(row)})
+    return jsonify({"ok": True, "item": _serialize_vocab_row(row, today_iso)})
 
 
 @bp.delete("/api/desk/vocab/<int:vocab_id>")
@@ -1532,6 +1697,92 @@ def delete_desk_vocab(vocab_id: int):
         if cur.rowcount == 0:
             return jsonify({"error": "vocab_not_found"}), 404
     return jsonify({"ok": True, "id": vocab_id})
+
+
+@bp.post("/api/desk/voice-route")
+@login_required
+def route_desk_voice_command():
+    """受控轻量模型结构化语音意图路由（禁止正则推断意图，支持未开题态直接口述核对/翻译/追问）."""
+    vision = get_desk_vision()
+    if not vision.configured():
+        return jsonify({"error": "desk_vision_not_configured"}), 503
+    payload = json_body()
+    transcript = str(payload.get("transcript") or "").strip()[:240]
+    if len(transcript) < 2:
+        return jsonify({"ok": True, "matched": False, "intent": "none", "student_note": "", "question": ""})
+    has_problem = bool(payload.get("has_problem", False))
+    has_context = bool(payload.get("has_context", False))
+    require_wake_word = bool(payload.get("require_wake_word", False))
+    started = time.monotonic()
+    try:
+        routed = vision.route_voice_command(
+            transcript,
+            has_problem=has_problem,
+            has_context=has_context,
+            require_wake_word=require_wake_word,
+        )
+    except LLMError as e:
+        return jsonify({"error": str(e) or "voice_route_failed"}), 502
+    return jsonify(
+        {
+            "ok": True,
+            **routed,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+        }
+    )
+
+
+@bp.post("/api/desk/sessions/<session_id>/auto-rotate")
+@student_only
+def auto_rotate_desk_camera(session_id: str):
+    """AI 一键自动摆正支架画面：视觉检测纸面文字朝向并自动顺时针纠偏 0/90/180/270°."""
+    s = desk_store.get_session_for_student(session_id, g.owner_id)
+    if not s or s.ended:
+        return jsonify({"error": "session_not_found"}), 404
+    if s.paused:
+        return jsonify({"error": "session_paused"}), 409
+
+    vision = get_desk_vision()
+    if not vision.configured():
+        return jsonify({"error": "desk_vision_not_configured"}), 503
+
+    raw = _read_uploaded_image_bytes(max_bytes=MAX_FRAME_BYTES)
+    if raw is None:
+        _rev, live_raw, _live_on = desk_store.get_live_frame_with_revision(session_id, g.owner_id)
+        raw = (
+            live_raw
+            or desk_store.get_preview_frame_bytes(session_id, g.owner_id)
+            or desk_store.get_clean_frame_bytes(session_id, g.owner_id)
+        )
+    if not raw:
+        return jsonify({"error": "no_frame_available"}), 404
+
+    started = time.monotonic()
+    try:
+        ori = vision.detect_frame_orientation(raw)
+    except LLMError as e:
+        return jsonify({"error": str(e) or "auto_rotate_failed"}), 502
+
+    fix = int(ori.get("clockwise_fix_deg", 0) or 0) % 360
+    cur_rot = int((s.camera_settings or {}).get("rotation", 0) or 0) % 360
+    next_rot = (cur_rot + fix) % 360 if fix in (90, 180, 270) else cur_rot
+    updated = s
+    if fix in (90, 180, 270):
+        u = desk_store.update_camera_settings(session_id, g.owner_id, rotation=next_rot)
+        if u:
+            updated = u
+            _save_camera_prefs(g.owner_id, u.camera_settings)
+    return jsonify(
+        {
+            "ok": True,
+            "applied_delta": fix,
+            "rotation": next_rot,
+            "confidence": ori.get("confidence", "medium"),
+            "reason": ori.get("reason", ""),
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "state": updated.public_state(),
+        }
+    )
 
 
 @bp.post("/api/desk/check-work")

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import {
   api,
   DeskCameraExposure,
@@ -102,6 +102,7 @@ function fileToBase64(file: File): Promise<string> {
 
 export default function Desk() {
   const { user } = useAuth()
+  const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const consumedRedoQueryRef = useRef<string | null>(null)
   const [config, setConfig] = useState<DeskConfig | null>(null)
@@ -1641,6 +1642,8 @@ export default function Desk() {
             paused={Boolean(session?.paused)}
             previewRevision={session?.preview_revision ?? 0}
             initialVocabOpen={standaloneInitialVocab}
+            userId={user?.id}
+            onOpenErrorBook={() => navigate('/mistakes')}
             onRequestHdPreview={
               session && !session.ended && session.camera_connected
                 ? () => handleRemoteCameraCapture('capture_preview')
@@ -1686,9 +1689,12 @@ export default function Desk() {
                 cameraConnected={session.camera_connected}
                 paused={session.paused}
                 cameraSettings={session.camera_settings}
+                cameraTelemetry={session.camera_telemetry}
                 lanPreviewUrl={session.camera_telemetry?.lan_preview_url}
                 previewRevision={session.preview_revision ?? 0}
                 remoteShutterBusy={remoteShutterBusy}
+                userId={user?.id}
+                onOpenErrorBook={() => navigate('/mistakes')}
                 onToggleLiveView={(enabled) =>
                   void handleUpdateCameraSettings({ live_view: enabled }, false)
                 }
@@ -2249,9 +2255,12 @@ export default function Desk() {
                   cameraConnected={session.camera_connected}
                   paused={session.paused}
                   cameraSettings={session.camera_settings}
+                  cameraTelemetry={session.camera_telemetry}
                   lanPreviewUrl={session.camera_telemetry?.lan_preview_url}
                   previewRevision={session.preview_revision ?? 0}
                   remoteShutterBusy={remoteShutterBusy}
+                  userId={user?.id}
+                  onOpenErrorBook={() => navigate('/mistakes')}
                   onToggleLiveView={(enabled) =>
                     void handleUpdateCameraSettings({ live_view: enabled }, false)
                   }

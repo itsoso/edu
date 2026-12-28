@@ -1165,4 +1165,150 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
     expect(listVocabSpy).toHaveBeenCalledWith('active', 60, 'mom')
     act(() => tree.unmount())
   })
+
+  it('Build 62: 移动端自动摆正、语音外部请求派发、单题追问、错题直达与生词 SRS/听音辨义', async () => {
+    const DeskTranslatePanel = require('../src/components/DeskTranslatePanel').default
+    const sampleVocab = [
+      {
+        id: 901,
+        word: 'Entropy',
+        phonetic: '/ˈentrəpi/',
+        meaning: '熵',
+        note: '热力学',
+        context_en: '',
+        source_title: 'Thermo',
+        mode: 'paper' as const,
+        seen_count: 1,
+        mastered: false,
+        interval_days: 1,
+        next_review_date: '2026-12-29',
+        review_count: 0,
+        is_due: true,
+        created_at: '2026-12-29',
+        updated_at: '2026-12-29',
+      },
+    ]
+    jest.spyOn(api, 'listDeskVocab').mockResolvedValue({
+      due_count: 1,
+      active_count: 1,
+      mastered_count: 0,
+      items: sampleVocab,
+    })
+    const updateVocabSpy = jest.spyOn(api, 'updateDeskVocab').mockResolvedValue({
+      ok: true,
+      item: { ...sampleVocab[0], interval_days: 3, is_due: false },
+    })
+    const autoRotSpy = jest.spyOn(api, 'autoRotateDeskCamera').mockResolvedValue({
+      ok: true,
+      applied_delta: 90,
+      rotation: 90,
+      confidence: 'high',
+      reason: '文字朝左',
+    })
+    const checkSpy = jest.spyOn(api, 'checkDeskWork').mockResolvedValue({
+      ok: true,
+      status: 'ok',
+      latency_ms: 520,
+      check: {
+        legible: true,
+        subject: '物理',
+        overall_summary: '第1题有误。',
+        items: [
+          {
+            question_ref: '第1题',
+            question_summary: '滑轮机械效率',
+            detected_answer: 'B',
+            verdict: 'incorrect',
+            feedback: '应选 C。',
+            hint: '查有用功。',
+            correct_explanation: '公式推导。',
+          },
+        ],
+      },
+    })
+    const askSpy = jest.spyOn(api, 'askDeskTranslation').mockResolvedValue({
+      ok: true,
+      answer: '因为动滑轮自重产生额外功。',
+      highlight_quote: '',
+    })
+    const saveMistakeSpy = jest.spyOn(api, 'saveDeskCheckMistake').mockResolvedValue({
+      ok: true,
+      existed: false,
+      mistake_id: 721,
+      has_image: true,
+    })
+
+    const onUpdateSettings = jest.fn()
+    const onOpenErrorBook = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    await act(async () => {
+      tree = renderer.create(
+        <DeskLiveCameraView
+          sessionId="sid_b62"
+          authToken="tok"
+          cameraConnected
+          paused={false}
+          cameraSettings={{ zoom: 1, rotation: 0, dim_screen: false, exposure: 'standard', live_view: true }}
+          onToggleLiveView={jest.fn()}
+          onUpdateCameraSettings={onUpdateSettings}
+          onOpenErrorBook={onOpenErrorBook}
+          externalPanelRequest={{ id: 1, kind: 'check', box: null, note: '第一题我选B' }}
+        />
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // 1. 外部语音请求自动展开面板并携带口述作答核对
+    expect(checkSpy).toHaveBeenCalledWith(
+      'sid_b62',
+      expect.objectContaining({ studentNote: '第一题我选B' })
+    )
+
+    // 2. 点击「🧭 自动摆正」触发 AI 旋转纠偏
+    await act(async () => {
+      findPressableWithText(tree.root, '🧭 自动摆正').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(autoRotSpy).toHaveBeenCalledWith('sid_b62', null)
+    expect(onUpdateSettings).toHaveBeenCalledWith({ rotation: 90 }, false)
+
+    // 3. 单题「💬 追问这题」与错题本保存后直达跳转
+    await act(async () => {
+      findPressableWithText(tree.root, '💬 追问这题').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(askSpy).toHaveBeenCalledWith('sid_b62', expect.stringContaining('第1题'), 'auto', expect.anything())
+
+    await act(async () => {
+      findPressableWithText(tree.root, '📌 收进错题本').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(saveMistakeSpy).toHaveBeenCalledTimes(1)
+    act(() => {
+      findPressableWithText(tree.root, '✓ 已收错题本 #721 · 查看').props.onPress()
+    })
+    expect(onOpenErrorBook).toHaveBeenCalledTimes(1)
+    act(() => tree.unmount())
+
+    // 4. 生词本 SRS 延后与听音辨义模式
+    await act(async () => {
+      tree = renderer.create(
+        <DeskTranslatePanel sessionId={null} cameraConnected={false} initialVocabOpen />
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(extractText(tree.root)).toContain('今日到期 (1)')
+    await act(async () => {
+      findPressableWithText(tree.root, '⏩ 延后').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(updateVocabSpy).toHaveBeenCalledWith(901, { review_result: 'good' })
+    act(() => tree.unmount())
+  })
 })

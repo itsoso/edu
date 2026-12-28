@@ -33,6 +33,9 @@ type Props = {
   captureFrameBlob?: () => Promise<Blob | null>
   onRequestHdPreview?: () => Promise<void> | void
   onRotate90?: () => void
+  onAutoRotate?: () => Promise<void> | void
+  onOpenErrorBook?: () => void
+  userId?: string | number | null
   initialVocabOpen?: boolean
   pendingCropRequest?: TranslateCropRequest | null
   onClose?: () => void
@@ -66,6 +69,33 @@ type PanelHistoryItem = {
   standaloneImage?: Blob | null
 }
 
+const HISTORY_STORAGE_PREFIX = 'edu.desk.translateHistory.v1:'
+
+function loadPersistedHistory(scopeKey: string | null): PanelHistoryItem[] {
+  if (!scopeKey) return []
+  try {
+    const raw = window.localStorage.getItem(`${HISTORY_STORAGE_PREFIX}${scopeKey}`)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed
+      .filter((it) => it && typeof it.id === 'number' && (it.kind === 'translate' || it.kind === 'check'))
+      .slice(0, 12)
+  } catch {
+    return []
+  }
+}
+
+function savePersistedHistory(scopeKey: string | null, items: PanelHistoryItem[]) {
+  if (!scopeKey) return
+  try {
+    const compact = items.slice(0, 12).map(({ standaloneImage: _omit, ...rest }) => rest)
+    window.localStorage.setItem(`${HISTORY_STORAGE_PREFIX}${scopeKey}`, JSON.stringify(compact))
+  } catch {
+    /* ignore quota/private mode errors */
+  }
+}
+
 /**
  * 桌面实时翻译 & 论文/英语伴读面板：
  * - 支持一键译当前实时画面、点图局部裁段精译、高清拍译（1440px 小字论文）、翻页自动译（2ms 指纹去重、不动零消耗）；
@@ -80,6 +110,9 @@ export default function DeskWebTranslatePanel({
   captureFrameBlob,
   onRequestHdPreview,
   onRotate90,
+  onAutoRotate,
+  onOpenErrorBook,
+  userId = null,
   initialVocabOpen = false,
   pendingCropRequest = null,
   onClose,
@@ -113,24 +146,34 @@ export default function DeskWebTranslatePanel({
   const [vocabOpen, setVocabOpen] = useState(Boolean(initialVocabOpen))
   const [batchSavingMistakes, setBatchSavingMistakes] = useState(false)
   const [batchSavingVocab, setBatchSavingVocab] = useState(false)
-  const [vocabFilter, setVocabFilter] = useState<'active' | 'mastered'>('active')
+  const [vocabFilter, setVocabFilter] = useState<'due' | 'active' | 'mastered'>('active')
   const [vocabItems, setVocabItems] = useState<DeskVocabItem[]>([])
+  const [vocabDueCount, setVocabDueCount] = useState(0)
   const [vocabActiveCount, setVocabActiveCount] = useState(0)
   const [vocabMasteredCount, setVocabMasteredCount] = useState(0)
   const [vocabLoading, setVocabLoading] = useState(false)
   const [savedVocabKeys, setSavedVocabKeys] = useState<Record<string, boolean>>({})
   const [savingVocabKeys, setSavingVocabKeys] = useState<Record<string, boolean>>({})
   const [vocabQuizHide, setVocabQuizHide] = useState(false)
+  const [vocabAudioQuiz, setVocabAudioQuiz] = useState(false)
   const [vocabRevealed, setVocabRevealed] = useState<Record<number, boolean>>({})
   const [vocabQuery, setVocabQuery] = useState('')
   const [vocabCopied, setVocabCopied] = useState(false)
+  const [loadingKind, setLoadingKind] = useState<'translate' | 'check' | null>(null)
+  const [loadingDeep, setLoadingDeep] = useState(false)
   const copyTimerRef = useRef<number | null>(null)
+  const loadingStageTimerRef = useRef<number | null>(null)
   const vocabSearchTimerRef = useRef<number | null>(null)
   const vocabQueryRef = useRef('')
   vocabQueryRef.current = vocabQuery
-  const vocabFilterRef = useRef<'active' | 'mastered'>('active')
+  const vocabFilterRef = useRef<'due' | 'active' | 'mastered'>('active')
   vocabFilterRef.current = vocabFilter
   const activeStandaloneImageRef = useRef<Blob | null>(null)
+  const historyScopeKey = userId
+    ? `u${userId}:${sessionId || 'standalone'}`
+    : sessionId
+      ? `s:${sessionId}`
+      : null
 
   const inFlightRef = useRef(false)
   const reqGenRef = useRef(0)
@@ -156,7 +199,7 @@ export default function DeskWebTranslatePanel({
   const dictationOk = isWebDictationSupported()
 
   const refreshVocab = useCallback(
-    async (status: 'active' | 'mastered' = 'active', query?: string) => {
+    async (status: 'due' | 'active' | 'mastered' = 'active', query?: string) => {
       const vGen = ++vocabReqGenRef.current
       const q = (query !== undefined ? query : vocabQueryRef.current).trim()
       setVocabLoading(true)
@@ -164,9 +207,10 @@ export default function DeskWebTranslatePanel({
         const res = await api.listDeskVocab(status, 60, q || undefined)
         if (!mountedRef.current || vGen !== vocabReqGenRef.current) return
         setVocabItems(res.items || [])
+        setVocabDueCount(Number(res.due_count ?? res.active_count ?? 0))
         setVocabActiveCount(res.active_count || 0)
         setVocabMasteredCount(res.mastered_count || 0)
-        if (status === 'active') {
+        if (status === 'active' || status === 'due') {
           const keyMap: Record<string, boolean> = {}
           for (const it of res.items || []) {
             keyMap[it.word.toLowerCase()] = true
@@ -207,8 +251,33 @@ export default function DeskWebTranslatePanel({
         window.clearTimeout(vocabSearchTimerRef.current)
         vocabSearchTimerRef.current = null
       }
+      if (loadingStageTimerRef.current !== null) {
+        window.clearTimeout(loadingStageTimerRef.current)
+        loadingStageTimerRef.current = null
+      }
     }
   }, [refreshVocab])
+
+  useEffect(() => {
+    if (!loading) {
+      setLoadingDeep(false)
+      if (loadingStageTimerRef.current !== null) {
+        window.clearTimeout(loadingStageTimerRef.current)
+        loadingStageTimerRef.current = null
+      }
+      return
+    }
+    setLoadingDeep(false)
+    loadingStageTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) setLoadingDeep(true)
+    }, 2000)
+    return () => {
+      if (loadingStageTimerRef.current !== null) {
+        window.clearTimeout(loadingStageTimerRef.current)
+        loadingStageTimerRef.current = null
+      }
+    }
+  }, [loading])
 
   useEffect(() => {
     if (initialVocabOpen) {
@@ -237,20 +306,29 @@ export default function DeskWebTranslatePanel({
     savingMistakeRef.current = {}
     setSavingMistakeMap({})
     setQaList([])
-    setHistory([])
+    const restored = loadPersistedHistory(historyScopeKey)
+    historySeqRef.current = restored.reduce((mx, it) => Math.max(mx, it.id), 0)
+    setHistory(restored)
     setActiveHistoryId(null)
     activeStandaloneImageRef.current = null
     setError(null)
-  }, [sessionId])
+  }, [sessionId, historyScopeKey])
 
-  const pushHistory = useCallback((entry: Omit<PanelHistoryItem, 'id' | 'timeStr'>) => {
-    const id = ++historySeqRef.current
-    const now = new Date()
-    const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
-    const full: PanelHistoryItem = { ...entry, id, timeStr }
-    setHistory((prev) => [full, ...prev].slice(0, 12))
-    setActiveHistoryId(id)
-  }, [])
+  const pushHistory = useCallback(
+    (entry: Omit<PanelHistoryItem, 'id' | 'timeStr'>) => {
+      const id = ++historySeqRef.current
+      const now = new Date()
+      const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+      const full: PanelHistoryItem = { ...entry, id, timeStr }
+      setHistory((prev) => {
+        const next = [full, ...prev].slice(0, 12)
+        savePersistedHistory(historyScopeKey, next)
+        return next
+      })
+      setActiveHistoryId(id)
+    },
+    [historyScopeKey]
+  )
 
   const handleSelectHistory = (item: PanelHistoryItem) => {
     reqGenRef.current += 1
@@ -280,6 +358,7 @@ export default function DeskWebTranslatePanel({
       const gen = ++reqGenRef.current
       inFlightRef.current = true
       if (!isAuto) {
+        setLoadingKind('translate')
         setLoading(true)
         setError(null)
       }
@@ -391,6 +470,7 @@ export default function DeskWebTranslatePanel({
       const gen = ++reqGenRef.current
       inFlightRef.current = true
       if (!isAuto) {
+        setLoadingKind('check')
         setLoading(true)
         setError(null)
       }
@@ -843,18 +923,27 @@ export default function DeskWebTranslatePanel({
     }
   }
 
-  const handleToggleVocabMastered = async (item: DeskVocabItem) => {
+  const handleReviewVocab = async (
+    item: DeskVocabItem,
+    update: boolean | { review_result: 'good' | 'again' | 'mastered' }
+  ) => {
     try {
-      await api.updateDeskVocab(item.id, !item.mastered)
+      const res = await api.updateDeskVocab(item.id, update)
       if (!mountedRef.current) return
       const key = item.word.toLowerCase()
+      const nowMastered =
+        res?.item?.mastered !== undefined
+          ? Boolean(res.item.mastered)
+          : typeof update === 'boolean'
+            ? update
+            : update.review_result === 'mastered'
       setSavedVocabKeys((prev) => {
         const next = { ...prev }
-        if (!item.mastered) delete next[key]
+        if (nowMastered) delete next[key]
         else next[key] = true
         return next
       })
-      void refreshVocab(vocabFilter)
+      void refreshVocab(vocabFilterRef.current)
     } catch (e: any) {
       if (mountedRef.current) setError(e?.message || '更新生词状态失败，请稍后重试')
     }
@@ -1075,8 +1164,8 @@ export default function DeskWebTranslatePanel({
         </button>
       </div>
 
-      {/* 🕘 本次翻页/核对历史快切条（0ms 切回上一页/上一题） */}
-      {history.length > 1 && (
+      {/* 🕘 本次翻页/核对历史快切条（0ms 切回上一页/上一题，刷新后单条也可一键恢复） */}
+      {(history.length > 1 || (history.length > 0 && !result && !checkResult)) && (
         <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[11px]">
           <span className="shrink-0 text-[#7fa798]">🕘 本次记录：</span>
           {history.map((h) => {
@@ -1104,8 +1193,26 @@ export default function DeskWebTranslatePanel({
       {vocabOpen && (
         <div className="rounded-xl border border-amber-300/30 bg-[#0d241e] p-3 space-y-2.5 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <span className="font-semibold text-amber-200">⭐ 我的伴读生词本</span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (vocabSearchTimerRef.current !== null) {
+                    window.clearTimeout(vocabSearchTimerRef.current)
+                    vocabSearchTimerRef.current = null
+                  }
+                  setVocabFilter('due')
+                  void refreshVocab('due')
+                }}
+                className={`rounded-md border px-2 py-0.5 text-[11px] ${
+                  vocabFilter === 'due'
+                    ? 'border-amber-300/70 bg-amber-950/50 text-amber-200'
+                    : 'border-[#275147] text-[#9fc3b4]'
+                }`}
+              >
+                今日到期 ({vocabDueCount})
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -1143,17 +1250,26 @@ export default function DeskWebTranslatePanel({
                 已掌握 ({vocabMasteredCount})
               </button>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {vocabItems.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => void handleCopyVocab()}
-                  className="rounded-md border border-[#275147] px-2 py-0.5 text-[11px] text-[#b4d6c7] hover:border-emerald-300/50"
-                >
-                  {vocabCopied ? '✓ 已复制' : '📋 复制词卡'}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyVocab()}
+                    className="rounded-md border border-[#275147] px-2 py-0.5 text-[11px] text-[#b4d6c7] hover:border-emerald-300/50"
+                  >
+                    {vocabCopied ? '✓ 已复制' : '📋 复制词卡'}
+                  </button>
+                  <a
+                    href={api.deskVocabExportUrl(vocabFilter)}
+                    download
+                    className="rounded-md border border-[#275147] px-2 py-0.5 text-[11px] text-[#b4d6c7] hover:border-emerald-300/50"
+                  >
+                    ⬇️ 导出CSV
+                  </a>
+                </>
               )}
-              {vocabQuizHide && vocabItems.length > 0 && (
+              {(vocabQuizHide || vocabAudioQuiz) && vocabItems.length > 0 && (
                 <>
                   <span className="rounded-md border border-amber-300/40 bg-amber-950/35 px-1.5 py-0.5 text-[10px] text-amber-200">
                     已自测 {vocabItems.filter((it) => vocabRevealed[it.id]).length}/{vocabItems.length}
@@ -1180,6 +1296,7 @@ export default function DeskWebTranslatePanel({
                 type="button"
                 onClick={() => {
                   setVocabQuizHide((v) => !v)
+                  setVocabAudioQuiz(false)
                   setVocabRevealed({})
                 }}
                 className={`rounded-md border px-2 py-0.5 text-[11px] ${
@@ -1190,6 +1307,23 @@ export default function DeskWebTranslatePanel({
               >
                 {vocabQuizHide ? '🙈 遮挡自测 · 开' : '🙈 遮挡自测'}
               </button>
+              {speechOk && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVocabAudioQuiz((v) => !v)
+                    setVocabQuizHide(false)
+                    setVocabRevealed({})
+                  }}
+                  className={`rounded-md border px-2 py-0.5 text-[11px] ${
+                    vocabAudioQuiz
+                      ? 'border-sky-300/70 bg-sky-950/55 text-sky-200'
+                      : 'border-[#275147] text-[#b4d6c7]'
+                  }`}
+                >
+                  {vocabAudioQuiz ? '🎧 听音辨义 · 开' : '🎧 听音辨义'}
+                </button>
+              )}
             </div>
           </div>
           <div className="flex items-center gap-1.5">
@@ -1252,7 +1386,9 @@ export default function DeskWebTranslatePanel({
           ) : (
             <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
               {vocabItems.map((v) => {
-                const hidden = vocabQuizHide && !vocabRevealed[v.id]
+                const hidden = (vocabQuizHide || vocabAudioQuiz) && !vocabRevealed[v.id]
+                const audioMasked = vocabAudioQuiz && !vocabRevealed[v.id]
+                const ivDays = Math.max(1, Math.round(v.interval_days || 1))
                 return (
                   <div
                     key={v.id}
@@ -1261,19 +1397,26 @@ export default function DeskWebTranslatePanel({
                     <div
                       className="min-w-0 flex-1 cursor-pointer"
                       onClick={() => {
-                        if (vocabQuizHide) {
+                        if (vocabQuizHide || vocabAudioQuiz) {
                           setVocabRevealed((p) => ({ ...p, [v.id]: !p[v.id] }))
                         }
                       }}
                     >
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-semibold text-[#daf1ce]">{v.word}</span>
-                        {v.phonetic && (
+                        <span className="font-semibold text-[#daf1ce]">
+                          {audioMasked ? '🎧 听音回忆拼写与释义（点击揭晓）' : v.word}
+                        </span>
+                        {!audioMasked && v.phonetic && (
                           <span className="text-[11px] text-[#7ea797]">{v.phonetic}</span>
                         )}
                         {v.seen_count > 1 && (
                           <span className="rounded bg-black/25 px-1.5 text-[10px] text-amber-200/90">
                             遇 {v.seen_count} 次
+                          </span>
+                        )}
+                        {!v.mastered && (
+                          <span className="rounded bg-black/25 px-1.5 text-[10px] text-emerald-200/80">
+                            {v.is_due ? '今日到期' : `${ivDays}天间隔`}
                           </span>
                         )}
                       </div>
@@ -1294,9 +1437,29 @@ export default function DeskWebTranslatePanel({
                           🔊
                         </button>
                       )}
+                      {!v.mastered && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleReviewVocab(v, { review_result: 'again' })}
+                            title="忘了，明天继续重点复习"
+                            className="rounded-md border border-amber-400/40 bg-amber-950/35 px-1.5 py-0.5 text-[11px] text-amber-200"
+                          >
+                            😓 忘了
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleReviewVocab(v, { review_result: 'good' })}
+                            title="按记忆曲线延后下次复习"
+                            className="rounded-md border border-sky-400/40 bg-sky-950/35 px-1.5 py-0.5 text-[11px] text-sky-200"
+                          >
+                            ⏩ 延后
+                          </button>
+                        </>
+                      )}
                       <button
                         type="button"
-                        onClick={() => void handleToggleVocabMastered(v)}
+                        onClick={() => void handleReviewVocab(v, !v.mastered)}
                         className="rounded-md border border-emerald-400/40 bg-[#143b30] px-2 py-0.5 text-[11px] text-emerald-200"
                       >
                         {v.mastered ? '↺ 重练' : '✓ 记住了'}
@@ -1395,6 +1558,21 @@ export default function DeskWebTranslatePanel({
         </div>
       )}
 
+      {loading && (
+        <div className="flex items-center gap-2 rounded-xl border border-emerald-400/30 bg-[#102d25] px-3.5 py-2.5 text-xs text-emerald-200">
+          <span className="inline-block h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+          <span>
+            {loadingKind === 'check'
+              ? loadingDeep
+                ? '✨ 正在比对步骤与生成错因反馈…'
+                : '🔍 正在读题与识别手写答案…'
+              : loadingDeep
+                ? '✨ 正在组织双语译文与重点词汇…'
+                : '📖 正在读取英文段落与术语…'}
+          </span>
+        </div>
+      )}
+
       {!result && !checkResult && !loading && !hdWaiting && (
         <div className="rounded-xl border border-dashed border-[#244c42] bg-[#0d241f]/70 px-3.5 py-3 text-xs text-[#8fb6a6] space-y-1">
           <p>
@@ -1481,6 +1659,16 @@ export default function DeskWebTranslatePanel({
                       🔍 立即高清核对
                     </button>
                   )}
+                  {onAutoRotate && (
+                    <button
+                      type="button"
+                      disabled={paused || loading}
+                      onClick={() => void onAutoRotate()}
+                      className="rounded-md border border-amber-300/45 bg-amber-900/45 px-2 py-0.5 text-[11px] font-medium text-amber-100 disabled:opacity-45"
+                    >
+                      🧭 自动摆正
+                    </button>
+                  )}
                   {onRotate90 && (
                     <button
                       type="button"
@@ -1565,23 +1753,45 @@ export default function DeskWebTranslatePanel({
                       🔊 播报
                     </button>
                   )}
+                  <button
+                    type="button"
+                    disabled={askLoading}
+                    onClick={() =>
+                      void handleAsk(
+                        `针对${item.question_ref}（我的作答：${item.detected_answer || '未写'}），请一步步讲清错因与正确思路`
+                      )
+                    }
+                    className="rounded-lg border border-sky-400/40 bg-sky-950/35 px-2.5 py-1 text-[11px] font-medium text-sky-200 disabled:opacity-45"
+                  >
+                    💬 追问这题
+                  </button>
                   {(item.verdict === 'incorrect' || item.verdict === 'partial') && (
-                    <button
-                      type="button"
-                      disabled={Boolean(savingMistakeMap[idx]) || Boolean(savedMistakes[idx])}
-                      onClick={() => void handleSaveMistake(idx)}
-                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium disabled:opacity-70 ${
-                        savedMistakes[idx]
-                          ? 'border-emerald-400/50 bg-emerald-950/60 text-emerald-200'
-                          : 'border-amber-400/45 bg-amber-950/40 text-amber-200 hover:bg-amber-950/65'
-                      }`}
-                    >
-                      {savedMistakes[idx]
-                        ? `✓ 已收错题本 #${savedMistakes[idx]}`
-                        : savingMistakeMap[idx]
-                          ? '保存中…'
-                          : '📌 收进错题本'}
-                    </button>
+                    savedMistakes[idx] && onOpenErrorBook ? (
+                      <button
+                        type="button"
+                        onClick={onOpenErrorBook}
+                        className="rounded-lg border border-emerald-400/50 bg-emerald-950/60 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-900/60"
+                      >
+                        ✓ 已收错题本 #{savedMistakes[idx]} · 查看
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={Boolean(savingMistakeMap[idx]) || Boolean(savedMistakes[idx])}
+                        onClick={() => void handleSaveMistake(idx)}
+                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium disabled:opacity-70 ${
+                          savedMistakes[idx]
+                            ? 'border-emerald-400/50 bg-emerald-950/60 text-emerald-200'
+                            : 'border-amber-400/45 bg-amber-950/40 text-amber-200 hover:bg-amber-950/65'
+                        }`}
+                      >
+                        {savedMistakes[idx]
+                          ? `✓ 已收错题本 #${savedMistakes[idx]}`
+                          : savingMistakeMap[idx]
+                            ? '保存中…'
+                            : '📌 收进错题本'}
+                      </button>
+                    )
                   )}
                 </div>
                 {item.correct_explanation && expOpen && (

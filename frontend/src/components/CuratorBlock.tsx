@@ -59,7 +59,7 @@ export default function CuratorBlock() {
       setItems(all)
       setCompletedCount(all.filter((i) => i.status === 'completed').length)
       setDismissedCount(all.filter((i) => i.status === 'dismissed').length)
-      setVocabActiveCount(Number(vr?.active_count || 0))
+      setVocabActiveCount(Number(vr?.due_count ?? vr?.active_count ?? 0))
     } catch {
       setItems([])
       setVocabActiveCount(0)

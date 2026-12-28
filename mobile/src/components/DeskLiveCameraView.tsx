@@ -52,6 +52,9 @@ type Props = {
   onScanSheet?: () => void
   onRequestHdPreview?: () => Promise<void> | void
   onOpenLightbox?: (source: ImageSourcePropType, title: string, subtitle?: string) => void
+  onOpenErrorBook?: () => void
+  userId?: string | number | null
+  externalPanelRequest?: MobileTranslateCropRequest | null
 }
 
 const CROP_PRESETS = [
@@ -100,11 +103,38 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   onScanSheet,
   onRequestHdPreview,
   onOpenLightbox,
+  onOpenErrorBook,
+  userId = null,
+  externalPanelRequest = null,
 }: Props) {
   const liveViewOn = Boolean(cameraSettings?.live_view)
   const exposure = normalizeDeskExposure(cameraSettings?.exposure)
   const zoom = cameraSettings?.zoom ?? 1
   const rotation = cameraSettings?.rotation ?? 0
+  const [autoRotating, setAutoRotating] = useState(false)
+  const [autoRotateTip, setAutoRotateTip] = useState<string | null>(null)
+  const autoRotateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const autoRotateGenRef = useRef(0)
+  const sessionIdRef = useRef(sessionId)
+  sessionIdRef.current = sessionId
+  const lastExtReqIdRef = useRef(0)
+  const mountedLiveRef = useRef(true)
+  useEffect(() => {
+    mountedLiveRef.current = true
+    return () => {
+      mountedLiveRef.current = false
+      autoRotateGenRef.current += 1
+      if (autoRotateTimerRef.current) {
+        clearTimeout(autoRotateTimerRef.current)
+        autoRotateTimerRef.current = null
+      }
+    }
+  }, [])
+  useEffect(() => {
+    autoRotateGenRef.current += 1
+    setAutoRotating(false)
+    setAutoRotateTip(null)
+  }, [sessionId])
 
   const [slots, setSlots] = useState<[number, number]>([0, 0])
   const [slotRots, setSlotRots] = useState<[number, number]>([rotation, rotation])
@@ -366,6 +396,51 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
     },
     [rotation, onUpdateCameraSettings]
   )
+
+  const handleAutoRotate = useCallback(async () => {
+    if (paused || autoRotating) return
+    const sid = sessionId
+    const gen = ++autoRotateGenRef.current
+    setAutoRotating(true)
+    setAutoRotateTip(null)
+    try {
+      let b64: string | null = null
+      if (rtcLiveActive) {
+        b64 = await rtcViewerRef.current?.captureFrameB64().catch(() => null) ?? null
+      }
+      if (!mountedLiveRef.current || gen !== autoRotateGenRef.current || sid !== sessionIdRef.current) return
+      const res = await api.autoRotateDeskCamera(sid, b64)
+      if (!mountedLiveRef.current || gen !== autoRotateGenRef.current || sid !== sessionIdRef.current) return
+      if (res?.ok) {
+        if (res.applied_delta && res.applied_delta !== 0) {
+          onUpdateCameraSettings({ rotation: res.rotation }, false)
+          setAutoRotateTip(`🧭 已自动摆正（旋转 ${res.applied_delta}° → ${res.rotation}°）`)
+        } else {
+          setAutoRotateTip(res.reason ? `🧭 ${res.reason}` : '🧭 当前画面已正向，无需旋转')
+        }
+        if (autoRotateTimerRef.current) clearTimeout(autoRotateTimerRef.current)
+        autoRotateTimerRef.current = setTimeout(() => {
+          if (mountedLiveRef.current) setAutoRotateTip(null)
+        }, 3200)
+      }
+    } catch {
+      if (mountedLiveRef.current && gen === autoRotateGenRef.current && sid === sessionIdRef.current) {
+        setAutoRotateTip('⚠️ 自动摆正暂不可用，可手动旋转')
+      }
+    } finally {
+      if (mountedLiveRef.current && gen === autoRotateGenRef.current) setAutoRotating(false)
+    }
+  }, [paused, autoRotating, rtcLiveActive, sessionId, onUpdateCameraSettings])
+
+  useEffect(() => {
+    if (!externalPanelRequest || externalPanelRequest.id === lastExtReqIdRef.current) return
+    lastExtReqIdRef.current = externalPanelRequest.id
+    setTranslateOpen(true)
+    setTranslateCropReq(externalPanelRequest)
+    if (!liveViewOnRef.current) {
+      onToggleLiveViewRef.current(true)
+    }
+  }, [externalPanelRequest])
 
   // 0ms 即时视觉预旋转：点击旋转后，在新一帧真实旋转字节到达前先顺滑预转显示，到达后零闪烁无缝归零
   const visualDelta = useMemo(() => {
@@ -638,6 +713,23 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
             >
               <Text style={styles.rotateHeaderText}>
                 🔄 旋转{rotation !== 0 ? ` ${rotation}°` : ''}
+              </Text>
+            </Pressable>
+          )}
+          {!paused && (
+            <Pressable
+              disabled={autoRotating}
+              onPress={() => void handleAutoRotate()}
+              style={({ pressed }) => [
+                styles.rotateHeaderBtn,
+                autoRotating && { opacity: 0.45 },
+                pressed && styles.pressed,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel="AI自动摆正画面"
+            >
+              <Text style={styles.rotateHeaderText}>
+                {autoRotating ? '🧭 摆正中…' : '🧭 自动摆正'}
               </Text>
             </Pressable>
           )}
@@ -978,6 +1070,9 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
         </View>
       </View>
 
+      {!!autoRotateTip && (
+        <Text style={styles.tapHint}>{autoRotateTip}</Text>
+      )}
       {translateOpen && (
         <DeskTranslatePanel
           sessionId={sessionId}
@@ -992,6 +1087,9 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
           previewRevision={previewRevision}
           onRequestHdPreview={onRequestHdPreview}
           onRotate90={() => stepRotation(90)}
+          onAutoRotate={() => void handleAutoRotate()}
+          onOpenErrorBook={onOpenErrorBook}
+          userId={userId}
           pendingCropRequest={translateCropReq}
           onClose={() => {
             setTranslateOpen(false)

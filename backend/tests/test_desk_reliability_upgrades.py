@@ -1281,6 +1281,139 @@ def test_build61_clean_frame_translate_standalone_mistake_photo_and_vocab_search
     assert [it["word"] for it in r_q_esc["items"]] == ["100%_pure"]
 
 
+def test_build62_voice_route_auto_rotate_mistake_dedup_and_vocab_srs_export(client, helpers, monkeypatch):
+    """Build 62: 模型语音意图路由、AI 一键自动摆正、错题同日去重补图、生词 SRS 间隔调度与 CSV 安全导出."""
+    import base64
+    from io import BytesIO
+    from PIL import Image
+    import routes.desk as desk_routes
+
+    helpers.register_student(client, username="b62_kid")
+
+    img = Image.new("RGB", (64, 64), (240, 240, 235))
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    jpeg_bytes = buf.getvalue()
+    jpeg_b64 = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")
+
+    orient_answers = iter(
+        [
+            {"clockwise_fix_deg": 90, "confidence": "high", "reason": "文字朝左，顺时针转90度"},
+            {"clockwise_fix_deg": 0, "confidence": "high", "reason": "已正向可读"},
+        ]
+    )
+
+    class _FakeVision62:
+        def configured(self):
+            return True
+
+        def route_voice_command(self, transcript, *, has_problem=False, has_context=False, require_wake_word=False):
+            assert "第一题" in transcript
+            return {
+                "matched": True,
+                "intent": "check_work",
+                "student_note": "第一题我选B",
+                "question": "",
+            }
+
+        def detect_frame_orientation(self, image_bytes):
+            assert len(image_bytes) > 50
+            return next(orient_answers)
+
+    monkeypatch.setattr(desk_routes, "get_desk_vision", lambda: _FakeVision62())
+
+    # 1. 模型结构化语音意图路由
+    r_vr = client.post(
+        "/api/desk/voice-route",
+        json={
+            "transcript": "下一笔，第一题我选B对不对",
+            "has_problem": False,
+            "has_context": False,
+            "require_wake_word": True,
+        },
+    )
+    assert r_vr.status_code == 200
+    vr_data = r_vr.get_json()
+    assert vr_data["ok"] is True
+    assert vr_data["matched"] is True
+    assert vr_data["intent"] == "check_work"
+    assert vr_data["student_note"] == "第一题我选B"
+
+    # 2. AI 一键自动摆正（0 -> 90，二次检测为 0 保持 90）
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    pair = client.post("/api/desk/pair", json={"code": sess["pair_code"], "client": "ios"}).get_json()
+    cam_tok = pair["camera_token"]
+    assert (
+        client.post(
+            f"/api/desk/sessions/{sid}/live-frame",
+            headers={"X-Desk-Camera-Token": cam_tok},
+            data=jpeg_bytes,
+            content_type="image/jpeg",
+        ).status_code
+        == 200
+    )
+
+    r_ar1 = client.post(f"/api/desk/sessions/{sid}/auto-rotate", json={})
+    assert r_ar1.status_code == 200
+    ar1 = r_ar1.get_json()
+    assert ar1["ok"] is True and ar1["applied_delta"] == 90 and ar1["rotation"] == 90
+
+    r_ar2 = client.post(f"/api/desk/sessions/{sid}/auto-rotate", json={})
+    assert r_ar2.status_code == 200
+    ar2 = r_ar2.get_json()
+    assert ar2["applied_delta"] == 0 and ar2["rotation"] == 90
+
+    # 3. 错题本同日幂等去重 + 补图
+    m_payload = {
+        "subject": "英语",
+        "question_ref": "第1题",
+        "question_summary": "时态选择",
+        "detected_answer": "B",
+        "feedback": "应选现在完成时 C",
+    }
+    rm1 = client.post("/api/desk/check-work/save-mistake", json=m_payload)
+    assert rm1.status_code == 201
+    m1 = rm1.get_json()
+    assert m1["existed"] is False and m1["has_image"] is False
+
+    rm2 = client.post("/api/desk/check-work/save-mistake", json={**m_payload, "image_b64": jpeg_b64})
+    assert rm2.status_code == 200
+    m2 = rm2.get_json()
+    assert m2["existed"] is True and m2["mistake_id"] == m1["mistake_id"] and m2["has_image"] is True
+
+    # 4. 生词本 SRS 间隔调度（good 延后 -> again 重置）+ CSV 防公式注入导出
+    rv = client.post("/api/desk/vocab", json={"word": "Entropy", "meaning": "熵"})
+    assert rv.status_code == 201
+    vid = rv.get_json()["item"]["id"]
+    assert rv.get_json()["item"]["is_due"] is True
+
+    r_good = client.patch(f"/api/desk/vocab/{vid}", json={"review_result": "good"})
+    assert r_good.status_code == 200
+    g_item = r_good.get_json()["item"]
+    assert g_item["interval_days"] == 3.0
+    assert g_item["is_due"] is False
+    assert g_item["mastered"] is False
+
+    due_list = client.get("/api/desk/vocab?status=due").get_json()
+    assert due_list["due_count"] == 0 and due_list["active_count"] == 1
+
+    r_again = client.patch(f"/api/desk/vocab/{vid}", json={"review_result": "again"})
+    assert r_again.status_code == 200
+    assert r_again.get_json()["item"]["interval_days"] == 1.0
+    assert r_again.get_json()["item"]["is_due"] is True
+
+    # 注入防护验证：含前导 = 的词条导出自动加单引号前缀
+    assert client.post("/api/desk/vocab", json={"word": "=SUM(A1)", "meaning": "公式测试"}).status_code == 201
+    r_csv = client.get("/api/desk/vocab/export?status=all")
+    assert r_csv.status_code == 200
+    assert "text/csv" in (r_csv.headers.get("Content-Type") or "")
+    csv_text = r_csv.data.decode("utf-8-sig")
+    assert "Entropy" in csv_text
+    assert "'=SUM(A1)" in csv_text
+
+
+
 
 
 
