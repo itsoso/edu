@@ -1,5 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, DeskCameraExposure, DeskCameraSettings } from '../api'
+import {
+  DeskRtcConnectionStatus,
+  DeskWebRtcViewer,
+  isWebRtcSupported,
+  toLanMjpegUrl,
+} from '../lib/deskWebRtc'
 
 export type WebCropBox = { x1: number; y1: number; x2: number; y2: number }
 
@@ -84,6 +90,10 @@ export default function DeskWebLiveView({
     if (typeof window !== 'undefined' && window.location?.protocol === 'https:') return false
     return true
   }, [lanPreviewUrl])
+  const lanMjpegUrl = useMemo(
+    () => (allowLanDirect ? toLanMjpegUrl(lanPreviewUrl) : null),
+    [allowLanDirect, lanPreviewUrl]
+  )
 
   const [slots, setSlots] = useState<[number, number]>([0, 0])
   const [slotRots, setSlotRots] = useState<[number, number]>([rotation, rotation])
@@ -92,7 +102,13 @@ export default function DeskWebLiveView({
   const [liveError, setLiveError] = useState<string | null>(null)
   const [shownRev, setShownRev] = useState(0)
   const [useLanDirect, setUseLanDirect] = useState<boolean>(allowLanDirect)
+  const [useLanMjpeg, setUseLanMjpeg] = useState<boolean>(Boolean(lanMjpegUrl))
   const [lanConfirmed, setLanConfirmed] = useState(false)
+  const [rtcStatus, setRtcStatus] = useState<DeskRtcConnectionStatus>('idle')
+  const [rtcMode, setRtcMode] = useState<'video' | 'datachannel' | null>(null)
+  const [rtcFrameUrl, setRtcFrameUrl] = useState<string | null>(null)
+  const [rtcStreamReady, setRtcStreamReady] = useState(false)
+  const [rtcAttemptKey, setRtcAttemptKey] = useState(0)
   const [tapCenter, setTapCenter] = useState<{ cx: number; cy: number } | null>(null)
   const [cropPreset, setCropPreset] = useState<CropPresetKey>('standard')
   const [natSize, setNatSize] = useState({ width: 0, height: 0 })
@@ -105,6 +121,15 @@ export default function DeskWebLiveView({
   const rotationRef = useRef(rotation)
   const lanFailRef = useRef(0)
   const viewportRef = useRef<HTMLDivElement | null>(null)
+  const rtcVideoRef = useRef<HTMLVideoElement | null>(null)
+  const rtcStreamRef = useRef<MediaStream | null>(null)
+  const prevRtcBlobUrlRef = useRef<string | null>(null)
+
+  const rtcLiveActive =
+    rtcStatus === 'connected' &&
+    ((rtcMode === 'video' && rtcStreamReady) || (rtcMode === 'datachannel' && Boolean(rtcFrameUrl)))
+  const lanMjpegActive = allowLanDirect && useLanDirect && useLanMjpeg && Boolean(lanMjpegUrl)
+  const effectiveLiveReady = liveReady || rtcLiveActive || (lanMjpegActive && lanConfirmed)
 
   slotsRef.current = slots
   frontSlotRef.current = frontSlot
@@ -128,14 +153,14 @@ export default function DeskWebLiveView({
   )
 
   const visualDelta = useMemo(() => {
-    if (!liveReady || (allowLanDirect && useLanDirect)) return 0
+    if (!effectiveLiveReady || rtcLiveActive || (allowLanDirect && useLanDirect)) return 0
     const shownRot = slotRots[frontSlot] ?? rotation
     return (((rotation - shownRot) % 360) + 360) % 360
-  }, [liveReady, allowLanDirect, useLanDirect, slotRots, frontSlot, rotation])
+  }, [effectiveLiveReady, rtcLiveActive, allowLanDirect, useLanDirect, slotRots, frontSlot, rotation])
 
   const visualSwapped = visualDelta === 90 || visualDelta === 270
   const isPortraitFrame = Boolean(
-    liveReady &&
+    effectiveLiveReady &&
       natSize.width > 0 &&
       natSize.height > 0 &&
       (visualSwapped ? natSize.width > natSize.height : natSize.height > natSize.width)
@@ -207,7 +232,8 @@ export default function DeskWebLiveView({
     latestRevRef.current = 0
     setLanConfirmed(false)
     setUseLanDirect(allowLanDirect)
-  }, [allowLanDirect, sessionId])
+    setUseLanMjpeg(Boolean(lanMjpegUrl))
+  }, [allowLanDirect, lanMjpegUrl, sessionId])
 
   useEffect(() => {
     if (!liveViewOn || !cameraConnected || paused) {
@@ -219,12 +245,103 @@ export default function DeskWebLiveView({
       setLiveReady(false)
       setLiveError(null)
       setTapCenter(null)
+      setRtcStatus('idle')
+      setRtcMode(null)
+      setRtcStreamReady(false)
+      rtcStreamRef.current = null
+      if (prevRtcBlobUrlRef.current) {
+        URL.revokeObjectURL(prevRtcBlobUrlRef.current)
+        prevRtcBlobUrlRef.current = null
+      }
+      setRtcFrameUrl(null)
     }
   }, [liveViewOn, cameraConnected, paused, sessionId])
 
-  // 局域网 5fps 驱动（HTTP 页面可用）
+  // WebRTC 局域网 P2P 直连（HTTPS 下与云中继并发握手：首帧立刻可见，连通瞬间无缝切 15–30fps 并暂停云轮询）
   useEffect(() => {
-    if (!liveViewOn || !cameraConnected || paused || !sessionId || !allowLanDirect || !useLanDirect) {
+    if (!liveViewOn || !cameraConnected || paused || !sessionId || lanMjpegActive || !isWebRtcSupported()) {
+      return
+    }
+    let cancelled = false
+    const viewer = new DeskWebRtcViewer({
+      sessionId,
+      onMode: (m) => {
+        if (!cancelled) setRtcMode(m)
+      },
+      onStateChange: (st) => {
+        if (cancelled) return
+        setRtcStatus(st)
+        if (st === 'fallback' || st === 'idle') {
+          setRtcStreamReady(false)
+          rtcStreamRef.current = null
+          if (rtcVideoRef.current) rtcVideoRef.current.srcObject = null
+        }
+      },
+      onStream: (stream) => {
+        if (cancelled) return
+        rtcStreamRef.current = stream
+        setRtcStreamReady(true)
+        setLiveReady(true)
+        setLiveError(null)
+        if (rtcVideoRef.current) {
+          rtcVideoRef.current.srcObject = stream
+          void rtcVideoRef.current.play().catch(() => {})
+        }
+      },
+      onFrameBlob: (blob) => {
+        if (cancelled) return
+        const nextUrl = URL.createObjectURL(blob)
+        const old = prevRtcBlobUrlRef.current
+        prevRtcBlobUrlRef.current = nextUrl
+        setRtcFrameUrl(nextUrl)
+        setLiveReady(true)
+        setLiveError(null)
+        if (old) {
+          window.setTimeout(() => URL.revokeObjectURL(old), 300)
+        }
+      },
+    })
+    viewer.start()
+    return () => {
+      cancelled = true
+      viewer.stop()
+      rtcStreamRef.current = null
+      if (rtcVideoRef.current) rtcVideoRef.current.srcObject = null
+      if (prevRtcBlobUrlRef.current) {
+        URL.revokeObjectURL(prevRtcBlobUrlRef.current)
+        prevRtcBlobUrlRef.current = null
+      }
+      setRtcFrameUrl(null)
+      setRtcStreamReady(false)
+      setRtcStatus('idle')
+      setRtcMode(null)
+    }
+  }, [sessionId, liveViewOn, cameraConnected, paused, lanMjpegActive, rtcAttemptKey])
+
+  useEffect(() => {
+    if (
+      rtcLiveActive &&
+      rtcStreamReady &&
+      rtcStreamRef.current &&
+      rtcVideoRef.current &&
+      rtcVideoRef.current.srcObject !== rtcStreamRef.current
+    ) {
+      rtcVideoRef.current.srcObject = rtcStreamRef.current
+      void rtcVideoRef.current.play().catch(() => {})
+    }
+  }, [rtcLiveActive, rtcStreamReady, rtcMode])
+
+  // 局域网单帧轮询兜底（仅 HTTP 页面且 MJPEG 流失败时降级到 5fps /frame.jpg）
+  useEffect(() => {
+    if (
+      !liveViewOn ||
+      !cameraConnected ||
+      paused ||
+      !sessionId ||
+      !allowLanDirect ||
+      !useLanDirect ||
+      lanMjpegActive
+    ) {
       return
     }
     let cancelled = false
@@ -239,12 +356,12 @@ export default function DeskWebLiveView({
       cancelled = true
       window.clearInterval(id)
     }
-  }, [sessionId, liveViewOn, cameraConnected, paused, allowLanDirect, useLanDirect])
+  }, [sessionId, liveViewOn, cameraConnected, paused, allowLanDirect, useLanDirect, lanMjpegActive])
 
-  // 同源云中继 2fps 驱动
+  // 同源云中继 2fps 驱动（WebRTC 或 HTTP 局域网直连激活时自动静默，断流即无缝接管）
   useEffect(() => {
     if (!liveViewOn || !cameraConnected || paused || !sessionId) return
-    if (allowLanDirect && useLanDirect) return
+    if ((allowLanDirect && useLanDirect) || rtcLiveActive) return
     let cancelled = false
     let inFlight = false
     let failCount = 0
@@ -332,7 +449,7 @@ export default function DeskWebLiveView({
       cancelled = true
       if (timerId !== null) window.clearTimeout(timerId)
     }
-  }, [sessionId, liveViewOn, cameraConnected, paused, allowLanDirect, useLanDirect])
+  }, [sessionId, liveViewOn, cameraConnected, paused, allowLanDirect, useLanDirect, rtcLiveActive])
 
   const makeUrl = useCallback(
     (rev: number): string | undefined => {
@@ -347,7 +464,7 @@ export default function DeskWebLiveView({
   )
 
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!onCaptureCleanCropped || paused || !liveReady) return
+    if (!onCaptureCleanCropped || paused || !effectiveLiveReady) return
     const rect = e.currentTarget.getBoundingClientRect()
     if (!rect.width || !rect.height || !natSize.width || !natSize.height) return
     const nw = visualSwapped ? natSize.height : natSize.width
@@ -422,22 +539,37 @@ export default function DeskWebLiveView({
         <div className="flex items-center gap-2 text-xs font-semibold text-[#d7f4e5]">
           <span
             className={`inline-block h-2 w-2 rounded-full ${
-              liveReady ? 'bg-emerald-400' : 'bg-amber-400 animate-pulse'
+              effectiveLiveReady ? 'bg-emerald-400' : 'bg-amber-400 animate-pulse'
             }`}
           />
           <span>
             {paused
               ? '已暂停'
-              : liveError
+              : liveError && !rtcLiveActive
                 ? liveError
-                : liveReady
-                  ? lanConfirmed && useLanDirect
-                    ? '⚡ 局域网直连 · 5fps'
-                    : `实时画面${shownRev > 0 ? ` · #${shownRev}` : ''}`
+                : effectiveLiveReady
+                  ? rtcLiveActive
+                    ? rtcMode === 'video'
+                      ? '⚡ WebRTC 局域网直连 · 20fps'
+                      : '⚡ WebRTC 局域网直连 · 15fps'
+                    : lanMjpegActive && lanConfirmed
+                      ? '⚡ 局域网 MJPEG · 15fps'
+                      : lanConfirmed && useLanDirect
+                        ? '⚡ 局域网直连 · 5fps'
+                        : `实时画面${shownRev > 0 ? ` · #${shownRev}` : ''}`
                   : '连接实时画面中…'}
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {!rtcLiveActive && rtcStatus === 'fallback' && !lanMjpegActive && !paused && isWebRtcSupported() && (
+            <button
+              type="button"
+              onClick={() => setRtcAttemptKey((k) => k + 1)}
+              className="rounded-xl border border-[#2a544b] bg-[#112a24] px-2.5 py-1 text-xs text-[#d0e6dc]"
+            >
+              ⚡ 试 WebRTC
+            </button>
+          )}
           {allowLanDirect && !useLanDirect && !paused && (
             <button
               type="button"
@@ -446,6 +578,7 @@ export default function DeskWebLiveView({
                 latestRevRef.current = 0
                 setLanConfirmed(false)
                 setLiveError(null)
+                setUseLanMjpeg(Boolean(lanMjpegUrl))
                 setUseLanDirect(true)
               }}
               className="rounded-xl border border-[#2a544b] bg-[#112a24] px-2.5 py-1 text-xs text-[#d0e6dc]"
@@ -500,11 +633,51 @@ export default function DeskWebLiveView({
               : 'h-64 sm:h-72'
         }`}
       >
-        {url0 && (
+        {rtcLiveActive && rtcMode === 'video' ? (
+          <video
+            ref={rtcVideoRef}
+            autoPlay
+            playsInline
+            muted
+            onLoadedMetadata={(e) => {
+              const vw = e.currentTarget.videoWidth
+              const vh = e.currentTarget.videoHeight
+              if (vw > 0 && vh > 0) {
+                setNatSize((prev) =>
+                  prev.width === vw && prev.height === vh ? prev : { width: vw, height: vh }
+                )
+              }
+            }}
+            onResize={(e) => {
+              const vw = e.currentTarget.videoWidth
+              const vh = e.currentTarget.videoHeight
+              if (vw > 0 && vh > 0) {
+                setNatSize((prev) =>
+                  prev.width === vw && prev.height === vh ? prev : { width: vw, height: vh }
+                )
+              }
+            }}
+            className="absolute inset-0 z-20 h-full w-full object-contain"
+          />
+        ) : rtcLiveActive && rtcMode === 'datachannel' && rtcFrameUrl ? (
           <img
-            src={url0}
-            alt="摄像头实时画面 A"
-            style={slotVisualStyle(0)}
+            src={rtcFrameUrl}
+            alt="WebRTC 局域网实时画面"
+            onLoad={(e) => {
+              const nw = e.currentTarget.naturalWidth
+              const nh = e.currentTarget.naturalHeight
+              if (nw > 0 && nh > 0) {
+                setNatSize((prev) =>
+                  prev.width === nw && prev.height === nh ? prev : { width: nw, height: nh }
+                )
+              }
+            }}
+            className="absolute inset-0 z-20 h-full w-full object-contain"
+          />
+        ) : lanMjpegActive && lanMjpegUrl ? (
+          <img
+            src={lanMjpegUrl}
+            alt="局域网 MJPEG 实时画面"
             onLoad={(e) => {
               const nw = e.currentTarget.naturalWidth
               const nh = e.currentTarget.naturalHeight
@@ -514,51 +687,78 @@ export default function DeskWebLiveView({
                 )
               }
               setLiveReady(true)
-              if (useLanDirect && allowLanDirect) {
-                lanFailRef.current = 0
-                setLanConfirmed(true)
-              }
-              const [r0, r1] = slotsRef.current
-              if (r0 > r1) {
-                setFrontSlot(0)
-                setShownRev(r0)
-              }
+              setLanConfirmed(true)
+              lanFailRef.current = 0
             }}
-            onError={handleImgError}
-            className={`absolute inset-0 h-full w-full object-contain ${
-              frontSlot === 0 ? 'z-20 opacity-100' : 'z-10 opacity-0'
-            }`}
-          />
-        )}
-        {url1 && (
-          <img
-            src={url1}
-            alt="摄像头实时画面 B"
-            style={slotVisualStyle(1)}
-            onLoad={(e) => {
-              const nw = e.currentTarget.naturalWidth
-              const nh = e.currentTarget.naturalHeight
-              if (nw > 0 && nh > 0) {
-                setNatSize((prev) =>
-                  prev.width === nw && prev.height === nh ? prev : { width: nw, height: nh }
-                )
-              }
-              setLiveReady(true)
-              if (useLanDirect && allowLanDirect) {
-                lanFailRef.current = 0
-                setLanConfirmed(true)
-              }
-              const [r0, r1] = slotsRef.current
-              if (r1 > r0) {
-                setFrontSlot(1)
-                setShownRev(r1)
-              }
+            onError={() => {
+              setUseLanMjpeg(false)
+              setLanConfirmed(false)
             }}
-            onError={handleImgError}
-            className={`absolute inset-0 h-full w-full object-contain ${
-              frontSlot === 1 ? 'z-20 opacity-100' : 'z-10 opacity-0'
-            }`}
+            className="absolute inset-0 z-20 h-full w-full object-contain"
           />
+        ) : (
+          <>
+            {url0 && (
+              <img
+                src={url0}
+                alt="摄像头实时画面 A"
+                style={slotVisualStyle(0)}
+                onLoad={(e) => {
+                  const nw = e.currentTarget.naturalWidth
+                  const nh = e.currentTarget.naturalHeight
+                  if (nw > 0 && nh > 0) {
+                    setNatSize((prev) =>
+                      prev.width === nw && prev.height === nh ? prev : { width: nw, height: nh }
+                    )
+                  }
+                  setLiveReady(true)
+                  if (useLanDirect && allowLanDirect) {
+                    lanFailRef.current = 0
+                    setLanConfirmed(true)
+                  }
+                  const [r0, r1] = slotsRef.current
+                  if (r0 > r1) {
+                    setFrontSlot(0)
+                    setShownRev(r0)
+                  }
+                }}
+                onError={handleImgError}
+                className={`absolute inset-0 h-full w-full object-contain ${
+                  frontSlot === 0 ? 'z-20 opacity-100' : 'z-10 opacity-0'
+                }`}
+              />
+            )}
+            {url1 && (
+              <img
+                src={url1}
+                alt="摄像头实时画面 B"
+                style={slotVisualStyle(1)}
+                onLoad={(e) => {
+                  const nw = e.currentTarget.naturalWidth
+                  const nh = e.currentTarget.naturalHeight
+                  if (nw > 0 && nh > 0) {
+                    setNatSize((prev) =>
+                      prev.width === nw && prev.height === nh ? prev : { width: nw, height: nh }
+                    )
+                  }
+                  setLiveReady(true)
+                  if (useLanDirect && allowLanDirect) {
+                    lanFailRef.current = 0
+                    setLanConfirmed(true)
+                  }
+                  const [r0, r1] = slotsRef.current
+                  if (r1 > r0) {
+                    setFrontSlot(1)
+                    setShownRev(r1)
+                  }
+                }}
+                onError={handleImgError}
+                className={`absolute inset-0 h-full w-full object-contain ${
+                  frontSlot === 1 ? 'z-20 opacity-100' : 'z-10 opacity-0'
+                }`}
+              />
+            )}
+          </>
         )}
         {tapBox && renderRect.renderW > 0 && renderRect.renderH > 0 && (
           <div
@@ -571,7 +771,7 @@ export default function DeskWebLiveView({
             className="pointer-events-none absolute z-30 rounded-lg border-2 border-emerald-300 bg-emerald-300/20"
           />
         )}
-        {!liveReady && (
+        {!effectiveLiveReady && (
           <div className="absolute inset-0 z-30 flex items-center justify-center text-xs text-[#8bb3a4]">
             正在等待摄像头回传实时帧…
           </div>
@@ -614,7 +814,7 @@ export default function DeskWebLiveView({
             ✕ 取消
           </button>
         </div>
-      ) : onCaptureCleanCropped && liveReady ? (
+      ) : onCaptureCleanCropped && effectiveLiveReady ? (
         <div className="text-[11px] text-[#7da898]">
           💡 点击画面中任意一道题，可高分直裁「只定格这一题」
         </div>

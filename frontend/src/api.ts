@@ -1139,6 +1139,38 @@ export const api = {
     request<DeskSessionState>(`/desk/sessions/${sessionId}`),
   getDeskLiveFrameMeta: (sessionId: string) =>
     request<DeskLiveFrameMeta>(`/desk/sessions/${sessionId}/live-frame?meta=1`),
+  postDeskRtcSignal: (
+    sessionId: string,
+    payload: {
+      role?: 'camera' | 'viewer'
+      type: 'viewer_ready' | 'offer' | 'answer' | 'ice' | 'reset'
+      epoch?: number
+      sdp?: string
+      candidate?: DeskRtcIceCandidate
+      mode?: 'video' | 'datachannel'
+    },
+    cameraToken?: string
+  ) =>
+    request<{ ok?: boolean; stale?: boolean; epoch: number; mode?: string }>(
+      `/desk/sessions/${sessionId}/rtc/signal`,
+      {
+        method: 'POST',
+        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        body: JSON.stringify(payload),
+      }
+    ),
+  getDeskRtcSignal: (
+    sessionId: string,
+    role: 'camera' | 'viewer',
+    sinceIce = 0,
+    cameraToken?: string
+  ) =>
+    request<DeskRtcSignalState>(
+      `/desk/sessions/${sessionId}/rtc/signal?role=${role}&since_ice=${sinceIce}`,
+      {
+        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+      }
+    ),
   sendDeskCameraCommand: (
     sessionId: string,
     action: 'capture_clean' | 'capture_draft' | 'capture_preview' | 'capture_sheet',
@@ -2051,6 +2083,26 @@ export type DeskCameraCommand = {
   id: string
   action: 'capture_clean' | 'capture_draft' | 'capture_preview' | 'capture_sheet'
   ts: number
+}
+
+export type DeskRtcIceCandidate = {
+  candidate: string
+  sdpMid?: string | null
+  sdpMLineIndex?: number | null
+}
+
+export type DeskRtcSignalState = {
+  epoch: number
+  offer: string | null
+  answer: string | null
+  mode: '' | 'video' | 'datachannel'
+  viewer_wanted: boolean
+  camera_ready: boolean
+  remote_ice: DeskRtcIceCandidate[]
+  next_ice_idx: number
+  live_view: boolean
+  paused: boolean
+  ended: boolean
 }
 
 export type DeskCameraSettings = {

@@ -147,6 +147,7 @@ DESK_CAMERA_TOKEN_WRITE_ENDPOINTS = frozenset({
     "desk.post_camera_telemetry",
     "desk.bind_trusted_camera",
     "desk.update_camera_settings",
+    "desk.post_rtc_signal",
 })
 
 
@@ -854,6 +855,57 @@ def stream_live_frames(session_id: str):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@bp.post("/api/desk/sessions/<session_id>/rtc/signal")
+def post_rtc_signal(session_id: str):
+    """WebRTC 局域网 P2P 极速直连信令（纯内存 SDP/ICE 交换，仅同会话观测台与配对摄像头可访问）."""
+    s, err = _resolve_camera_or_student_session(session_id)
+    if err:
+        return err
+    assert s is not None
+    payload = json_body()
+    is_camera_token = bool(request.headers.get("X-Desk-Camera-Token", "").strip())
+    req_role = str(payload.get("role") or ("camera" if is_camera_token else "viewer")).strip()
+    if is_camera_token and req_role != "camera":
+        return jsonify({"error": "forbidden_rtc_role"}), 403
+    msg_type = str(payload.get("type") or "").strip()
+    if msg_type not in ("viewer_ready", "offer", "answer", "ice", "reset"):
+        return jsonify({"error": "invalid_rtc_signal_type"}), 400
+    epoch_raw = payload.get("epoch")
+    epoch = _safe_int(epoch_raw, 0) if epoch_raw is not None else None
+    res = desk_store.post_rtc_signal(
+        s,
+        req_role,
+        msg_type,
+        epoch=epoch if (epoch is not None and epoch > 0) else None,
+        sdp=payload.get("sdp"),
+        candidate=payload.get("candidate"),
+        mode=payload.get("mode"),
+    )
+    if res is None:
+        return jsonify({"error": "rtc_signal_rejected"}), 409
+    return jsonify(res)
+
+
+@bp.get("/api/desk/sessions/<session_id>/rtc/signal")
+def get_rtc_signal(session_id: str):
+    """轮询本会话 WebRTC 信令与增量 ICE 候选（暂停/隐屏/结束即返回空信令）."""
+    s, err = _resolve_camera_or_student_session(session_id)
+    if err:
+        return err
+    assert s is not None
+    is_camera_token = bool(request.headers.get("X-Desk-Camera-Token", "").strip())
+    req_role = str(request.args.get("role") or ("camera" if is_camera_token else "viewer")).strip()
+    if is_camera_token and req_role != "camera":
+        return jsonify({"error": "forbidden_rtc_role"}), 403
+    since_ice = max(0, _safe_int(request.args.get("since_ice"), 0))
+    res = desk_store.get_rtc_signal(s, req_role, since_ice=since_ice)
+    if res is None:
+        return jsonify({"error": "session_not_found"}), 404
+    resp = jsonify(res)
+    resp.headers["Cache-Control"] = "private, no-store"
+    return resp
 
 
 @bp.post("/api/desk/sessions/<session_id>/pair-code")

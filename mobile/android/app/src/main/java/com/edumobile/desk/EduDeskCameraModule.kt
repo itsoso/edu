@@ -154,6 +154,46 @@ class EduDeskCameraModule(private val reactCtx: ReactApplicationContext) :
   }
 
   @ReactMethod
+  fun startLanPreviewServer(options: ReadableMap?, promise: Promise) {
+    val maxEdge = if (options?.hasKey("maxEdge") == true) options.getInt("maxEdge") else 720
+    val quality = if (options?.hasKey("quality") == true) options.getDouble("quality") else 0.62
+    val fps = if (options?.hasKey("fps") == true) options.getDouble("fps") else 15.0
+    Thread {
+      try {
+        promise.resolve(EduDeskCameraCoordinator.startLanPreviewServer(maxEdge, quality, fps))
+      } catch (e: Exception) {
+        promise.reject("lan_server_error", e.message ?: "Failed to start LAN preview server")
+      }
+    }.start()
+  }
+
+  @ReactMethod
+  fun stopLanPreviewServer() {
+    EduDeskCameraCoordinator.stopLanPreviewServer()
+  }
+
+  @ReactMethod
+  fun getLanPreviewStats(promise: Promise) {
+    try {
+      promise.resolve(EduDeskCameraCoordinator.getLanPreviewStats())
+    } catch (e: Exception) {
+      promise.reject("lan_stats_error", e.message ?: "Failed to read LAN stats")
+    }
+  }
+
+  @ReactMethod
+  fun getLatestLanFrameBase64(options: ReadableMap?, promise: Promise) {
+    val sinceSeq = if (options?.hasKey("sinceSeq") == true) options.getDouble("sinceSeq").toLong() else 0L
+    val maxEdge = if (options?.hasKey("maxEdge") == true) options.getInt("maxEdge") else 720
+    val quality = if (options?.hasKey("quality") == true) options.getDouble("quality") else 0.60
+    try {
+      promise.resolve(EduDeskCameraCoordinator.getLatestLanFrameBase64(sinceSeq, maxEdge, quality))
+    } catch (e: Exception) {
+      promise.reject("lan_frame_error", e.message ?: "Failed to fetch latest LAN frame")
+    }
+  }
+
+  @ReactMethod
   fun cleanupTempFile(uri: String?) {
     EduDeskCameraCoordinator.cleanupTempFileUri(reactCtx.applicationContext, uri)
   }

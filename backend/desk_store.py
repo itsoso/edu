@@ -240,6 +240,7 @@ class DeskSession:
     sheet_items: list[dict[str, Any]] = field(default_factory=list)
     pending_camera_cmd: dict[str, Any] | None = None
     pending_clean_crop: dict[str, Any] | None = None
+    rtc_signal: dict[str, Any] = field(default_factory=dict)
 
     paused: bool = False
     occluded: bool = False
@@ -278,6 +279,7 @@ class DeskSession:
             "sheet_items": list(self.sheet_items),
             "pending_camera_cmd": self.pending_camera_cmd,
             "pending_clean_crop": self.pending_clean_crop,
+            "rtc_signal": dict(self.rtc_signal) if self.rtc_signal else {},
             "paused": self.paused,
             "occluded": self.occluded,
             "ended": self.ended,
@@ -743,6 +745,166 @@ class DeskSessionStore:
             return None
         return {"x1": round(lx1, 4), "y1": round(ly1, 4), "x2": round(lx2, 4), "y2": round(ly2, 4)}
 
+    @staticmethod
+    def _reset_rtc_state(s: DeskSession) -> None:
+        prev_epoch = int((s.rtc_signal or {}).get("epoch") or 0)
+        s.rtc_signal = {
+            "epoch": prev_epoch + 1,
+            "offer": None,
+            "answer": None,
+            "mode": "",
+            "camera_ice": [],
+            "viewer_ice": [],
+            "viewer_wanted_at": 0.0,
+            "camera_ready_at": 0.0,
+        }
+
+    def post_rtc_signal(
+        self,
+        session: DeskSession | str,
+        role: str,
+        msg_type: str,
+        *,
+        epoch: int | None = None,
+        sdp: str | None = None,
+        candidate: dict[str, Any] | None = None,
+        mode: str | None = None,
+    ) -> dict[str, Any] | None:
+        """纯内存 WebRTC LAN P2P 轻量信令交换（不落主库、暂停/隐屏/结束即清空）."""
+        if role not in ("camera", "viewer"):
+            return None
+        now_ts = _now()
+        sid = self._sid(session)
+        with self._tx(write=True) as conn:
+            s = self._load(conn, sid)
+            if not s or s.ended or s.paused:
+                return None
+            if not (s.camera_settings or {}).get("live_view", False) and msg_type != "reset":
+                return None
+            rtc = dict(s.rtc_signal or {})
+            cur_epoch = int(rtc.get("epoch") or 0)
+            if not rtc:
+                rtc = {
+                    "epoch": cur_epoch,
+                    "offer": None,
+                    "answer": None,
+                    "mode": "",
+                    "camera_ice": [],
+                    "viewer_ice": [],
+                    "viewer_wanted_at": 0.0,
+                    "camera_ready_at": 0.0,
+                }
+
+            if msg_type == "reset":
+                self._reset_rtc_state(s)
+                rtc = dict(s.rtc_signal)
+            elif msg_type == "viewer_ready" and role == "viewer":
+                # 观测台发起新一轮 WebRTC 握手：推进 epoch 并清空旧 SDP/ICE，通知摄像头端发 Offer
+                new_epoch = cur_epoch + 1
+                rtc = {
+                    "epoch": new_epoch,
+                    "offer": None,
+                    "answer": None,
+                    "mode": "",
+                    "camera_ice": [],
+                    "viewer_ice": [],
+                    "viewer_wanted_at": now_ts,
+                    "camera_ready_at": 0.0,
+                }
+                s.rtc_signal = rtc
+            elif msg_type == "offer" and role == "camera":
+                clean_sdp = str(sdp or "").strip()
+                if not clean_sdp or len(clean_sdp) > 24000:
+                    return None
+                target_epoch = int(epoch) if isinstance(epoch, int) and epoch > 0 else (cur_epoch or 1)
+                if cur_epoch > 0 and target_epoch < cur_epoch:
+                    return {"stale": True, "epoch": cur_epoch}
+                clean_mode = "datachannel" if mode == "datachannel" else "video"
+                rtc["epoch"] = target_epoch
+                rtc["offer"] = clean_sdp
+                rtc["answer"] = None
+                rtc["mode"] = clean_mode
+                rtc["camera_ice"] = []
+                rtc["viewer_ice"] = []
+                rtc["camera_ready_at"] = now_ts
+                s.rtc_signal = rtc
+            elif msg_type == "answer" and role == "viewer":
+                clean_sdp = str(sdp or "").strip()
+                if not clean_sdp or len(clean_sdp) > 24000:
+                    return None
+                if epoch is not None and int(epoch) != cur_epoch:
+                    return {"stale": True, "epoch": cur_epoch}
+                rtc["answer"] = clean_sdp
+                rtc["viewer_wanted_at"] = now_ts
+                s.rtc_signal = rtc
+            elif msg_type == "ice":
+                if not isinstance(candidate, dict):
+                    return None
+                cand_str = str(candidate.get("candidate") or "")[:512]
+                if not cand_str:
+                    return None
+                if epoch is not None and int(epoch) != cur_epoch:
+                    return {"stale": True, "epoch": cur_epoch}
+                sanitized = {
+                    "candidate": cand_str,
+                    "sdpMid": str(candidate.get("sdpMid") or "")[:32] if candidate.get("sdpMid") is not None else None,
+                    "sdpMLineIndex": int(candidate["sdpMLineIndex"]) if isinstance(candidate.get("sdpMLineIndex"), int) else None,
+                }
+                key = "camera_ice" if role == "camera" else "viewer_ice"
+                arr = list(rtc.get(key) or [])
+                if len(arr) < 48:
+                    arr.append(sanitized)
+                rtc[key] = arr
+                if role == "viewer":
+                    rtc["viewer_wanted_at"] = now_ts
+                else:
+                    rtc["camera_ready_at"] = now_ts
+                s.rtc_signal = rtc
+            else:
+                return None
+
+            s.updated_at = now_ts
+            self._save(conn, s)
+            return {
+                "ok": True,
+                "epoch": int(rtc.get("epoch") or 0),
+                "mode": str(rtc.get("mode") or ""),
+            }
+
+    def get_rtc_signal(
+        self,
+        session: DeskSession | str,
+        role: str,
+        since_ice: int = 0,
+    ) -> dict[str, Any] | None:
+        if role not in ("camera", "viewer"):
+            return None
+        now_ts = _now()
+        sid = self._sid(session)
+        with self._tx(write=False) as conn:
+            s = self._load(conn, sid)
+            if not s:
+                return None
+            rtc = s.rtc_signal or {}
+            live_on = bool((s.camera_settings or {}).get("live_view", False))
+            remote_key = "viewer_ice" if role == "camera" else "camera_ice"
+            all_remote = list(rtc.get(remote_key) or [])
+            start_idx = max(0, min(int(since_ice or 0), len(all_remote)))
+            viewer_wanted = (now_ts - float(rtc.get("viewer_wanted_at") or 0.0)) <= 25.0
+            return {
+                "epoch": int(rtc.get("epoch") or 0),
+                "offer": rtc.get("offer") if (live_on and not s.paused and not s.ended) else None,
+                "answer": rtc.get("answer") if (live_on and not s.paused and not s.ended) else None,
+                "mode": str(rtc.get("mode") or ""),
+                "viewer_wanted": bool(viewer_wanted and live_on and not s.paused and not s.ended),
+                "camera_ready": bool(rtc.get("offer") and live_on and not s.paused and not s.ended),
+                "remote_ice": all_remote[start_idx:] if (live_on and not s.paused and not s.ended) else [],
+                "next_ice_idx": len(all_remote),
+                "live_view": live_on,
+                "paused": s.paused,
+                "ended": s.ended,
+            }
+
     def update_camera_telemetry(
         self,
         session: DeskSession | str,
@@ -946,6 +1108,7 @@ class DeskSessionStore:
                 cfg = dict(s.camera_settings or {})
                 cfg["live_view"] = False
                 s.camera_settings = cfg
+                self._reset_rtc_state(s)
                 conn.execute(
                     "DELETE FROM desk_frames WHERE session_id = ? AND kind = 'live'",
                     (s.session_id,),
@@ -1073,6 +1236,7 @@ class DeskSessionStore:
                         (session_id,),
                     )
                     s.has_live_frame = False
+                    self._reset_rtc_state(s)
             s.camera_settings = cfg
 
             # 旋转角度变更时，立刻在内存中顺时针旋转已有实时帧与预览帧，让 iPad/Web ~200ms 立即看到转正后的画面
@@ -1394,6 +1558,7 @@ class DeskSessionStore:
         s.sheet_items = []
         s.pair_code = ""
         s.pair_code_expires_at = 0.0
+        self._reset_rtc_state(s)
         if s.problem:
             s.problem.wipe_ephemeral()
         conn.execute("DELETE FROM desk_frames WHERE session_id = ?", (s.session_id,))
@@ -1507,6 +1672,7 @@ class DeskSessionStore:
                 cfg = dict(s.camera_settings or {})
                 cfg["live_view"] = False
                 s.camera_settings = cfg
+                self._reset_rtc_state(s)
             if s.problem:
                 if s.paused:
                     s.problem.draft_frame_count = 0

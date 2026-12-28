@@ -5,6 +5,7 @@ import renderer, { act } from 'react-test-renderer'
 import CuratorBlock from '../src/components/CuratorBlock'
 import DeskCleanCropModal from '../src/components/DeskCleanCropModal'
 import DeskLiveCameraView from '../src/components/DeskLiveCameraView'
+import { toMobileLanMjpegUrl } from '../src/components/DeskWebRtcBridge'
 import DeskLiveStatusStrip from '../src/components/DeskLiveStatusStrip'
 import DeskYesterdayReviewCard from '../src/components/DeskYesterdayReviewCard'
 import ImageLightboxModal from '../src/components/ImageLightboxModal'
@@ -335,6 +336,58 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
       'Desk',
       expect.objectContaining({ redoMistakeId: 45, redoMode: 'fading_1' })
     )
+    act(() => tree.unmount())
+  })
+
+  it('Build 54: DeskLiveCameraView 在局域网地址可用时优先使用 15fps MJPEG 直连并在超时后自动回退云中继', () => {
+    expect(toMobileLanMjpegUrl('http://192.168.31.18:54321/frame.jpg?token=tok123')).toBe(
+      'http://192.168.31.18:54321/stream.mjpeg?token=tok123'
+    )
+    expect(toMobileLanMjpegUrl('https://edu.executor.life/frame.jpg?token=tok123')).toBeNull()
+
+    const metaSpy = jest.spyOn(api, 'getDeskLiveFrameMeta').mockResolvedValue({
+      has_live_frame: true,
+      live_revision: 8,
+      live_view: true,
+      camera_connected: true,
+      paused: false,
+      ended: false,
+      rotation: 0,
+    })
+
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskLiveCameraView
+          sessionId="sid_lan_mjpeg"
+          authToken="tok"
+          cameraConnected
+          paused={false}
+          lanPreviewUrl="http://192.168.31.18:54321/frame.jpg?token=tok123"
+          cameraSettings={{ zoom: 1, rotation: 0, dim_screen: false, exposure: 'standard', live_view: true }}
+          onToggleLiveView={jest.fn()}
+          onUpdateCameraSettings={jest.fn()}
+        />
+      )
+    })
+
+    // 局域网 MJPEG 模式挂起时，不打扰云中继轮询，且内嵌 WebView 指向 stream.mjpeg
+    const wv = tree.root.findByType('WebView' as any)
+    expect(wv.props.source.html).toContain('http://192.168.31.18:54321/stream.mjpeg?token=tok123')
+    expect(metaSpy).not.toHaveBeenCalled()
+
+    // 模拟首帧就绪 -> 顶栏展示 ⚡ 局域网 MJPEG · 15fps
+    act(() => {
+      wv.props.onMessage({ nativeEvent: { data: JSON.stringify({ type: 'ready', width: 720, height: 540 }) } })
+    })
+    expect(extractText(tree.root)).toContain('⚡ 局域网 MJPEG · 15fps')
+
+    // 模拟离开局域网超时 -> 自动切回云中继拉帧并展示 ⚡ 试直连
+    act(() => {
+      wv.props.onMessage({ nativeEvent: { data: JSON.stringify({ type: 'error', reason: 'timeout' }) } })
+    })
+    expect(metaSpy).toHaveBeenCalledWith('sid_lan_mjpeg')
+    expect(extractText(tree.root)).toContain('⚡ 试直连')
     act(() => tree.unmount())
   })
 })

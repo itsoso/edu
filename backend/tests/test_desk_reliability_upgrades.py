@@ -542,3 +542,113 @@ def test_llm_chat_disable_thinking_and_400_fallback(monkeypatch):
     assert len(seen_payloads) == 2
     assert seen_payloads[0].get("enable_thinking") is False
     assert "enable_thinking" not in seen_payloads[1]
+
+
+def test_desk_rtc_signaling_lifecycle_and_privacy(client, helpers):
+    """Build 54: WebRTC 局域网 P2P 信令握手、增量 ICE、角色隔离与隐屏即清空."""
+    helpers.register_student(client, username="rtc_signal_kid")
+    sess = client.post("/api/desk/sessions", json={}).get_json()
+    sid = sess["session_id"]
+    pair = client.post("/api/desk/pair", json={"code": sess["pair_code"], "client": "ios-app"}).get_json()
+    cam_tok = pair["camera_token"]
+    cam_hdr = {"X-Desk-Camera-Token": cam_tok}
+
+    # live_view 未开时拒绝发起信令
+    r_closed = client.post(f"/api/desk/sessions/{sid}/rtc/signal", json={"role": "viewer", "type": "viewer_ready"})
+    assert r_closed.status_code == 409
+
+    # 开启实时画面
+    r_on = client.post(f"/api/desk/sessions/{sid}/camera-settings", json={"live_view": True})
+    assert r_on.status_code == 200
+    assert "rtc_signal" not in r_on.get_json()
+
+    # 摄像头 token 禁止冒充 viewer
+    r_spoof = client.post(
+        f"/api/desk/sessions/{sid}/rtc/signal",
+        json={"role": "viewer", "type": "viewer_ready"},
+        headers=cam_hdr,
+    )
+    assert r_spoof.status_code == 403
+
+    # 1. Viewer 发起 viewer_ready
+    r_vr = client.post(f"/api/desk/sessions/{sid}/rtc/signal", json={"role": "viewer", "type": "viewer_ready"})
+    assert r_vr.status_code == 200
+    epoch = r_vr.get_json()["epoch"]
+    assert epoch >= 1
+
+    # 2. Camera 感知 viewer_wanted 并上传 offer + ICE
+    sig_cam = client.get(f"/api/desk/sessions/{sid}/rtc/signal?role=camera", headers=cam_hdr).get_json()
+    assert sig_cam["viewer_wanted"] is True
+    assert sig_cam["epoch"] == epoch
+
+    r_off = client.post(
+        f"/api/desk/sessions/{sid}/rtc/signal",
+        json={"role": "camera", "type": "offer", "epoch": epoch, "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n", "mode": "datachannel"},
+        headers=cam_hdr,
+    )
+    assert r_off.status_code == 200
+    assert r_off.get_json()["mode"] == "datachannel"
+
+    r_cice = client.post(
+        f"/api/desk/sessions/{sid}/rtc/signal",
+        json={"role": "camera", "type": "ice", "epoch": epoch, "candidate": {"candidate": "candidate:1 1 UDP 2122252543 192.168.1.50 51234 typ host", "sdpMid": "0", "sdpMLineIndex": 0}},
+        headers=cam_hdr,
+    )
+    assert r_cice.status_code == 200
+
+    # 3. Viewer 拉取 offer + 增量 ICE，再回传 answer + ICE
+    sig_v1 = client.get(f"/api/desk/sessions/{sid}/rtc/signal?role=viewer&since_ice=0").get_json()
+    assert sig_v1["mode"] == "datachannel"
+    assert sig_v1["offer"].startswith("v=0")
+    assert len(sig_v1["remote_ice"]) == 1
+    assert sig_v1["next_ice_idx"] == 1
+
+    sig_v2 = client.get(f"/api/desk/sessions/{sid}/rtc/signal?role=viewer&since_ice=1").get_json()
+    assert sig_v2["remote_ice"] == []
+
+    r_ans = client.post(
+        f"/api/desk/sessions/{sid}/rtc/signal",
+        json={"role": "viewer", "type": "answer", "epoch": epoch, "sdp": "v=0\r\no=- 2 1 IN IP4 127.0.0.1\r\n"},
+    )
+    assert r_ans.status_code == 200
+    assert client.post(
+        f"/api/desk/sessions/{sid}/rtc/signal",
+        json={"role": "viewer", "type": "ice", "epoch": epoch, "candidate": {"candidate": "candidate:2 1 UDP 2122252543 192.168.1.60 54321 typ host", "sdpMid": "0", "sdpMLineIndex": 0}},
+    ).status_code == 200
+
+    sig_cam2 = client.get(f"/api/desk/sessions/{sid}/rtc/signal?role=camera&since_ice=0", headers=cam_hdr).get_json()
+    assert sig_cam2["answer"].startswith("v=0")
+    assert len(sig_cam2["remote_ice"]) == 1
+
+    # 4. 关闭实时画面（专注隐屏）立即清空内存中所有 SDP/ICE
+    assert client.post(f"/api/desk/sessions/{sid}/camera-settings", json={"live_view": False}).status_code == 200
+    sig_after = client.get(f"/api/desk/sessions/{sid}/rtc/signal?role=viewer").get_json()
+    assert sig_after["offer"] is None
+    assert sig_after["answer"] is None
+    assert sig_after["viewer_wanted"] is False
+    assert sig_after["remote_ice"] == []
+
+
+def test_desk_cam_bridge_mjpeg_stream_endpoint():
+    """Build 54: 硬件摄像头桥接 _LanMjpegServer 暴露 /stream.mjpeg 持续流端点."""
+    import urllib.request
+    from desk_cam_bridge import _LanMjpegServer
+
+    srv = _LanMjpegServer(host="127.0.0.1", port=0, token="testtok")
+    srv.start()
+    assert srv._httpd is not None
+    bound_port = srv._httpd.server_port
+    fake_jpg = b"\xff\xd8\xff\xe0FAKEJPEGDATA\xff\xd9"
+    srv.set_frame(fake_jpg, active=True)
+    mjpeg_url = f"http://127.0.0.1:{bound_port}/stream.mjpeg?token=testtok"
+    try:
+        with urllib.request.urlopen(mjpeg_url, timeout=3) as resp:
+            ctype = resp.headers.get("Content-Type", "")
+            assert "multipart/x-mixed-replace" in ctype
+            assert "boundary=eduframe" in ctype
+            chunk = resp.read1(256)
+            assert b"--eduframe" in chunk
+            assert fake_jpg in chunk
+    finally:
+        srv.stop()
+

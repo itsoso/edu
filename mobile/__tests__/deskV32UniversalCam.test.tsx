@@ -527,10 +527,11 @@ describe('Build 32 双角色持久化、实时画面窗与硬件摄像头桥接�
       await Promise.resolve()
     })
 
-    // 模拟局域网连续 2 次错误后自动回退云中继，并出现「⚡ 试直连」
-    const imgs = tree.root.findAllByType(require('react-native').Image)
-    // 先等一帧渲染出 Image 或先触发 cloud fallback 测试：给 slot0 onLoad 前点图需先 liveReady
-    // 构造一个已触发 slot0/1 的场景（用 fake timers 或推进 250ms）
+    // Build 54: 局域网地址可用时优先挂 15fps MJPEG WebView；若 MJPEG img_error 降级到 /frame.jpg 单帧轮询
+    const mjpegWv = tree.root.findByType('WebView' as any)
+    await act(async () => {
+      mjpegWv.props.onMessage({ nativeEvent: { data: JSON.stringify({ type: 'error', reason: 'img_error' }) } })
+    })
     await act(async () => {
       await new Promise((r) => setTimeout(r, 260))
     })
@@ -543,21 +544,18 @@ describe('Build 32 双角色持久化、实时画面窗与硬件摄像头桥接�
     })
     expect(findByText(tree.root, '试直连').length).toBeGreaterThan(0)
 
-    // 点击重试直连，徽章恢复尝试状态
+    // 点击重试直连，徽章恢复尝试状态（重新尝试 MJPEG 直连）
     await act(async () => {
       findPressableWithText(tree.root, '试直连').props.onPress()
     })
     expect(findByText(tree.root, '试直连').length).toBe(0)
 
-    // 模拟加载出图后轻点画面 -> 切换「大题含图」-> 点击「只定格框中这题」
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 260))
-    })
-    const loadedImgs = tree.root.findAllByType(require('react-native').Image)
+    // 模拟 MJPEG 首帧加载完成 -> 轻点画面 -> 切换「大题含图」-> 点击「只定格框中这题」
+    const retryWv = tree.root.findByType('WebView' as any)
     const viewport = tree.root.find((n) => typeof n.props?.onLayout === 'function' && typeof n.props?.onPress === 'function')
     await act(async () => {
       viewport.props.onLayout({ nativeEvent: { layout: { width: 400, height: 220 } } })
-      loadedImgs[0].props.onLoad({ nativeEvent: { source: { width: 800, height: 440 } } })
+      retryWv.props.onMessage({ nativeEvent: { data: JSON.stringify({ type: 'ready', width: 800, height: 440 }) } })
     })
     await act(async () => {
       viewport.props.onPress({ nativeEvent: { locationX: 200, locationY: 110 } })

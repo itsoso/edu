@@ -8,6 +8,11 @@ import DeskWebLiveView from '../../components/DeskWebLiveView'
 import TutorCard from '../../components/TutorCard'
 import DeskCamera from '../DeskCamera'
 import { api } from '../../api'
+import {
+  chunkBinaryFrame,
+  DeskFrameReassembler,
+  toLanMjpegUrl,
+} from '../../lib/deskWebRtc'
 
 const mockUseAuth = vi.fn()
 vi.mock('../../auth', () => ({
@@ -1985,5 +1990,31 @@ describe('Desk (下一笔 iPad 副屏)', () => {
 
     expect(await screen.findByText('🎓 讲给 AI')).toBeInTheDocument()
     expect(screen.queryByText('🖋️ 上灯杆重做')).not.toBeInTheDocument()
+  })
+
+  it('Build 54: WebRTC 二进制 JPEG 分片重组器支持乱序重组、丢弃旧残帧与 LAN MJPEG URL 推导', () => {
+    expect(toLanMjpegUrl('http://192.168.1.50:51234/frame.jpg?token=abc123')).toBe(
+      'http://192.168.1.50:51234/stream.mjpeg?token=abc123'
+    )
+    expect(toLanMjpegUrl('https://edu.executor.life/frame.jpg?token=abc')).toBeNull()
+    expect(toLanMjpegUrl(null)).toBeNull()
+
+    const payload = new Uint8Array(35000)
+    for (let i = 0; i < payload.length; i++) payload[i] = i % 251
+    const chunks = chunkBinaryFrame(10, payload, 16000)
+    expect(chunks.length).toBe(3)
+
+    const reassembler = new DeskFrameReassembler()
+    const staleChunks = chunkBinaryFrame(9, new Uint8Array(20000), 16000)
+    expect(reassembler.push(staleChunks[0])).toBeNull()
+    expect(reassembler.push(chunks[2])).toBeNull()
+    expect(reassembler.push(chunks[0])).toBeNull()
+    const assembled = reassembler.push(chunks[1])
+    expect(assembled).not.toBeNull()
+    expect(assembled!.byteLength).toBe(payload.byteLength)
+    expect(assembled![0]).toBe(payload[0])
+    expect(assembled![payload.length - 1]).toBe(payload[payload.length - 1])
+
+    expect(reassembler.push(staleChunks[1])).toBeNull()
   })
 })

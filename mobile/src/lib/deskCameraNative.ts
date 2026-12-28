@@ -27,6 +27,33 @@ export type DeskDeviceTelemetry = {
   thermal: 'nominal' | 'fair' | 'serious' | 'critical'
 }
 
+export type DeskLanPreviewStartResult = {
+  running: boolean
+  reason?: string
+  ip?: string
+  port?: number
+  frameUrl?: string
+  mjpegUrl?: string
+}
+
+export type DeskLanPreviewStats = {
+  running: boolean
+  activeStreams: number
+  framesServed: number
+  recentViewerMs: number
+  frameUrl?: string
+  mjpegUrl?: string
+}
+
+export type DeskLanFrameBase64 = {
+  unchanged: boolean
+  seq: number
+  width?: number
+  height?: number
+  bytes?: number
+  base64?: string
+}
+
 type NativeCameraModuleType = {
   setIdleTimerDisabled: (disabled: boolean) => void
   startCamera: (options: { scanQr?: boolean }) => Promise<boolean>
@@ -49,6 +76,18 @@ type NativeCameraModuleType = {
     maxEdge?: number
     quality?: number
   }) => Promise<CapturedStillFile>
+  startLanPreviewServer?: (options: {
+    maxEdge?: number
+    quality?: number
+    fps?: number
+  }) => Promise<DeskLanPreviewStartResult>
+  stopLanPreviewServer?: () => void
+  getLanPreviewStats?: () => Promise<DeskLanPreviewStats>
+  getLatestLanFrameBase64?: (options: {
+    sinceSeq?: number
+    maxEdge?: number
+    quality?: number
+  }) => Promise<DeskLanFrameBase64>
   cleanupTempFile?: (uri: string) => void
   getDeviceTelemetry?: () => Promise<DeskDeviceTelemetry>
   saveBase64TempFile?: (b64: string, filename: string) => Promise<CapturedStillFile>
@@ -168,6 +207,65 @@ export const deskCameraNative = {
     return rawModule.grabLiveFrameFile({
       maxEdge: opts?.maxEdge ?? 720,
       quality: opts?.quality ?? 0.58,
+    })
+  },
+
+  supportsLanPreviewServer(): boolean {
+    return typeof rawModule?.startLanPreviewServer === 'function'
+  },
+
+  async startLanPreviewServer(opts?: {
+    maxEdge?: number
+    quality?: number
+    fps?: number
+  }): Promise<DeskLanPreviewStartResult> {
+    if (!rawModule?.startLanPreviewServer) {
+      return { running: false, reason: 'unsupported' }
+    }
+    try {
+      return await rawModule.startLanPreviewServer({
+        maxEdge: opts?.maxEdge ?? 720,
+        quality: opts?.quality ?? 0.62,
+        fps: opts?.fps ?? 15,
+      })
+    } catch {
+      return { running: false, reason: 'error' }
+    }
+  },
+
+  stopLanPreviewServer(): void {
+    try {
+      rawModule?.stopLanPreviewServer?.()
+    } catch {
+      /* ignore */
+    }
+  },
+
+  async getLanPreviewStats(): Promise<DeskLanPreviewStats | null> {
+    if (typeof rawModule?.getLanPreviewStats !== 'function') return null
+    try {
+      return await rawModule.getLanPreviewStats()
+    } catch {
+      return null
+    }
+  },
+
+  supportsLatestLanFrameBase64(): boolean {
+    return typeof rawModule?.getLatestLanFrameBase64 === 'function'
+  },
+
+  async getLatestLanFrameBase64(opts?: {
+    sinceSeq?: number
+    maxEdge?: number
+    quality?: number
+  }): Promise<DeskLanFrameBase64> {
+    if (!rawModule?.getLatestLanFrameBase64) {
+      return { unchanged: true, seq: opts?.sinceSeq ?? 0 }
+    }
+    return rawModule.getLatestLanFrameBase64({
+      sinceSeq: opts?.sinceSeq ?? 0,
+      maxEdge: opts?.maxEdge ?? 720,
+      quality: opts?.quality ?? 0.6,
     })
   },
 

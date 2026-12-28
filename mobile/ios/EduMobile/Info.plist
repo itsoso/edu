@@ -34,6 +34,8 @@
 	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>拍摄试卷照片用于 AI 识别错题、作文批改，或用于「下一笔」数学纸笔俯拍与扫码配对（不录视频、不拍人脸）</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于同一 Wi-Fi 下的「下一笔」手机相机与 iPad 观测台低延迟局域网直连预览</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>从相册选择试卷或作文照片上传</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>

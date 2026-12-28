@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api, DeskCameraExposure } from '../api'
+import { DeskRtcConnectionStatus, DeskWebRtcOfferer, isWebRtcSupported } from '../lib/deskWebRtc'
 
 type PairedInfo = {
   sessionId: string
@@ -178,6 +179,7 @@ export default function DeskCamera() {
   const [rotation, setRotation] = useState<RotationDeg>(initialPrefs.rotation)
   const [exposure, setExposure] = useState<DeskCameraExposure>(initialPrefs.exposure)
   const [remoteLiveView, setRemoteLiveView] = useState(false)
+  const [rtcStatus, setRtcStatus] = useState<DeskRtcConnectionStatus>('idle')
   const [lastLiveRttMs, setLastLiveRttMs] = useState<number | null>(null)
   const [remotePaused, setRemotePaused] = useState(false)
   const [remoteEnded, setRemoteEnded] = useState(false)
@@ -216,6 +218,7 @@ export default function DeskCamera() {
   const sheetInFlightRef = useRef(false)
   const livePushInFlightRef = useRef(false)
   const livePushGenRef = useRef(0)
+  const rtcConnectedRef = useRef(false)
   const lastReportedBatRef = useRef<{ pct: number | null; charging: boolean } | null>(null)
   const wakeLockGenRef = useRef(0)
   const lastRemoteSettingsKeyRef = useRef<string>('1:0:false:standard:false')
@@ -624,7 +627,78 @@ export default function DeskCamera() {
     }
   }, [paired, remoteEnded])
 
-  // 按需实时画面推流：仅在观测台开启 live_view 时以裸 JPEG Blob 直传 + RTT 自适应节流（隐屏/暂停/切后台零流量）
+  // 局域网 P2P WebRTC 20fps 视频直推：使用 720p 离屏 Canvas 实时套用变焦/旋转/曝光，切角度零重协商
+  useEffect(() => {
+    if (!paired || remoteEnded || remotePaused || !remoteLiveView || !cameraReady || !isWebRtcSupported()) {
+      rtcConnectedRef.current = false
+      setRtcStatus('idle')
+      return
+    }
+    let stopped = false
+    let rafId: number | null = null
+    let lastDrawMs = 0
+    let canvasStream: MediaStream | null = null
+    const canvas = document.createElement('canvas')
+    canvas.width = 720
+    canvas.height = 540
+    const ctx = canvas.getContext('2d')
+
+    const drawLoop = (now: number) => {
+      if (stopped) return
+      if (document.visibilityState === 'visible' && now - lastDrawMs >= 50) {
+        const v = videoRef.current
+        if (v && v.videoWidth && v.videoHeight && ctx) {
+          const curZoom = zoomRef.current
+          const curRot = rotationRef.current
+          const croppedW = v.videoWidth / curZoom
+          const croppedH = v.videoHeight / curZoom
+          const logicalW = curRot === 90 || curRot === 270 ? croppedH : croppedW
+          const logicalH = curRot === 90 || curRot === 270 ? croppedW : croppedH
+          const scale = Math.min(1, 720 / Math.max(logicalW, logicalH))
+          const outW = Math.max(2, Math.round((logicalW * scale) / 2) * 2)
+          const outH = Math.max(2, Math.round((logicalH * scale) / 2) * 2)
+          if (canvas.width !== outW || canvas.height !== outH) {
+            canvas.width = outW
+            canvas.height = outH
+          }
+          drawZoomedRotatedFrame(ctx, v, outW, outH, curZoom, curRot, exposureRef.current)
+          lastDrawMs = now
+        }
+      }
+      rafId = window.requestAnimationFrame(drawLoop)
+    }
+
+    const captureFn = (canvas as HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream }).captureStream
+    if (typeof captureFn === 'function' && ctx) {
+      rafId = window.requestAnimationFrame(drawLoop)
+      canvasStream = captureFn.call(canvas, 20)
+    }
+
+    const offerer = new DeskWebRtcOfferer({
+      sessionId: paired.sessionId,
+      cameraToken: paired.cameraToken,
+      getStream: () => canvasStream || streamRef.current,
+      onStateChange: (st) => {
+        if (stopped || !mountedRef.current) return
+        rtcConnectedRef.current = st === 'connected'
+        setRtcStatus(st)
+      },
+    })
+    offerer.start()
+
+    return () => {
+      stopped = true
+      rtcConnectedRef.current = false
+      if (rafId !== null) window.cancelAnimationFrame(rafId)
+      offerer.stop()
+      if (canvasStream) {
+        canvasStream.getTracks().forEach((t) => t.stop())
+      }
+      if (mountedRef.current) setRtcStatus('idle')
+    }
+  }, [paired, remoteEnded, remotePaused, remoteLiveView, cameraReady])
+
+  // 按需实时画面推流：仅在观测台开启 live_view 时以裸 JPEG Blob 直传 + RTT 自适应节流（WebRTC 直连时自动降频为 5s 兜底）
   useEffect(() => {
     if (!paired || remoteEnded || remotePaused || !remoteLiveView || !cameraReady) {
       setLastLiveRttMs(null)
@@ -636,7 +710,7 @@ export default function DeskCamera() {
 
     const pushOnce = async () => {
       if (cancelled) return
-      let nextDelayMs = 600
+      let nextDelayMs = rtcConnectedRef.current ? 5000 : 600
       if (
         document.visibilityState === 'visible' &&
         !remotePausedRef.current &&
@@ -656,7 +730,9 @@ export default function DeskCamera() {
             if (!cancelled && mountedRef.current) {
               setLastLiveRttMs(rtt)
             }
-            nextDelayMs = Math.max(550, Math.min(4000, Math.round(rtt * 1.4)))
+            nextDelayMs = rtcConnectedRef.current
+              ? 5000
+              : Math.max(550, Math.min(4000, Math.round(rtt * 1.4)))
           }
         } catch (err: any) {
           if (err?.status === 401 && !cancelled) {
@@ -1067,7 +1143,9 @@ export default function DeskCamera() {
               <div className="px-3 py-1.5 text-[11px] text-emerald-200/80">
                 下方：草稿与作答区 · 已同步 {draftCount} 帧
                 {remoteLiveView
-                  ? ` · ● 实时流${lastLiveRttMs !== null ? ` ${lastLiveRttMs}ms` : ''}`
+                  ? rtcStatus === 'connected'
+                    ? ' · ⚡ WebRTC 局域网直连'
+                    : ` · ● 实时流${lastLiveRttMs !== null ? ` ${lastLiveRttMs}ms` : ''}`
                   : ''}
                 {remotePaused ? ' · 观测台已暂停' : ''}
               </div>

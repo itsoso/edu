@@ -50,21 +50,31 @@ import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.regex.Pattern
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 object EduDeskCameraCoordinator {
   private const val REQ_CAMERA_PERMISSION = 41021
@@ -72,12 +82,36 @@ object EduDeskCameraCoordinator {
   private val mainHandler = Handler(Looper.getMainLooper())
   private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor()
   private val processingExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+  private val lanEncodeExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+  private val lanAcceptExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+  private val lanClientPool: ExecutorService = Executors.newFixedThreadPool(6)
 
   private val previewViews = CopyOnWriteArraySet<PreviewView>()
   private val atomicQrScan = AtomicBoolean(false)
   private val atomicPaused = AtomicBoolean(false)
   private val atomicRunning = AtomicBoolean(false)
   private val qrBusy = AtomicBoolean(false)
+
+  // Built-in LAN HTTP/MJPEG direct server + shared WebRTC DataChannel frame buffer
+  private val lanLock = Object()
+  private val lanServerActive = AtomicBoolean(false)
+  private val lanEncodeBusy = AtomicBoolean(false)
+  private val lanLatestSeq = AtomicLong(0L)
+  private val lanLastEncodeMs = AtomicLong(0L)
+  private val lanLastViewerMs = AtomicLong(0L)
+  private val lanRtcFeedLastMs = AtomicLong(0L)
+  private val lanActiveStreams = AtomicInteger(0)
+  private val lanFramesServed = AtomicLong(0L)
+  @Volatile private var lanTargetMaxEdge: Int = 720
+  @Volatile private var lanTargetQuality: Int = 62
+  @Volatile private var lanMinIntervalMs: Long = 65L
+  private var lanServerSocket: ServerSocket? = null
+  private var lanToken: String? = null
+  private var lanLocalIp: String? = null
+  private var lanPort: Int = 0
+  private var lanLatestJpeg: ByteArray? = null
+  private var lanLatestWidth: Int = 0
+  private var lanLatestHeight: Int = 0
 
   @Volatile var eventSink: ((WritableMap) -> Unit)? = null
 
@@ -258,6 +292,7 @@ object EduDeskCameraCoordinator {
     atomicQrScan.set(false)
     atomicPaused.set(true)
     atomicRunning.set(false)
+    stopLanPreviewServer()
     pendingLiveRequest.getAndSet(null)?.onError?.invoke("camera_stopped", "Camera stopped")
     unregisterThermalListener()
     resetDiffState()
@@ -280,7 +315,397 @@ object EduDeskCameraCoordinator {
 
   fun setPaused(paused: Boolean) {
     atomicPaused.set(paused)
-    if (paused) resetDiffState()
+    if (paused) {
+      stopLanPreviewServer()
+      resetDiffState()
+    }
+  }
+
+  private fun isRfc1918IPv4(addr: Inet4Address): Boolean {
+    val bytes = addr.address
+    if (bytes.size != 4) return false
+    val b0 = bytes[0].toInt() and 0xFF
+    val b1 = bytes[1].toInt() and 0xFF
+    return b0 == 10 || (b0 == 172 && b1 in 16..31) || (b0 == 192 && b1 == 168)
+  }
+
+  private fun detectLocalWifiIPv4(): String? {
+    var preferred: String? = null
+    var fallback: String? = null
+    try {
+      val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
+      while (ifaces.hasMoreElements()) {
+        val iface = ifaces.nextElement()
+        if (!iface.isUp || iface.isLoopback) continue
+        val name = (iface.name ?: "").lowercase()
+        val addrs = iface.inetAddresses
+        while (addrs.hasMoreElements()) {
+          val a = addrs.nextElement()
+          if (a !is Inet4Address || !isRfc1918IPv4(a)) continue
+          val ip = a.hostAddress ?: continue
+          if (name.startsWith("wlan") || name.startsWith("eth") || name.startsWith("ap")) {
+            preferred = ip
+            break
+          } else if (fallback == null) {
+            fallback = ip
+          }
+        }
+        if (preferred != null) break
+      }
+    } catch (_: Exception) {
+    }
+    return preferred ?: fallback
+  }
+
+  private fun generateHexToken(): String {
+    val bytes = ByteArray(16)
+    SecureRandom().nextBytes(bytes)
+    val sb = StringBuilder(32)
+    for (b in bytes) {
+      sb.append(String.format("%02x", b.toInt() and 0xFF))
+    }
+    return sb.toString()
+  }
+
+  private fun constantTimeEquals(a: String?, b: String?): Boolean {
+    if (a.isNullOrEmpty() || b.isNullOrEmpty()) return false
+    return MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
+  }
+
+  fun startLanPreviewServer(maxEdge: Int, quality: Double, fps: Double): WritableMap {
+    lanTargetMaxEdge = max(320, min(1280, if (maxEdge > 0) maxEdge else 720))
+    lanTargetQuality = ((if (quality > 0) quality else 0.62) * 100.0).roundToInt().coerceIn(38, 88)
+    val clampedFps = (if (fps > 0) fps else 15.0).coerceIn(4.0, 24.0)
+    lanMinIntervalMs = (1000.0 / clampedFps).roundToLong().coerceAtLeast(40L)
+
+    val ip = detectLocalWifiIPv4()
+    if (ip == null) {
+      stopLanPreviewServer()
+      return Arguments.createMap().apply {
+        putBoolean("running", false)
+        putString("reason", "no_lan_ip")
+      }
+    }
+
+    synchronized(lanLock) {
+      if (lanServerActive.get() && lanServerSocket != null && !lanServerSocket!!.isClosed &&
+        lanLocalIp == ip && lanPort > 0 && !lanToken.isNullOrEmpty()
+      ) {
+        val tok = lanToken!!
+        val port = lanPort
+        lanLastViewerMs.set(System.currentTimeMillis())
+        return Arguments.createMap().apply {
+          putBoolean("running", true)
+          putString("ip", ip)
+          putInt("port", port)
+          putString("frameUrl", "http://$ip:$port/frame.jpg?token=$tok")
+          putString("mjpegUrl", "http://$ip:$port/stream.mjpeg?token=$tok")
+        }
+      }
+    }
+
+    stopLanPreviewServer()
+
+    val serverSock = try {
+      ServerSocket(0).apply { reuseAddress = true }
+    } catch (_: Exception) {
+      return Arguments.createMap().apply {
+        putBoolean("running", false)
+        putString("reason", "bind_failed")
+      }
+    }
+    val port = serverSock.localPort
+    val token = generateHexToken()
+    synchronized(lanLock) {
+      lanServerSocket = serverSock
+      lanPort = port
+      lanLocalIp = ip
+      lanToken = token
+      lanLatestJpeg = null
+      lanLatestWidth = 0
+      lanLatestHeight = 0
+      lanLatestSeq.set(0L)
+      lanFramesServed.set(0L)
+      lanLastViewerMs.set(System.currentTimeMillis())
+      lanServerActive.set(true)
+    }
+
+    lanAcceptExecutor.execute {
+      while (lanServerActive.get() && !serverSock.isClosed) {
+        val client = try {
+          serverSock.accept()
+        } catch (_: Exception) {
+          break
+        }
+        if (!lanServerActive.get()) {
+          try {
+            client.close()
+          } catch (_: Exception) {
+          }
+          break
+        }
+        lanClientPool.execute { handleLanClientSocket(client, token) }
+      }
+    }
+
+    return Arguments.createMap().apply {
+      putBoolean("running", true)
+      putString("ip", ip)
+      putInt("port", port)
+      putString("frameUrl", "http://$ip:$port/frame.jpg?token=$token")
+      putString("mjpegUrl", "http://$ip:$port/stream.mjpeg?token=$token")
+    }
+  }
+
+  fun stopLanPreviewServer() {
+    lanServerActive.set(false)
+    lanRtcFeedLastMs.set(0L)
+    val sockToClose: ServerSocket?
+    synchronized(lanLock) {
+      sockToClose = lanServerSocket
+      lanServerSocket = null
+      lanPort = 0
+      lanLocalIp = null
+      lanToken = null
+      lanLatestJpeg = null
+      lanLatestWidth = 0
+      lanLatestHeight = 0
+      lanLatestSeq.set(0L)
+      lanLock.notifyAll()
+    }
+    try {
+      sockToClose?.close()
+    } catch (_: Exception) {
+    }
+  }
+
+  fun getLanPreviewStats(): WritableMap {
+    val running = lanServerActive.get()
+    val lastViewer = lanLastViewerMs.get()
+    val recentMs = if (lastViewer > 0L) max(0L, System.currentTimeMillis() - lastViewer).toInt() else -1
+    var frameUrl = ""
+    var mjpegUrl = ""
+    synchronized(lanLock) {
+      if (running && !lanLocalIp.isNullOrEmpty() && lanPort > 0 && !lanToken.isNullOrEmpty()) {
+        frameUrl = "http://$lanLocalIp:$lanPort/frame.jpg?token=$lanToken"
+        mjpegUrl = "http://$lanLocalIp:$lanPort/stream.mjpeg?token=$lanToken"
+      }
+    }
+    return Arguments.createMap().apply {
+      putBoolean("running", running)
+      putInt("activeStreams", lanActiveStreams.get())
+      putDouble("framesServed", lanFramesServed.get().toDouble())
+      putInt("recentViewerMs", recentMs)
+      putString("frameUrl", frameUrl)
+      putString("mjpegUrl", mjpegUrl)
+    }
+  }
+
+  fun getLatestLanFrameBase64(sinceSeq: Long, maxEdge: Int, quality: Double): WritableMap {
+    if (atomicPaused.get() || !atomicRunning.get()) {
+      return Arguments.createMap().apply {
+        putBoolean("unchanged", true)
+        putDouble("seq", 0.0)
+      }
+    }
+    if (maxEdge > 0) lanTargetMaxEdge = max(320, min(1280, maxEdge))
+    if (quality > 0) lanTargetQuality = (quality * 100.0).roundToInt().coerceIn(38, 88)
+    val now = System.currentTimeMillis()
+    lanLastViewerMs.set(now)
+    lanRtcFeedLastMs.set(now)
+
+    var jpg: ByteArray? = null
+    var curSeq: Long
+    var w = 0
+    var h = 0
+    synchronized(lanLock) {
+      curSeq = lanLatestSeq.get()
+      if (curSeq > 0L && curSeq != sinceSeq) {
+        jpg = lanLatestJpeg
+        w = lanLatestWidth
+        h = lanLatestHeight
+      }
+    }
+    val bytes = jpg
+    if (bytes == null || bytes.isEmpty() || curSeq == 0L || curSeq == sinceSeq) {
+      return Arguments.createMap().apply {
+        putBoolean("unchanged", true)
+        putDouble("seq", curSeq.toDouble())
+      }
+    }
+    val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+    return Arguments.createMap().apply {
+      putBoolean("unchanged", false)
+      putDouble("seq", curSeq.toDouble())
+      putInt("width", w)
+      putInt("height", h)
+      putInt("bytes", bytes.size)
+      putString("base64", b64)
+    }
+  }
+
+  private fun handleLanClientSocket(socket: Socket, expectedToken: String) {
+    try {
+      socket.tcpNoDelay = true
+      socket.soTimeout = 2000
+      val inp = BufferedInputStream(socket.getInputStream())
+      val out = socket.getOutputStream()
+
+      val headerBuf = ByteArray(4096)
+      var total = 0
+      while (total < headerBuf.size) {
+        val n = inp.read(headerBuf, total, headerBuf.size - total)
+        if (n <= 0) break
+        total += n
+        if (total >= 4 && String(headerBuf, 0, total, Charsets.ISO_8859_1).contains("\r\n\r\n")) {
+          break
+        }
+      }
+      if (total == 0) return
+
+      val reqStr = String(headerBuf, 0, total, Charsets.ISO_8859_1)
+      val firstLine = reqStr.substringBefore("\r\n")
+      val parts = firstLine.split(' ')
+      if (parts.size < 2) return
+      val method = parts[0]
+      val rawTarget = parts[1]
+
+      if (method == "OPTIONS") {
+        out.write(
+          ("HTTP/1.1 204 No Content\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
+            "Access-Control-Allow-Methods: GET, OPTIONS\r\n" +
+            "Connection: close\r\n\r\n").toByteArray(Charsets.ISO_8859_1)
+        )
+        out.flush()
+        return
+      }
+      if (method != "GET") {
+        out.write("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+        out.flush()
+        return
+      }
+
+      val parsed = Uri.parse("http://local$rawTarget")
+      val path = parsed.path ?: "/"
+      val token = parsed.getQueryParameter("token")
+      if (!constantTimeEquals(token, expectedToken)) {
+        out.write(
+          ("HTTP/1.1 403 Forbidden\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
+            "Connection: close\r\n\r\nforbidden").toByteArray(Charsets.ISO_8859_1)
+        )
+        out.flush()
+        return
+      }
+
+      lanLastViewerMs.set(System.currentTimeMillis())
+
+      if (path == "/frame.jpg") {
+        var jpg: ByteArray?
+        synchronized(lanLock) {
+          if (lanLatestJpeg == null && lanServerActive.get() && !atomicPaused.get()) {
+            try {
+              lanLock.wait(650L)
+            } catch (_: InterruptedException) {
+            }
+          }
+          jpg = lanLatestJpeg
+        }
+        val data = jpg
+        if (data == null || data.isEmpty() || !lanServerActive.get() || atomicPaused.get()) {
+          out.write(
+            ("HTTP/1.1 503 Service Unavailable\r\n" +
+              "Cache-Control: no-store\r\n" +
+              "Access-Control-Allow-Origin: *\r\n" +
+              "Connection: close\r\n\r\n").toByteArray(Charsets.ISO_8859_1)
+          )
+          out.flush()
+          return
+        }
+        val hdr = "HTTP/1.1 200 OK\r\n" +
+          "Content-Type: image/jpeg\r\n" +
+          "Content-Length: ${data.size}\r\n" +
+          "Cache-Control: no-store, max-age=0\r\n" +
+          "Access-Control-Allow-Origin: *\r\n" +
+          "Connection: close\r\n\r\n"
+        out.write(hdr.toByteArray(Charsets.ISO_8859_1))
+        out.write(data)
+        out.flush()
+        lanFramesServed.incrementAndGet()
+        return
+      }
+
+      if (path == "/stream.mjpeg" || path == "/stream.mjpg") {
+        if (lanActiveStreams.incrementAndGet() > 4) {
+          lanActiveStreams.decrementAndGet()
+          out.write(
+            ("HTTP/1.1 503 Service Unavailable\r\n" +
+              "Access-Control-Allow-Origin: *\r\n" +
+              "Connection: close\r\n\r\ntoo many viewers").toByteArray(Charsets.ISO_8859_1)
+          )
+          out.flush()
+          return
+        }
+        try {
+          val streamHdr = "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: multipart/x-mixed-replace; boundary=eduframe\r\n" +
+            "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n" +
+            "Pragma: no-cache\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
+            "Connection: close\r\n\r\n"
+          out.write(streamHdr.toByteArray(Charsets.ISO_8859_1))
+          out.flush()
+
+          var lastSeq = 0L
+          while (lanServerActive.get() && !atomicPaused.get()) {
+            lanLastViewerMs.set(System.currentTimeMillis())
+            var jpg: ByteArray? = null
+            var curSeq: Long
+            synchronized(lanLock) {
+              if (lanLatestSeq.get() == lastSeq && lanServerActive.get() && !atomicPaused.get()) {
+                try {
+                  lanLock.wait(500L)
+                } catch (_: InterruptedException) {
+                }
+              }
+              curSeq = lanLatestSeq.get()
+              if (curSeq != lastSeq) {
+                jpg = lanLatestJpeg
+              }
+            }
+            if (!lanServerActive.get() || atomicPaused.get()) break
+            val data = jpg
+            if (data == null || data.isEmpty() || curSeq == lastSeq) continue
+            val partHdr = "--eduframe\r\n" +
+              "Content-Type: image/jpeg\r\n" +
+              "Content-Length: ${data.size}\r\n\r\n"
+            out.write(partHdr.toByteArray(Charsets.ISO_8859_1))
+            out.write(data)
+            out.write("\r\n".toByteArray(Charsets.ISO_8859_1))
+            out.flush()
+            lastSeq = curSeq
+            lanFramesServed.incrementAndGet()
+          }
+        } finally {
+          lanActiveStreams.decrementAndGet()
+        }
+        return
+      }
+
+      out.write(
+        ("HTTP/1.1 404 Not Found\r\n" +
+          "Access-Control-Allow-Origin: *\r\n" +
+          "Connection: close\r\n\r\nnot found").toByteArray(Charsets.ISO_8859_1)
+      )
+      out.flush()
+    } catch (_: Exception) {
+    } finally {
+      try {
+        socket.close()
+      } catch (_: Exception) {
+      }
+    }
   }
 
   fun resetDiffState() {
@@ -454,6 +879,50 @@ object EduDeskCameraCoordinator {
     return nv21
   }
 
+  private fun encodeNv21ToJpegTriple(
+    nv21: ByteArray,
+    srcW: Int,
+    srcH: Int,
+    sensorRotDeg: Int,
+    maxEdge: Int,
+    quality: Int
+  ): Triple<ByteArray, Int, Int> {
+    val rawOut = ByteArrayOutputStream()
+    val yuv = YuvImage(nv21, ImageFormat.NV21, srcW, srcH, null)
+    yuv.compressToJpeg(Rect(0, 0, srcW, srcH), 80, rawOut)
+    val rawBytes = rawOut.toByteArray()
+
+    var sample = 1
+    val srcMax = max(srcW, srcH)
+    while (srcMax / (sample * 2) >= maxEdge) {
+      sample *= 2
+    }
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    var bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts)
+      ?: throw IllegalStateException("Decode live frame failed")
+
+    val totalRot = (sensorRotDeg + rotationDeg) % 360
+    val longEdge = max(bmp.width, bmp.height)
+    val scale = if (longEdge > maxEdge) maxEdge.toFloat() / longEdge.toFloat() else 1.0f
+    if (totalRot != 0 || scale < 0.999f) {
+      val m = Matrix().apply {
+        if (scale < 0.999f) postScale(scale, scale)
+        if (totalRot != 0) postRotate(totalRot.toFloat())
+      }
+      val transformed = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+      if (transformed !== bmp) {
+        bmp.recycle()
+        bmp = transformed
+      }
+    }
+    val outW = bmp.width
+    val outH = bmp.height
+    val finalOut = ByteArrayOutputStream()
+    bmp.compress(Bitmap.CompressFormat.JPEG, quality, finalOut)
+    bmp.recycle()
+    return Triple(finalOut.toByteArray(), outW, outH)
+  }
+
   private fun encodeLiveNv21ToFile(
     nv21: ByteArray,
     srcW: Int,
@@ -462,38 +931,7 @@ object EduDeskCameraCoordinator {
     req: LiveFrameRequest
   ) {
     try {
-      val rawOut = ByteArrayOutputStream()
-      val yuv = YuvImage(nv21, ImageFormat.NV21, srcW, srcH, null)
-      yuv.compressToJpeg(Rect(0, 0, srcW, srcH), 80, rawOut)
-      val rawBytes = rawOut.toByteArray()
-
-      var sample = 1
-      val srcMax = max(srcW, srcH)
-      while (srcMax / (sample * 2) >= req.maxEdge) {
-        sample *= 2
-      }
-      val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-      var bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts)
-        ?: throw IllegalStateException("Decode live frame failed")
-
-      val totalRot = (sensorRotDeg + rotationDeg) % 360
-      val longEdge = max(bmp.width, bmp.height)
-      val scale = if (longEdge > req.maxEdge) req.maxEdge.toFloat() / longEdge.toFloat() else 1.0f
-      if (totalRot != 0 || scale < 0.999f) {
-        val m = Matrix().apply {
-          if (scale < 0.999f) postScale(scale, scale)
-          if (totalRot != 0) postRotate(totalRot.toFloat())
-        }
-        val transformed = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-        if (transformed !== bmp) {
-          bmp.recycle()
-          bmp = transformed
-        }
-      }
-      val finalOut = ByteArrayOutputStream()
-      bmp.compress(Bitmap.CompressFormat.JPEG, req.quality, finalOut)
-      bmp.recycle()
-      val jpg = finalOut.toByteArray()
+      val (jpg, _, _) = encodeNv21ToJpegTriple(nv21, srcW, srcH, sensorRotDeg, req.maxEdge, req.quality)
       val outFile = File(req.appContext.cacheDir, "edu_desk_live_${UUID.randomUUID().toString().take(8)}.jpg")
       FileOutputStream(outFile).use { it.write(jpg) }
       req.onSuccess("file://${outFile.absolutePath}", jpg.size)
@@ -586,6 +1024,52 @@ object EduDeskCameraCoordinator {
           }
         } else {
           liveReq.onError("live_invalid_frame", "YUV buffer unavailable")
+        }
+      }
+
+      // 1.6. High-FPS LAN MJPEG + WebRTC DataChannel shared zero-double-encode feed
+      val lanWanted = lanServerActive.get() || (nowMs - lanRtcFeedLastMs.get() < 4000L)
+      if (lanWanted) {
+        val viewerRecent = lanActiveStreams.get() > 0 ||
+          (nowMs - lanLastViewerMs.get() < 8000L) ||
+          lanLatestSeq.get() == 0L
+        if (viewerRecent &&
+          (nowMs - lanLastEncodeMs.get() >= lanMinIntervalMs) &&
+          lanEncodeBusy.compareAndSet(false, true)
+        ) {
+          val lanNv21 = try {
+            yuv420ToNv21(imageProxy)
+          } catch (_: Exception) {
+            null
+          }
+          if (lanNv21 != null) {
+            lanLastEncodeMs.set(nowMs)
+            val w = imageProxy.width
+            val h = imageProxy.height
+            val sRot = imageProxy.imageInfo.rotationDegrees
+            val edge = lanTargetMaxEdge
+            val q = lanTargetQuality
+            lanEncodeExecutor.execute {
+              try {
+                if (atomicPaused.get()) return@execute
+                val (jpg, outW, outH) = encodeNv21ToJpegTriple(lanNv21, w, h, sRot, edge, q)
+                if (jpg.isNotEmpty() && !atomicPaused.get()) {
+                  synchronized(lanLock) {
+                    lanLatestJpeg = jpg
+                    lanLatestWidth = outW
+                    lanLatestHeight = outH
+                    lanLatestSeq.incrementAndGet()
+                    lanLock.notifyAll()
+                  }
+                }
+              } catch (_: Exception) {
+              } finally {
+                lanEncodeBusy.set(false)
+              }
+            }
+          } else {
+            lanEncodeBusy.set(false)
+          }
         }
       }
     }

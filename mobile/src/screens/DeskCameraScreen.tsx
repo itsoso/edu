@@ -30,6 +30,7 @@ import {
   DeskNativeCameraEvent,
   NativeDeskCameraView,
 } from '../lib/deskCameraNative'
+import { DeskWebRtcCameraBridge } from '../components/DeskWebRtcBridge'
 
 type PairedInfo = {
   sessionId: string
@@ -84,6 +85,10 @@ export default function DeskCameraScreen({ navigation }: any) {
   const [netDegraded, setNetDegraded] = useState(false)
   const [lastLiveRttMs, setLastLiveRttMs] = useState<number | null>(null)
   const [lowBatteryWarn, setLowBatteryWarn] = useState(false)
+  const [lanDirectActive, setLanDirectActive] = useState(false)
+  const [rtcBridgeActive, setRtcBridgeActive] = useState(false)
+  const [rtcDcConnected, setRtcDcConnected] = useState(false)
+  const [fgResumeTick, setFgResumeTick] = useState(0)
 
   const camClientKind = Platform.OS === 'android' ? 'android-app' : 'ios-app'
   const defaultCamDeviceName = Platform.OS === 'android' ? 'Android 观察眼' : '灯杆观察眼'
@@ -101,6 +106,8 @@ export default function DeskCameraScreen({ navigation }: any) {
   const rotationRef = useRef<RotationDeg>(0)
   const captureInFlightRef = useRef(false)
   const livePushInFlightRef = useRef(false)
+  const lanUrlPublishedRef = useRef<string | null>(null)
+  const rtcDcConnectedRef = useRef(false)
   const lastAutoDraftUploadTsRef = useRef(0)
   const thermalLevelRef = useRef<'nominal' | 'fair' | 'serious' | 'critical'>('nominal')
   const netDegradedRef = useRef(false)
@@ -397,6 +404,12 @@ export default function DeskCameraScreen({ navigation }: any) {
     setRemoteEnded(true)
     setRemoteLiveView(false)
     setDimScreen(false)
+    setLanDirectActive(false)
+    setRtcBridgeActive(false)
+    setRtcDcConnected(false)
+    rtcDcConnectedRef.current = false
+    lanUrlPublishedRef.current = null
+    deskCameraNative.stopLanPreviewServer()
     deskCameraNative.stopCamera()
     setStatusText(message)
     if (trustedRef.current) {
@@ -881,12 +894,125 @@ export default function DeskCameraScreen({ navigation }: any) {
       } else if (next === 'active') {
         deskCameraNative.setPaused(remotePausedRef.current)
         deskCameraNative.setIdleTimerDisabled(true)
+        setFgResumeTick((t) => t + 1)
       }
     })
     return () => sub.remove()
   }, [])
 
-  // 按需实时推流：优先走零快门原生预览帧直出 + 温控/弱网 RTT 自适应节流（绝不积压上传、过热自动降频）
+  // 局域网内置 HTTP/MJPEG 高帧率直连服务：仅在实时画面开启且未暂停时启动，关闭或暂停立即停服并清空局域网地址
+  useEffect(() => {
+    const shouldRun = Boolean(
+      paired &&
+        !remoteEnded &&
+        !remotePaused &&
+        remoteLiveView &&
+        cameraReady &&
+        deskCameraNative.supportsLanPreviewServer()
+    )
+    if (!shouldRun) {
+      deskCameraNative.stopLanPreviewServer()
+      setLanDirectActive(false)
+      if (lanUrlPublishedRef.current && pairedRef.current && !remoteEndedRef.current) {
+        const info = pairedRef.current
+        const cached = lastReportedTelemetryRef.current
+        lanUrlPublishedRef.current = null
+        void api
+          .postDeskCameraTelemetry(
+            info.sessionId,
+            {
+              battery_pct: cached?.batteryPct ?? null,
+              charging: cached?.charging ?? false,
+              thermal: (cached?.thermal as any) || 'nominal',
+              lan_preview_url: '',
+            },
+            info.cameraToken
+          )
+          .catch(() => {})
+      } else {
+        lanUrlPublishedRef.current = null
+      }
+      return
+    }
+
+    let cancelled = false
+    void (async () => {
+      const thermal = thermalLevelRef.current
+      const fps = thermal === 'critical' ? 6 : thermal === 'serious' ? 10 : 15
+      const maxEdge = thermal === 'critical' ? 540 : 720
+      const res = await deskCameraNative.startLanPreviewServer({
+        maxEdge,
+        quality: 0.62,
+        fps,
+      })
+      if (cancelled || !mountedRef.current) return
+      if (res.running && res.frameUrl) {
+        setLanDirectActive(true)
+        if (lanUrlPublishedRef.current !== res.frameUrl && pairedRef.current) {
+          lanUrlPublishedRef.current = res.frameUrl
+          const cached = lastReportedTelemetryRef.current
+          void api
+            .postDeskCameraTelemetry(
+              pairedRef.current.sessionId,
+              {
+                battery_pct: cached?.batteryPct ?? null,
+                charging: cached?.charging ?? false,
+                thermal: (cached?.thermal as any) || 'nominal',
+                lan_preview_url: res.frameUrl,
+              },
+              pairedRef.current.cameraToken
+            )
+            .catch(() => {})
+        }
+      } else {
+        setLanDirectActive(false)
+      }
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [paired, remoteEnded, remotePaused, remoteLiveView, cameraReady, fgResumeTick])
+
+  // 按需侦听 WebRTC 观测台请求（仅当 HTTPS Web 观测台发起 viewer_ready 时才挂载 1×1 隐藏 WebRTC 桥，同 App MJPEG 直连零开销）
+  useEffect(() => {
+    if (!paired || remoteEnded || remotePaused || !remoteLiveView || !cameraReady) {
+      setRtcBridgeActive(false)
+      setRtcDcConnected(false)
+      rtcDcConnectedRef.current = false
+      return
+    }
+    if (rtcBridgeActive || !deskCameraNative.supportsLatestLanFrameBase64()) return
+    let cancelled = false
+    let timerId: ReturnType<typeof setTimeout> | null = null
+
+    const probeRtc = async () => {
+      if (cancelled) return
+      const info = pairedRef.current
+      if (info && appActiveRef.current && !remotePausedRef.current && !remoteEndedRef.current) {
+        try {
+          const sig = await api.getDeskRtcSignal(info.sessionId, 'camera', 0, info.cameraToken)
+          if (!cancelled && mountedRef.current && sig.viewer_wanted && sig.live_view) {
+            setRtcBridgeActive(true)
+            return
+          }
+        } catch {
+          /* ignore transient error */
+        }
+      }
+      if (!cancelled) {
+        timerId = setTimeout(() => void probeRtc(), 2200)
+      }
+    }
+
+    timerId = setTimeout(() => void probeRtc(), 700)
+    return () => {
+      cancelled = true
+      if (timerId) clearTimeout(timerId)
+    }
+  }, [paired, remoteEnded, remotePaused, remoteLiveView, cameraReady, rtcBridgeActive])
+
+  // 按需实时推流：优先走零快门原生预览帧直出 + 局域网 MJPEG/WebRTC 在线时自动 5s 低频兜底（省流量防发热）
   useEffect(() => {
     if (!paired || remoteEnded || remotePaused || !remoteLiveView || !cameraReady) {
       setLastLiveRttMs(null)
@@ -902,8 +1028,19 @@ export default function DeskCameraScreen({ navigation }: any) {
       if (cancelled) return
       const thermal = thermalLevelRef.current
       const degraded = netDegradedRef.current
-      const baseIntervalMs =
-        thermal === 'critical'
+      let lanViewerAlive = rtcDcConnectedRef.current
+      if (!lanViewerAlive && deskCameraNative.supportsLanPreviewServer()) {
+        const stats = await deskCameraNative.getLanPreviewStats()
+        if (
+          stats?.running &&
+          (stats.activeStreams > 0 || (stats.recentViewerMs >= 0 && stats.recentViewerMs < 4500))
+        ) {
+          lanViewerAlive = true
+        }
+      }
+      const baseIntervalMs = lanViewerAlive
+        ? 5000
+        : thermal === 'critical'
           ? 2500
           : thermal === 'serious' || degraded
             ? 1200
@@ -963,7 +1100,9 @@ export default function DeskCameraScreen({ navigation }: any) {
           if (!cancelled && mountedRef.current) {
             setLastLiveRttMs(rttMs)
           }
-          nextDelayMs = Math.max(baseIntervalMs, Math.min(4000, Math.round(rttMs * 1.4)))
+          nextDelayMs = lanViewerAlive
+            ? 5000
+            : Math.max(baseIntervalMs, Math.min(4000, Math.round(rttMs * 1.4)))
         } catch (err: any) {
           if (err?.status === 401 && !cancelled) {
             cancelled = true
@@ -1386,7 +1525,11 @@ export default function DeskCameraScreen({ navigation }: any) {
               {remoteLiveView && (
                 <View style={styles.smallChip}>
                   <Text style={styles.smallChipText}>
-                    ● 实时流{lastLiveRttMs !== null ? ` · ${lastLiveRttMs}ms` : '推送中'}
+                    {rtcDcConnected
+                      ? '⚡ WebRTC 局域网直连'
+                      : lanDirectActive
+                        ? '⚡ 局域网 MJPEG 15fps'
+                        : `● 实时流${lastLiveRttMs !== null ? ` · ${lastLiveRttMs}ms` : '推送中'}`}
                   </Text>
                 </View>
               )}
@@ -1441,6 +1584,21 @@ export default function DeskCameraScreen({ navigation }: any) {
             </View>
           </ScrollView>
         </View>
+      )}
+      {paired && !remoteEnded && !remotePaused && remoteLiveView && cameraReady && rtcBridgeActive && (
+        <DeskWebRtcCameraBridge
+          sessionId={paired.sessionId}
+          cameraToken={paired.cameraToken}
+          onConnectedChange={(connected) => {
+            rtcDcConnectedRef.current = connected
+            setRtcDcConnected(connected)
+          }}
+          onIdle={() => {
+            rtcDcConnectedRef.current = false
+            setRtcDcConnected(false)
+            setRtcBridgeActive(false)
+          }}
+        />
       )}
     </SafeAreaView>
   )

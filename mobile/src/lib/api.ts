@@ -1512,6 +1512,7 @@ export const api = {
       battery_pct?: number | null
       charging?: boolean
       thermal?: 'nominal' | 'fair' | 'serious' | 'critical'
+      lan_preview_url?: string | null
     },
     cameraToken: string
   ) => {
@@ -1526,6 +1527,42 @@ export const api = {
       body: JSON.stringify(payload),
     })
   },
+  postDeskRtcSignal: (
+    sessionId: string,
+    payload: {
+      role?: 'camera' | 'viewer'
+      type: 'viewer_ready' | 'offer' | 'answer' | 'ice' | 'reset'
+      epoch?: number
+      sdp?: string
+      candidate?: DeskRtcIceCandidate
+      mode?: 'video' | 'datachannel'
+    },
+    cameraToken?: string
+  ) =>
+    request<{ ok?: boolean; stale?: boolean; epoch: number; mode?: string }>(
+      `/api/desk/sessions/${sessionId}/rtc/signal`,
+      {
+        method: 'POST',
+        skipAuth: Boolean(cameraToken),
+        timeoutMs: 6500,
+        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+        body: JSON.stringify(payload),
+      }
+    ),
+  getDeskRtcSignal: (
+    sessionId: string,
+    role: 'camera' | 'viewer',
+    sinceIce = 0,
+    cameraToken?: string
+  ) =>
+    request<DeskRtcSignalState>(
+      `/api/desk/sessions/${sessionId}/rtc/signal?role=${role}&since_ice=${sinceIce}`,
+      {
+        skipAuth: Boolean(cameraToken),
+        timeoutMs: 6500,
+        headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
+      }
+    ),
   getDeskPrintableWorksheetMeta: (opts?: {
     days?: number
     subject?: string
@@ -2777,4 +2814,24 @@ export type DeskLogItem = {
   saved_mistake_id: number | null
   clean_image_url?: string | null
   created_at: string
+}
+
+export type DeskRtcIceCandidate = {
+  candidate: string
+  sdpMid?: string | null
+  sdpMLineIndex?: number | null
+}
+
+export type DeskRtcSignalState = {
+  epoch: number
+  offer: string | null
+  answer: string | null
+  mode: '' | 'video' | 'datachannel'
+  viewer_wanted: boolean
+  camera_ready: boolean
+  remote_ice: DeskRtcIceCandidate[]
+  next_ice_idx: number
+  live_view: boolean
+  paused: boolean
+  ended: boolean
 }

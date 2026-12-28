@@ -23,6 +23,11 @@ import {
   normalizeDeskExposure,
 } from '../lib/deskDeviceRole'
 import { expandBoxToProblemCrop, NormalizedBox } from '../lib/deskPacing'
+import {
+  DeskLanMjpegView,
+  DeskWebRtcViewerBridge,
+  toMobileLanMjpegUrl,
+} from './DeskWebRtcBridge'
 
 type Props = {
   sessionId: string
@@ -102,12 +107,24 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   const [liveError, setLiveError] = useState<string | null>(null)
   const [shownRev, setShownRev] = useState(0)
   const [useLanDirect, setUseLanDirect] = useState<boolean>(Boolean(lanPreviewUrl))
+  const [useLanMjpeg, setUseLanMjpeg] = useState<boolean>(Boolean(toMobileLanMjpegUrl(lanPreviewUrl)))
   const [lanConfirmed, setLanConfirmed] = useState(false)
+  const [rtcEnabled, setRtcEnabled] = useState<boolean>(!lanPreviewUrl)
+  const [rtcConnectedMode, setRtcConnectedMode] = useState<'video' | 'datachannel' | null>(null)
+  const [rtcAttemptKey, setRtcAttemptKey] = useState(0)
   const [tapCenter, setTapCenter] = useState<{ cx: number; cy: number } | null>(null)
   const [cropPreset, setCropPreset] = useState<CropPresetKey>('standard')
   const [vpSize, setVpSize] = useState({ width: 0, height: 0 })
   const [natSize, setNatSize] = useState({ width: 0, height: 0 })
   const [expandedView, setExpandedView] = useState(false)
+
+  const lanMjpegUrl = useMemo(() => toMobileLanMjpegUrl(lanPreviewUrl), [lanPreviewUrl])
+  const lanMjpegActive = Boolean(lanPreviewUrl && useLanDirect && useLanMjpeg && lanMjpegUrl)
+  const rtcBridgeMounted = Boolean(
+    liveViewOn && cameraConnected && !paused && sessionId && rtcEnabled && !lanMjpegActive && !(lanPreviewUrl && useLanDirect)
+  )
+  const rtcLiveActive = Boolean(rtcBridgeMounted && rtcConnectedMode)
+  const effectiveLiveReady = liveReady || rtcLiveActive || (lanMjpegActive && lanConfirmed)
 
   const tapBox = useMemo(
     () => (tapCenter ? buildTapCropBox(tapCenter.cx, tapCenter.cy, cropPreset) : null),
@@ -135,11 +152,14 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
     setTapCenter(null)
   }, [rotation])
 
-  // lanPreviewUrl 变更时重新尝试局域网 5fps 直连
+  // lanPreviewUrl 变更时重新尝试局域网 15fps MJPEG 直连（无 LAN 地址时启用 WebRTC 接收桥）
   useEffect(() => {
     lanFailCountRef.current = 0
     setLanConfirmed(false)
     setUseLanDirect(Boolean(lanPreviewUrl))
+    setUseLanMjpeg(Boolean(toMobileLanMjpegUrl(lanPreviewUrl)))
+    setRtcConnectedMode(null)
+    setRtcEnabled(!lanPreviewUrl)
   }, [lanPreviewUrl, sessionId])
 
   useEffect(() => {
@@ -182,6 +202,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
     setLiveReady(false)
     setLiveError(null)
     setTapCenter(null)
+    setRtcConnectedMode(null)
   }, [sessionId])
 
   // 关闭实时画面、断开相机或暂停时清理缓冲槽与选框
@@ -195,12 +216,21 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
       setLiveReady(false)
       setLiveError(null)
       setTapCenter(null)
+      setRtcConnectedMode(null)
     }
   }, [liveViewOn, cameraConnected, paused])
 
-  // 局域网直连 5fps 驱动（硬件摄像头同 Wi-Fi 时优先，失败 2 次自动无感切云中继）
+  // 局域网单帧 5fps 兜底驱动（仅在 MJPEG 持续流不可用时回退 /frame.jpg 轮询）
   useEffect(() => {
-    if (!liveViewOn || !cameraConnected || paused || !sessionId || !lanPreviewUrl || !useLanDirect) {
+    if (
+      !liveViewOn ||
+      !cameraConnected ||
+      paused ||
+      !sessionId ||
+      !lanPreviewUrl ||
+      !useLanDirect ||
+      lanMjpegActive
+    ) {
       return
     }
     let cancelled = false
@@ -215,12 +245,12 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
       cancelled = true
       clearInterval(timer)
     }
-  }, [sessionId, liveViewOn, cameraConnected, paused, lanPreviewUrl, useLanDirect])
+  }, [sessionId, liveViewOn, cameraConnected, paused, lanPreviewUrl, useLanDirect, lanMjpegActive])
 
-  // 云中继 2fps 驱动（当无 LAN 地址或离开局域网自动回退时启用）
+  // 云中继 2fps 驱动（局域网 MJPEG 或 WebRTC 直连激活时自动静默，断流即无缝接管）
   useEffect(() => {
     if (!liveViewOn || !cameraConnected || paused || !sessionId) return
-    if (lanPreviewUrl && useLanDirect) return
+    if ((lanPreviewUrl && useLanDirect) || rtcLiveActive) return
     let cancelled = false
     let inFlight = false
     let failCount = 0
@@ -299,7 +329,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
       cancelled = true
       if (timerId) clearTimeout(timerId)
     }
-  }, [sessionId, liveViewOn, cameraConnected, paused, lanPreviewUrl, useLanDirect])
+  }, [sessionId, liveViewOn, cameraConnected, paused, lanPreviewUrl, useLanDirect, rtcLiveActive])
 
   const makeSlotSource = useCallback(
     (rev: number): ImageSourcePropType | undefined => {
@@ -315,7 +345,9 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
 
   const slot0Source = useMemo(() => makeSlotSource(slots[0]), [makeSlotSource, slots])
   const slot1Source = useMemo(() => makeSlotSource(slots[1]), [makeSlotSource, slots])
-  const activeSource = frontSlot === 0 ? slot0Source ?? slot1Source : slot1Source ?? slot0Source
+  const activeSource =
+    (frontSlot === 0 ? slot0Source ?? slot1Source : slot1Source ?? slot0Source) ??
+    (lanMjpegActive && lanPreviewUrl ? { uri: lanPreviewUrl } : undefined)
 
   const stepRotation = useCallback(
     (delta: 90 | 270) => {
@@ -327,14 +359,14 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
 
   // 0ms 即时视觉预旋转：点击旋转后，在新一帧真实旋转字节到达前先顺滑预转显示，到达后零闪烁无缝归零
   const visualDelta = useMemo(() => {
-    if (!liveReady || (lanPreviewUrl && useLanDirect)) return 0
+    if (!effectiveLiveReady || rtcLiveActive || (lanPreviewUrl && useLanDirect)) return 0
     const shownRot = slotRots[frontSlot] ?? rotation
     return (((rotation - shownRot) % 360) + 360) % 360
-  }, [liveReady, lanPreviewUrl, useLanDirect, slotRots, frontSlot, rotation])
+  }, [effectiveLiveReady, rtcLiveActive, lanPreviewUrl, useLanDirect, slotRots, frontSlot, rotation])
 
   const visualSwapped = visualDelta === 90 || visualDelta === 270
   const isPortraitFrame = Boolean(
-    liveReady &&
+    effectiveLiveReady &&
       natSize.width > 0 &&
       natSize.height > 0 &&
       (visualSwapped ? natSize.width > natSize.height : natSize.height > natSize.width)
@@ -405,23 +437,24 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
 
   const handleTapViewport = useCallback(
     (e: GestureResponderEvent) => {
-      if (!onCaptureCleanCropped || paused || !liveReady) return
+      if (!onCaptureCleanCropped || paused || !effectiveLiveReady) return
       const { offX, offY, renderW, renderH } = renderRect
       if (!renderW || !renderH) return
       const nx = Math.max(0, Math.min(1, (e.nativeEvent.locationX - offX) / renderW))
       const ny = Math.max(0, Math.min(1, (e.nativeEvent.locationY - offY) / renderH))
       setTapCenter({ cx: nx, cy: ny })
     },
-    [onCaptureCleanCropped, paused, liveReady, renderRect]
+    [onCaptureCleanCropped, paused, effectiveLiveReady, renderRect]
   )
 
   const handleRetryLanDirect = useCallback(() => {
     if (!lanPreviewUrl) return
-    // 手动重试直连时若当前仍不在家庭 Wi-Fi，首次加载失败即秒回云中继，避免黑屏空等
+    // 手动重试直连时先试 15fps MJPEG，失败再回退单帧与云中继
     lanFailCountRef.current = 1
     latestRevRef.current = 0
     setLanConfirmed(false)
     setLiveError(null)
+    setUseLanMjpeg(Boolean(toMobileLanMjpegUrl(lanPreviewUrl)))
     setUseLanDirect(true)
   }, [lanPreviewUrl])
 
@@ -431,6 +464,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
       if (lanFailCountRef.current >= 2) {
         // 离开家庭 Wi-Fi 或局域网不可达 -> 无感回退云中继
         setUseLanDirect(false)
+        setUseLanMjpeg(false)
         setLanConfirmed(false)
         latestRevRef.current = 0
         slotsRef.current = [0, 0]
@@ -469,16 +503,22 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
     <View style={[styles.card, compact && styles.cardCompact]}>
       <View style={styles.headerRow}>
         <View style={styles.liveBadge}>
-          <View style={[styles.liveDot, liveReady && styles.liveDotOn]} />
+          <View style={[styles.liveDot, effectiveLiveReady && styles.liveDotOn]} />
           <Text style={styles.liveBadgeText}>
             {paused
               ? '已暂停'
-              : liveError
+              : liveError && !rtcLiveActive
                 ? liveError
-                : liveReady
-                  ? lanConfirmed && useLanDirect
-                    ? '⚡ 局域网直连 · 5fps'
-                    : `实时画面${shownRev > 0 ? ` · #${shownRev}` : ''}`
+                : effectiveLiveReady
+                  ? lanMjpegActive && lanConfirmed
+                    ? '⚡ 局域网 MJPEG · 15fps'
+                    : rtcLiveActive
+                      ? rtcConnectedMode === 'video'
+                        ? '⚡ WebRTC 局域网直连 · 20fps'
+                        : '⚡ WebRTC 局域网直连 · 15fps'
+                      : lanConfirmed && useLanDirect
+                        ? '⚡ 局域网直连 · 5fps'
+                        : `实时画面${shownRev > 0 ? ` · #${shownRev}` : ''}`
                   : '连接实时画面中…'}
           </Text>
         </View>
@@ -489,6 +529,18 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
               style={({ pressed }) => [styles.miniChip, pressed && styles.pressed]}
             >
               <Text style={styles.miniChipText}>⚡ 试直连</Text>
+            </Pressable>
+          )}
+          {!lanPreviewUrl && !rtcEnabled && !paused && (
+            <Pressable
+              onPress={() => {
+                setRtcConnectedMode(null)
+                setRtcEnabled(true)
+                setRtcAttemptKey((k) => k + 1)
+              }}
+              style={({ pressed }) => [styles.miniChip, pressed && styles.pressed]}
+            >
+              <Text style={styles.miniChipText}>⚡ 试 WebRTC</Text>
             </Pressable>
           )}
           {!paused && (
@@ -549,63 +601,113 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
         onPress={handleTapViewport}
         style={[styles.viewport, { height: adaptiveViewportHeight }]}
       >
-        {slot0Source && (
-          <Image
-            source={slot0Source}
-            style={[slotVisualStyle(0), frontSlot === 0 ? styles.slotFront : styles.slotBack]}
-            resizeMode="contain"
-            fadeDuration={0}
-            onLoad={(e) => {
-              const s = e.nativeEvent?.source
-              if (s?.width && s?.height) {
-                setNatSize((prev) =>
-                  prev.width === s.width && prev.height === s.height
-                    ? prev
-                    : { width: s.width, height: s.height }
-                )
-              }
+        {lanMjpegActive && lanMjpegUrl ? (
+          <DeskLanMjpegView
+            mjpegUrl={lanMjpegUrl}
+            onFrameReady={(w, h) => {
+              setNatSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }))
               setLiveReady(true)
-              if (useLanDirect && lanPreviewUrl) {
-                lanFailCountRef.current = 0
-                setLanConfirmed(true)
-              }
-              const [r0, r1] = slotsRef.current
-              if (r0 > r1) {
-                setFrontSlot(0)
-                setShownRev(r0)
+              setLanConfirmed(true)
+              setLiveError(null)
+              lanFailCountRef.current = 0
+            }}
+            onError={(reason) => {
+              setUseLanMjpeg(false)
+              setLanConfirmed(false)
+              if (reason === 'timeout') {
+                setUseLanDirect(false)
+                latestRevRef.current = 0
+                slotsRef.current = [0, 0]
+                setSlots([0, 0])
               }
             }}
-            onError={handleSlotImageError}
           />
-        )}
-        {slot1Source && (
-          <Image
-            source={slot1Source}
-            style={[slotVisualStyle(1), frontSlot === 1 ? styles.slotFront : styles.slotBack]}
-            resizeMode="contain"
-            fadeDuration={0}
-            onLoad={(e) => {
-              const s = e.nativeEvent?.source
-              if (s?.width && s?.height) {
-                setNatSize((prev) =>
-                  prev.width === s.width && prev.height === s.height
-                    ? prev
-                    : { width: s.width, height: s.height }
-                )
-              }
-              setLiveReady(true)
-              if (useLanDirect && lanPreviewUrl) {
-                lanFailCountRef.current = 0
-                setLanConfirmed(true)
-              }
-              const [r0, r1] = slotsRef.current
-              if (r1 > r0) {
-                setFrontSlot(1)
-                setShownRev(r1)
-              }
-            }}
-            onError={handleSlotImageError}
-          />
+        ) : (
+          <>
+            {slot0Source && !rtcLiveActive && (
+              <Image
+                source={slot0Source}
+                style={[slotVisualStyle(0), frontSlot === 0 ? styles.slotFront : styles.slotBack]}
+                resizeMode="contain"
+                fadeDuration={0}
+                onLoad={(e) => {
+                  const s = e.nativeEvent?.source
+                  if (s?.width && s?.height) {
+                    setNatSize((prev) =>
+                      prev.width === s.width && prev.height === s.height
+                        ? prev
+                        : { width: s.width, height: s.height }
+                    )
+                  }
+                  setLiveReady(true)
+                  if (useLanDirect && lanPreviewUrl) {
+                    lanFailCountRef.current = 0
+                    setLanConfirmed(true)
+                  }
+                  const [r0, r1] = slotsRef.current
+                  if (r0 > r1) {
+                    setFrontSlot(0)
+                    setShownRev(r0)
+                  }
+                }}
+                onError={handleSlotImageError}
+              />
+            )}
+            {slot1Source && !rtcLiveActive && (
+              <Image
+                source={slot1Source}
+                style={[slotVisualStyle(1), frontSlot === 1 ? styles.slotFront : styles.slotBack]}
+                resizeMode="contain"
+                fadeDuration={0}
+                onLoad={(e) => {
+                  const s = e.nativeEvent?.source
+                  if (s?.width && s?.height) {
+                    setNatSize((prev) =>
+                      prev.width === s.width && prev.height === s.height
+                        ? prev
+                        : { width: s.width, height: s.height }
+                    )
+                  }
+                  setLiveReady(true)
+                  if (useLanDirect && lanPreviewUrl) {
+                    lanFailCountRef.current = 0
+                    setLanConfirmed(true)
+                  }
+                  const [r0, r1] = slotsRef.current
+                  if (r1 > r0) {
+                    setFrontSlot(1)
+                    setShownRev(r1)
+                  }
+                }}
+                onError={handleSlotImageError}
+              />
+            )}
+            {rtcBridgeMounted && (
+              <View
+                pointerEvents="none"
+                style={[StyleSheet.absoluteFill, rtcLiveActive ? styles.slotFront : styles.slotBack]}
+              >
+                <DeskWebRtcViewerBridge
+                  key={`${sessionId}:${rtcAttemptKey}`}
+                  sessionId={sessionId}
+                  onConnected={(mode) => {
+                    setRtcConnectedMode(mode)
+                    setLiveReady(true)
+                    setLiveError(null)
+                  }}
+                  onDimensions={(w, h) => {
+                    setNatSize((prev) =>
+                      prev.width === w && prev.height === h ? prev : { width: w, height: h }
+                    )
+                  }}
+                  onFallback={() => {
+                    setRtcConnectedMode(null)
+                    setRtcEnabled(false)
+                  }}
+                />
+              </View>
+            )}
+          </>
         )}
         {tapBox && renderRect.renderW > 0 && (
           <View
@@ -621,7 +723,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
             ]}
           />
         )}
-        {!liveReady && (
+        {!effectiveLiveReady && (
           <View style={styles.loadingOverlay}>
             <ActivityIndicator color="#daf1ce" size="small" />
             <Text style={styles.loadingText}>正在等待摄像头回传实时帧…</Text>
@@ -667,7 +769,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
             <Text style={styles.miniChipText}>✕ 取消</Text>
           </Pressable>
         </View>
-      ) : onCaptureCleanCropped && liveReady ? (
+      ) : onCaptureCleanCropped && effectiveLiveReady ? (
         <Text style={styles.tapHint}>💡 轻点画面中任意一道题，可高分直裁「只定格这一题」</Text>
       ) : null}
 

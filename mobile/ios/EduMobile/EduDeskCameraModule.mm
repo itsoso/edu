@@ -3,14 +3,100 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <ImageIO/ImageIO.h>
+#import <Security/SecRandom.h>
 #import <Speech/Speech.h>
 #import <UIKit/UIKit.h>
 #import <Vision/Vision.h>
+#include <arpa/inet.h>
 #include <atomic>
 #include <cmath>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <vector>
 
 static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
+
+static BOOL eduIsRfc1918IPv4(const struct in_addr *addr) {
+  if (!addr) return NO;
+  uint32_t ip = ntohl(addr->s_addr);
+  uint8_t b0 = (uint8_t)((ip >> 24) & 0xFF);
+  uint8_t b1 = (uint8_t)((ip >> 16) & 0xFF);
+  if (b0 == 10) return YES;
+  if (b0 == 172 && b1 >= 16 && b1 <= 31) return YES;
+  if (b0 == 192 && b1 == 168) return YES;
+  return NO;
+}
+
+static NSString *_Nullable eduDetectLocalWifiIPv4(void) {
+  struct ifaddrs *ifaddr = NULL;
+  if (getifaddrs(&ifaddr) != 0 || !ifaddr) return nil;
+  NSString *preferred = nil;
+  NSString *fallback = nil;
+  for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+    if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+    unsigned int flags = ifa->ifa_flags;
+    if (!(flags & IFF_UP) || (flags & IFF_LOOPBACK)) continue;
+    struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+    if (!eduIsRfc1918IPv4(&sin->sin_addr)) continue;
+    char buf[INET_ADDRSTRLEN] = {0};
+    if (!inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) continue;
+    NSString *ipStr = [NSString stringWithUTF8String:buf];
+    NSString *name = ifa->ifa_name ? [NSString stringWithUTF8String:ifa->ifa_name] : @"";
+    if ([name isEqualToString:@"en0"]) {
+      preferred = ipStr;
+      break;
+    }
+    if (!fallback && ([name hasPrefix:@"en"] || [name hasPrefix:@"bridge"] || [name hasPrefix:@"ap"])) {
+      fallback = ipStr;
+    }
+  }
+  freeifaddrs(ifaddr);
+  return preferred ?: fallback;
+}
+
+static NSString *eduRandomHexToken(void) {
+  uint8_t bytes[16];
+  if (SecRandomCopyBytes(kSecRandomDefault, sizeof(bytes), bytes) == errSecSuccess) {
+    NSMutableString *hex = [NSMutableString stringWithCapacity:32];
+    for (size_t i = 0; i < sizeof(bytes); i++) {
+      [hex appendFormat:@"%02x", bytes[i]];
+    }
+    return hex;
+  }
+  return [[[NSUUID UUID].UUIDString stringByReplacingOccurrencesOfString:@"-" withString:@""]
+      lowercaseString];
+}
+
+static BOOL eduConstantTimeEqual(NSString *_Nullable a, NSString *_Nullable b) {
+  if (!a || !b) return NO;
+  NSData *da = [a dataUsingEncoding:NSUTF8StringEncoding];
+  NSData *db = [b dataUsingEncoding:NSUTF8StringEncoding];
+  if (da.length == 0 || da.length != db.length) return NO;
+  const uint8_t *pa = (const uint8_t *)da.bytes;
+  const uint8_t *pb = (const uint8_t *)db.bytes;
+  uint8_t diff = 0;
+  for (NSUInteger i = 0; i < da.length; i++) {
+    diff |= (pa[i] ^ pb[i]);
+  }
+  return diff == 0;
+}
+
+static BOOL eduSendAllBytes(int fd, const uint8_t *data, size_t len) {
+  size_t sent = 0;
+  while (sent < len) {
+    ssize_t n = send(fd, data + sent, len - sent, 0);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) continue;
+      return NO;
+    }
+    sent += (size_t)n;
+  }
+  return YES;
+}
 
 @class EduDeskCameraCoordinator;
 
@@ -51,6 +137,18 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
                          quality:(CGFloat)quality
                          resolve:(RCTPromiseResolveBlock)resolve
                           reject:(RCTPromiseRejectBlock)reject;
+- (void)startLanPreviewServerWithMaxEdge:(CGFloat)maxEdge
+                                 quality:(CGFloat)quality
+                                     fps:(CGFloat)fps
+                                 resolve:(RCTPromiseResolveBlock)resolve
+                                  reject:(RCTPromiseRejectBlock)reject;
+- (void)stopLanPreviewServer;
+- (NSDictionary *)lanPreviewStats;
+- (void)getLatestLanFrameBase64SinceSeq:(double)sinceSeq
+                                maxEdge:(CGFloat)maxEdge
+                                quality:(CGFloat)quality
+                                resolve:(RCTPromiseResolveBlock)resolve
+                                 reject:(RCTPromiseRejectBlock)reject;
 - (void)cleanupTempFileUri:(NSString *)uri;
 @end
 
@@ -175,6 +273,30 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
   CGFloat _pendingMaxEdge;
   CGFloat _pendingQuality;
   NSInteger _pendingRetryCount;
+
+  // Built-in LAN HTTP/MJPEG direct preview server + shared zero-double-encode buffer for WebRTC DataChannel
+  dispatch_queue_t _lanAcceptQueue;
+  dispatch_queue_t _lanEncodeQueue;
+  CIContext *_lanCiContext;
+  NSCondition *_lanFrameCond;
+  NSData *_lanLatestJpeg;
+  NSInteger _lanLatestWidth;
+  NSInteger _lanLatestHeight;
+  NSString *_lanServerToken;
+  NSString *_lanLocalIp;
+  int _lanListenFd;
+  uint16_t _lanPort;
+  std::atomic<bool> _lanServerActive;
+  std::atomic<bool> _lanEncodeBusy;
+  std::atomic<uint64_t> _lanLatestSeq;
+  std::atomic<double> _lanLastEncodeTs;
+  std::atomic<double> _lanLastViewerTs;
+  std::atomic<double> _lanRtcFeedLastTs;
+  std::atomic<int> _lanActiveStreams;
+  std::atomic<uint64_t> _lanFramesServed;
+  std::atomic<double> _lanTargetMaxEdge;
+  std::atomic<double> _lanTargetQuality;
+  std::atomic<double> _lanMinIntervalSec;
 }
 
 + (instancetype)shared {
@@ -220,6 +342,28 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
     _atomicPaused.store(false);
     _atomicVisionIntervalSec.store(1.0);
     _visionBusy.store(false);
+
+    dispatch_queue_attr_t lanAttr =
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+    _lanAcceptQueue = dispatch_queue_create("life.executor.edu.desk.lan.accept", lanAttr);
+    _lanEncodeQueue = dispatch_queue_create("life.executor.edu.desk.lan.encode", lanAttr);
+    _lanCiContext = [CIContext contextWithOptions:ciOpts];
+    _lanFrameCond = [[NSCondition alloc] init];
+    _lanListenFd = -1;
+    _lanPort = 0;
+    _lanLatestWidth = 0;
+    _lanLatestHeight = 0;
+    _lanServerActive.store(false);
+    _lanEncodeBusy.store(false);
+    _lanLatestSeq.store(0);
+    _lanLastEncodeTs.store(0.0);
+    _lanLastViewerTs.store(0.0);
+    _lanRtcFeedLastTs.store(0.0);
+    _lanActiveStreams.store(0);
+    _lanFramesServed.store(0);
+    _lanTargetMaxEdge.store(720.0);
+    _lanTargetQuality.store(0.62);
+    _lanMinIntervalSec.store(0.065);
   }
   return self;
 }
@@ -618,6 +762,7 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
 - (void)stop {
   _atomicQrScan.store(false);
   _atomicPaused.store(true);
+  [self stopLanPreviewServer];
   [self scheduleResetDiffState];
   dispatch_async(_visionQueue, ^{
     [self cancelPendingLiveFrameOnVisionQueueWithCode:@"camera_stopped" message:@"Camera stopped"];
@@ -648,8 +793,397 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
 - (void)setPaused:(BOOL)paused {
   _atomicPaused.store(paused);
   if (paused) {
+    [self stopLanPreviewServer];
     [self scheduleResetDiffState];
   }
+}
+
+#pragma mark - Built-in LAN HTTP/MJPEG Direct Stream Server & WebRTC Frame Feed
+
+- (void)handleLanClientSocket:(int)clientFd expectedToken:(NSString *)expectedToken {
+  int yes = 1;
+  setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+  setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+  struct timeval tv;
+  tv.tv_sec = 2;
+  tv.tv_usec = 0;
+  setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+  char reqBuf[4096];
+  size_t totalRead = 0;
+  while (totalRead < sizeof(reqBuf) - 1) {
+    ssize_t n = recv(clientFd, reqBuf + totalRead, sizeof(reqBuf) - 1 - totalRead, 0);
+    if (n <= 0) break;
+    totalRead += (size_t)n;
+    reqBuf[totalRead] = '\0';
+    if (strstr(reqBuf, "\r\n\r\n") != NULL) break;
+  }
+  if (totalRead == 0) {
+    close(clientFd);
+    return;
+  }
+
+  NSString *reqStr = [[NSString alloc] initWithBytes:reqBuf
+                                              length:totalRead
+                                            encoding:NSASCIIStringEncoding];
+  NSString *firstLine = [[reqStr componentsSeparatedByString:@"\r\n"] firstObject] ?: @"";
+  NSArray<NSString *> *parts = [firstLine componentsSeparatedByString:@" "];
+  if (parts.count < 2) {
+    close(clientFd);
+    return;
+  }
+  NSString *method = parts[0];
+  NSString *rawTarget = parts[1];
+
+  if ([method isEqualToString:@"OPTIONS"]) {
+    const char *resp = "HTTP/1.1 204 No Content\r\n"
+                       "Access-Control-Allow-Origin: *\r\n"
+                       "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
+                       "Connection: close\r\n\r\n";
+    eduSendAllBytes(clientFd, (const uint8_t *)resp, strlen(resp));
+    close(clientFd);
+    return;
+  }
+  if (![method isEqualToString:@"GET"]) {
+    const char *resp = "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n";
+    eduSendAllBytes(clientFd, (const uint8_t *)resp, strlen(resp));
+    close(clientFd);
+    return;
+  }
+
+  NSURLComponents *comps = [NSURLComponents componentsWithString:[@"http://local" stringByAppendingString:rawTarget]];
+  NSString *path = comps.path ?: @"/";
+  NSString *token = nil;
+  for (NSURLQueryItem *qi in comps.queryItems) {
+    if ([qi.name isEqualToString:@"token"]) {
+      token = qi.value;
+      break;
+    }
+  }
+  if (!eduConstantTimeEqual(token, expectedToken)) {
+    const char *resp = "HTTP/1.1 403 Forbidden\r\n"
+                       "Access-Control-Allow-Origin: *\r\n"
+                       "Connection: close\r\n\r\nforbidden";
+    eduSendAllBytes(clientFd, (const uint8_t *)resp, strlen(resp));
+    close(clientFd);
+    return;
+  }
+
+  _lanLastViewerTs.store([[NSDate date] timeIntervalSince1970]);
+
+  if ([path isEqualToString:@"/frame.jpg"]) {
+    NSData *jpg = nil;
+    [_lanFrameCond lock];
+    if (!_lanLatestJpeg && _lanServerActive.load() && !_atomicPaused.load()) {
+      [_lanFrameCond waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.65]];
+    }
+    jpg = _lanLatestJpeg;
+    [_lanFrameCond unlock];
+
+    if (!jpg.length || !_lanServerActive.load() || _atomicPaused.load()) {
+      const char *resp = "HTTP/1.1 503 Service Unavailable\r\n"
+                         "Cache-Control: no-store\r\n"
+                         "Access-Control-Allow-Origin: *\r\n"
+                         "Connection: close\r\n\r\n";
+      eduSendAllBytes(clientFd, (const uint8_t *)resp, strlen(resp));
+      close(clientFd);
+      return;
+    }
+    NSString *hdr = [NSString
+        stringWithFormat:@"HTTP/1.1 200 OK\r\n"
+                         @"Content-Type: image/jpeg\r\n"
+                         @"Content-Length: %lu\r\n"
+                         @"Cache-Control: no-store, max-age=0\r\n"
+                         @"Access-Control-Allow-Origin: *\r\n"
+                         @"Connection: close\r\n\r\n",
+                         (unsigned long)jpg.length];
+    NSData *hdrData = [hdr dataUsingEncoding:NSASCIIStringEncoding];
+    if (eduSendAllBytes(clientFd, (const uint8_t *)hdrData.bytes, hdrData.length)) {
+      if (eduSendAllBytes(clientFd, (const uint8_t *)jpg.bytes, jpg.length)) {
+        _lanFramesServed.fetch_add(1);
+      }
+    }
+    close(clientFd);
+    return;
+  }
+
+  if ([path isEqualToString:@"/stream.mjpeg"] || [path isEqualToString:@"/stream.mjpg"]) {
+    if (_lanActiveStreams.fetch_add(1) >= 4) {
+      _lanActiveStreams.fetch_sub(1);
+      const char *resp = "HTTP/1.1 503 Service Unavailable\r\n"
+                         "Access-Control-Allow-Origin: *\r\n"
+                         "Connection: close\r\n\r\ntoo many viewers";
+      eduSendAllBytes(clientFd, (const uint8_t *)resp, strlen(resp));
+      close(clientFd);
+      return;
+    }
+
+    const char *streamHdr =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: multipart/x-mixed-replace; boundary=eduframe\r\n"
+        "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n"
+        "Pragma: no-cache\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Connection: close\r\n\r\n";
+    BOOL ok = eduSendAllBytes(clientFd, (const uint8_t *)streamHdr, strlen(streamHdr));
+    uint64_t lastSeq = 0;
+
+    while (ok && _lanServerActive.load() && !_atomicPaused.load()) {
+      _lanLastViewerTs.store([[NSDate date] timeIntervalSince1970]);
+      NSData *jpg = nil;
+      uint64_t curSeq = 0;
+      [_lanFrameCond lock];
+      if (_lanLatestSeq.load() == lastSeq && _lanServerActive.load() && !_atomicPaused.load()) {
+        [_lanFrameCond waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
+      }
+      curSeq = _lanLatestSeq.load();
+      if (curSeq != lastSeq) {
+        jpg = _lanLatestJpeg;
+      }
+      [_lanFrameCond unlock];
+
+      if (!_lanServerActive.load() || _atomicPaused.load()) break;
+      if (!jpg.length || curSeq == lastSeq) continue;
+
+      char partHdr[160];
+      int hdrLen = snprintf(partHdr, sizeof(partHdr),
+                            "--eduframe\r\n"
+                            "Content-Type: image/jpeg\r\n"
+                            "Content-Length: %lu\r\n\r\n",
+                            (unsigned long)jpg.length);
+      if (hdrLen <= 0) break;
+      if (!eduSendAllBytes(clientFd, (const uint8_t *)partHdr, (size_t)hdrLen) ||
+          !eduSendAllBytes(clientFd, (const uint8_t *)jpg.bytes, jpg.length) ||
+          !eduSendAllBytes(clientFd, (const uint8_t *)"\r\n", 2)) {
+        ok = NO;
+        break;
+      }
+      lastSeq = curSeq;
+      _lanFramesServed.fetch_add(1);
+    }
+
+    _lanActiveStreams.fetch_sub(1);
+    close(clientFd);
+    return;
+  }
+
+  const char *resp = "HTTP/1.1 404 Not Found\r\n"
+                     "Access-Control-Allow-Origin: *\r\n"
+                     "Connection: close\r\n\r\nnot found";
+  eduSendAllBytes(clientFd, (const uint8_t *)resp, strlen(resp));
+  close(clientFd);
+}
+
+- (void)startLanPreviewServerWithMaxEdge:(CGFloat)maxEdge
+                                 quality:(CGFloat)quality
+                                     fps:(CGFloat)fps
+                                 resolve:(RCTPromiseResolveBlock)resolve
+                                  reject:(RCTPromiseRejectBlock)reject {
+  CGFloat clampedEdge = MAX(320.0, MIN(1280.0, maxEdge > 0 ? maxEdge : 720.0));
+  CGFloat clampedQ = MAX(0.38, MIN(0.88, quality > 0 ? quality : 0.62));
+  CGFloat clampedFps = MAX(4.0, MIN(24.0, fps > 0 ? fps : 15.0));
+  _lanTargetMaxEdge.store(clampedEdge);
+  _lanTargetQuality.store(clampedQ);
+  _lanMinIntervalSec.store(1.0 / clampedFps);
+
+  NSString *ip = eduDetectLocalWifiIPv4();
+  if (!ip.length) {
+    [self stopLanPreviewServer];
+    resolve(@{@"running" : @NO, @"reason" : @"no_lan_ip"});
+    return;
+  }
+
+  [_lanFrameCond lock];
+  BOOL alreadyRunning = (_lanServerActive.load() && _lanListenFd >= 0 && _lanPort > 0 &&
+                         [_lanLocalIp isEqualToString:ip] && _lanServerToken.length > 0);
+  if (alreadyRunning) {
+    NSString *frameUrl = [NSString
+        stringWithFormat:@"http://%@:%u/frame.jpg?token=%@", _lanLocalIp, _lanPort, _lanServerToken];
+    NSString *mjpegUrl = [NSString
+        stringWithFormat:@"http://%@:%u/stream.mjpeg?token=%@", _lanLocalIp, _lanPort, _lanServerToken];
+    uint16_t port = _lanPort;
+    NSString *curIp = _lanLocalIp;
+    [_lanFrameCond unlock];
+    _lanLastViewerTs.store([[NSDate date] timeIntervalSince1970]);
+    resolve(@{
+      @"running" : @YES,
+      @"ip" : curIp,
+      @"port" : @(port),
+      @"frameUrl" : frameUrl,
+      @"mjpegUrl" : mjpegUrl,
+    });
+    return;
+  }
+  [_lanFrameCond unlock];
+
+  [self stopLanPreviewServer];
+
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    resolve(@{@"running" : @NO, @"reason" : @"socket_failed"});
+    return;
+  }
+  int yes = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_port = htons(0);
+  if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 8) != 0) {
+    close(fd);
+    resolve(@{@"running" : @NO, @"reason" : @"bind_failed"});
+    return;
+  }
+
+  socklen_t addrLen = sizeof(addr);
+  if (getsockname(fd, (struct sockaddr *)&addr, &addrLen) != 0) {
+    close(fd);
+    resolve(@{@"running" : @NO, @"reason" : @"getsockname_failed"});
+    return;
+  }
+  uint16_t boundPort = ntohs(addr.sin_port);
+  NSString *token = eduRandomHexToken();
+
+  [_lanFrameCond lock];
+  _lanListenFd = fd;
+  _lanPort = boundPort;
+  _lanLocalIp = ip;
+  _lanServerToken = token;
+  _lanLatestJpeg = nil;
+  _lanLatestWidth = 0;
+  _lanLatestHeight = 0;
+  _lanLatestSeq.store(0);
+  _lanFramesServed.store(0);
+  _lanLastViewerTs.store([[NSDate date] timeIntervalSince1970]);
+  _lanServerActive.store(true);
+  [_lanFrameCond unlock];
+
+  dispatch_async(_lanAcceptQueue, ^{
+    while (self->_lanServerActive.load()) {
+      struct sockaddr_in clientAddr;
+      socklen_t clientLen = sizeof(clientAddr);
+      int clientFd = accept(fd, (struct sockaddr *)&clientAddr, &clientLen);
+      if (clientFd < 0) {
+        if (errno == EINTR && self->_lanServerActive.load()) continue;
+        break;
+      }
+      if (!self->_lanServerActive.load()) {
+        close(clientFd);
+        break;
+      }
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+          [self handleLanClientSocket:clientFd expectedToken:token];
+        }
+      });
+    }
+  });
+
+  NSString *frameUrl =
+      [NSString stringWithFormat:@"http://%@:%u/frame.jpg?token=%@", ip, boundPort, token];
+  NSString *mjpegUrl =
+      [NSString stringWithFormat:@"http://%@:%u/stream.mjpeg?token=%@", ip, boundPort, token];
+  resolve(@{
+    @"running" : @YES,
+    @"ip" : ip,
+    @"port" : @(boundPort),
+    @"frameUrl" : frameUrl,
+    @"mjpegUrl" : mjpegUrl,
+  });
+}
+
+- (void)stopLanPreviewServer {
+  _lanServerActive.store(false);
+  _lanRtcFeedLastTs.store(0.0);
+  [_lanFrameCond lock];
+  int fd = _lanListenFd;
+  _lanListenFd = -1;
+  _lanPort = 0;
+  _lanLocalIp = nil;
+  _lanServerToken = nil;
+  _lanLatestJpeg = nil;
+  _lanLatestWidth = 0;
+  _lanLatestHeight = 0;
+  _lanLatestSeq.store(0);
+  [_lanFrameCond broadcast];
+  [_lanFrameCond unlock];
+  if (fd >= 0) {
+    shutdown(fd, SHUT_RDWR);
+    close(fd);
+  }
+}
+
+- (NSDictionary *)lanPreviewStats {
+  BOOL running = _lanServerActive.load();
+  double now = [[NSDate date] timeIntervalSince1970];
+  double lastViewer = _lanLastViewerTs.load();
+  NSInteger recentMs = (lastViewer > 0.0) ? (NSInteger)llround(MAX(0.0, (now - lastViewer) * 1000.0)) : -1;
+  NSString *frameUrl = @"";
+  NSString *mjpegUrl = @"";
+  [_lanFrameCond lock];
+  if (running && _lanLocalIp.length && _lanPort > 0 && _lanServerToken.length) {
+    frameUrl = [NSString
+        stringWithFormat:@"http://%@:%u/frame.jpg?token=%@", _lanLocalIp, _lanPort, _lanServerToken];
+    mjpegUrl = [NSString
+        stringWithFormat:@"http://%@:%u/stream.mjpeg?token=%@", _lanLocalIp, _lanPort, _lanServerToken];
+  }
+  [_lanFrameCond unlock];
+  return @{
+    @"running" : @(running),
+    @"activeStreams" : @(_lanActiveStreams.load()),
+    @"framesServed" : @(_lanFramesServed.load()),
+    @"recentViewerMs" : @(recentMs),
+    @"frameUrl" : frameUrl,
+    @"mjpegUrl" : mjpegUrl,
+  };
+}
+
+- (void)getLatestLanFrameBase64SinceSeq:(double)sinceSeq
+                                maxEdge:(CGFloat)maxEdge
+                                quality:(CGFloat)quality
+                                resolve:(RCTPromiseResolveBlock)resolve
+                                 reject:(RCTPromiseRejectBlock)reject {
+  if (_atomicPaused.load()) {
+    resolve(@{@"unchanged" : @YES, @"seq" : @(0)});
+    return;
+  }
+  if (maxEdge > 0) _lanTargetMaxEdge.store(MAX(320.0, MIN(1280.0, maxEdge)));
+  if (quality > 0) _lanTargetQuality.store(MAX(0.38, MIN(0.88, quality)));
+  double now = [[NSDate date] timeIntervalSince1970];
+  _lanLastViewerTs.store(now);
+  _lanRtcFeedLastTs.store(now);
+
+  uint64_t expectedSeq = (sinceSeq > 0) ? (uint64_t)sinceSeq : 0;
+  NSData *jpg = nil;
+  uint64_t curSeq = 0;
+  NSInteger width = 0;
+  NSInteger height = 0;
+  [_lanFrameCond lock];
+  curSeq = _lanLatestSeq.load();
+  if (curSeq > 0 && curSeq != expectedSeq) {
+    jpg = _lanLatestJpeg;
+    width = _lanLatestWidth;
+    height = _lanLatestHeight;
+  }
+  [_lanFrameCond unlock];
+
+  if (!jpg.length || curSeq == 0 || curSeq == expectedSeq) {
+    resolve(@{@"unchanged" : @YES, @"seq" : @((double)curSeq)});
+    return;
+  }
+  NSString *b64 = [jpg base64EncodedStringWithOptions:0];
+  resolve(@{
+    @"unchanged" : @NO,
+    @"seq" : @((double)curSeq),
+    @"width" : @(width),
+    @"height" : @(height),
+    @"bytes" : @(jpg.length),
+    @"base64" : b64 ?: @"",
+  });
 }
 
 - (void)resetDiffState {
@@ -1289,6 +1823,76 @@ static NSString *const kDeskCameraEventName = @"EduDeskCameraEvent";
   }
 
   NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+
+  // 高频局域网 MJPEG + WebRTC DataChannel 共享零双编码喂帧 (默认 ~15fps，无观测端连接时 0 GPU 开销)
+  BOOL lanWanted = _lanServerActive.load() || (now - _lanRtcFeedLastTs.load() < 4.0);
+  if (lanWanted) {
+    BOOL viewerRecent = (_lanActiveStreams.load() > 0) ||
+                        (now - _lanLastViewerTs.load() < 8.0) ||
+                        (_lanLatestSeq.load() == 0);
+    double minInterval = _lanMinIntervalSec.load();
+    if (_atomicVisionIntervalSec.load() > 1.5) {
+      minInterval = fmax(minInterval, 0.16);
+    }
+    if (viewerRecent && (now - _lanLastEncodeTs.load() >= minInterval)) {
+      bool expectedEnc = false;
+      if (_lanEncodeBusy.compare_exchange_strong(expectedEnc, true)) {
+        CVPixelBufferRef lanPb = CMSampleBufferGetImageBuffer(sampleBuffer);
+        if (lanPb) {
+          CVPixelBufferRetain(lanPb);
+          _lanLastEncodeTs.store(now);
+          NSInteger rotDeg = _atomicRotationDeg.load();
+          CGFloat maxEdge = (CGFloat)_lanTargetMaxEdge.load();
+          CGFloat quality = (CGFloat)_lanTargetQuality.load();
+          dispatch_async(_lanEncodeQueue, ^{
+            @autoreleasepool {
+              @try {
+                if (self->_atomicPaused.load()) return;
+                CIImage *ci = [CIImage imageWithCVPixelBuffer:lanPb];
+                ci = [ci imageByApplyingOrientation:kCGImagePropertyOrientationRight];
+                ci = [self applyExtraRotation:rotDeg toImage:ci];
+                CGRect ext = ci.extent;
+                if (CGRectIsEmpty(ext) || CGRectIsInfinite(ext)) return;
+                CGFloat longEdge = MAX(ext.size.width, ext.size.height);
+                if (longEdge > maxEdge && longEdge > 1.0) {
+                  CGFloat scale = maxEdge / longEdge;
+                  ci = [ci imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+                }
+                CGRect outRect = CGRectIntegral(ci.extent);
+                CIImage *cropped = [ci imageByCroppingToRect:outRect];
+                if (outRect.origin.x != 0.0 || outRect.origin.y != 0.0) {
+                  cropped = [cropped
+                      imageByApplyingTransform:CGAffineTransformMakeTranslation(-outRect.origin.x,
+                                                                                -outRect.origin.y)];
+                }
+                NSData *jpeg = [self->_lanCiContext
+                    JPEGRepresentationOfImage:cropped
+                                   colorSpace:self->_rgbColorSpace
+                                      options:@{
+                                        (id)kCGImageDestinationLossyCompressionQuality : @(quality)
+                                      }];
+                if (jpeg.length > 0 && !self->_atomicPaused.load()) {
+                  [self->_lanFrameCond lock];
+                  self->_lanLatestJpeg = jpeg;
+                  self->_lanLatestWidth = (NSInteger)llround(outRect.size.width);
+                  self->_lanLatestHeight = (NSInteger)llround(outRect.size.height);
+                  self->_lanLatestSeq.fetch_add(1);
+                  [self->_lanFrameCond broadcast];
+                  [self->_lanFrameCond unlock];
+                }
+              } @finally {
+                CVPixelBufferRelease(lanPb);
+                self->_lanEncodeBusy.store(false);
+              }
+            }
+          });
+        } else {
+          _lanEncodeBusy.store(false);
+        }
+      }
+    }
+  }
+
   if (now - _lastSampleTs < _atomicVisionIntervalSec.load()) return;
   bool expected = false;
   if (!_visionBusy.compare_exchange_strong(expected, true)) return;
@@ -1478,6 +2082,41 @@ RCT_EXPORT_METHOD(grabLiveFrameFile:(NSDictionary *)options
                                                       quality:quality
                                                       resolve:resolve
                                                        reject:reject];
+}
+
+RCT_EXPORT_METHOD(startLanPreviewServer:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+  CGFloat maxEdge = options[@"maxEdge"] ? [options[@"maxEdge"] doubleValue] : 720.0;
+  CGFloat quality = options[@"quality"] ? [options[@"quality"] doubleValue] : 0.62;
+  CGFloat fps = options[@"fps"] ? [options[@"fps"] doubleValue] : 15.0;
+  [[EduDeskCameraCoordinator shared] startLanPreviewServerWithMaxEdge:maxEdge
+                                                              quality:quality
+                                                                  fps:fps
+                                                              resolve:resolve
+                                                               reject:reject];
+}
+
+RCT_EXPORT_METHOD(stopLanPreviewServer) {
+  [[EduDeskCameraCoordinator shared] stopLanPreviewServer];
+}
+
+RCT_EXPORT_METHOD(getLanPreviewStats:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+  resolve([[EduDeskCameraCoordinator shared] lanPreviewStats]);
+}
+
+RCT_EXPORT_METHOD(getLatestLanFrameBase64:(NSDictionary *)options
+                  resolve:(RCTPromiseResolveBlock)resolve
+                  reject:(RCTPromiseRejectBlock)reject) {
+  double sinceSeq = options[@"sinceSeq"] ? [options[@"sinceSeq"] doubleValue] : 0.0;
+  CGFloat maxEdge = options[@"maxEdge"] ? [options[@"maxEdge"] doubleValue] : 720.0;
+  CGFloat quality = options[@"quality"] ? [options[@"quality"] doubleValue] : 0.60;
+  [[EduDeskCameraCoordinator shared] getLatestLanFrameBase64SinceSeq:sinceSeq
+                                                             maxEdge:maxEdge
+                                                             quality:quality
+                                                             resolve:resolve
+                                                              reject:reject];
 }
 
 RCT_EXPORT_METHOD(cleanupTempFile:(NSString *)uri) {

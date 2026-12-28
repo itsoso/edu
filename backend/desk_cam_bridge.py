@@ -502,13 +502,15 @@ setInterval(refresh, 4000);
                     self.send_header("Content-Type", "image/jpeg")
                     self.send_header("Content-Length", str(len(raw)))
                     self.send_header("Cache-Control", "no-store")
+                    self.send_header("Access-Control-Allow-Origin", "*")
                     self.end_headers()
                     self.wfile.write(raw)
                     return
-                if parsed.path == "/stream.mjpg":
+                if parsed.path in ("/stream.mjpg", "/stream.mjpeg"):
                     self.send_response(200)
-                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=eduframe")
                     self.send_header("Cache-Control", "no-store")
+                    self.send_header("Access-Control-Allow-Origin", "*")
                     self.end_headers()
                     last_rev = -1
                     try:
@@ -522,12 +524,12 @@ setInterval(refresh, 4000);
                             if raw and rev != last_rev:
                                 last_rev = rev
                                 hdr = (
-                                    f"--frame\r\nContent-Type: image/jpeg\r\n"
+                                    f"--eduframe\r\nContent-Type: image/jpeg\r\n"
                                     f"Content-Length: {len(raw)}\r\n\r\n"
                                 ).encode("ascii")
                                 self.wfile.write(hdr + raw + b"\r\n")
                                 self.wfile.flush()
-                            time.sleep(0.1)
+                            time.sleep(0.035)
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         pass
                     return
