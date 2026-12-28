@@ -1926,7 +1926,7 @@ def start_desk_problem_from_mistake(session_id: str):
         or (log_row["subject"] if log_row and log_row["subject"] else None)
         or "数学"
     ).strip()
-    redo_subject = "科学" if raw_redo_sub == "科学" else "数学"
+    redo_subject = "科学" if raw_redo_sub in ("科学", "物理", "化学", "生物") else "数学"
 
     prob_label = base_label if base_label.startswith("重做") else f"重做 · {base_label}"
     prob_label = prob_label[:24]

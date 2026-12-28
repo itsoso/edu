@@ -51,11 +51,16 @@ const EMPTY_FORM: Form = {
 
 const PAGE_SIZE = 20
 
-export default function MistakesScreen() {
+export default function MistakesScreen({ route }: any = {}) {
   const navigation = useNavigation<any>()
   const { user } = useAuth()
   const isStudent = user?.role === 'student'
   const { hPadding, isTablet } = useResponsive()
+  const paramStatus = route?.params?.status
+  const paramFocusId =
+    typeof route?.params?.focusMistakeId === 'number' && route.params.focusMistakeId > 0
+      ? route.params.focusMistakeId
+      : null
 
   const [mistakes, setMistakes] = useState<Mistake[]>([])
   const [total, setTotal] = useState(0)
@@ -64,13 +69,15 @@ export default function MistakesScreen() {
   const [err, setErr] = useState('')
 
   const [filterSubject, setFilterSubject] = useState<string>('')
-  const [filterStatus, setFilterStatus] = useState<'' | '0' | '1'>('')
+  const [filterStatus, setFilterStatus] = useState<'' | '0' | '1'>(
+    paramStatus === '0' || paramStatus === '1' ? paramStatus : ''
+  )
 
   const [showAdd, setShowAdd] = useState(false)
   const [form, setForm] = useState<Form>({ ...EMPTY_FORM })
   const [submitting, setSubmitting] = useState(false)
 
-  const [selectedId, setSelectedId] = useState<number | null>(null)
+  const [selectedId, setSelectedId] = useState<number | null>(paramFocusId)
   const [generatingId, setGeneratingId] = useState<number | null>(null)
   const [exportingPdf, setExportingPdf] = useState(false)
   const [offlineHint, setOfflineHint] = useState(false)
@@ -120,6 +127,15 @@ export default function MistakesScreen() {
       if (reqId === reqIdRef.current) setLoading(false)
     }
   }, [filterSubject, filterStatus])
+
+  useEffect(() => {
+    if (paramStatus === '0' || paramStatus === '1') {
+      setFilterStatus(paramStatus)
+    }
+    if (paramFocusId) {
+      setSelectedId(paramFocusId)
+    }
+  }, [paramStatus, paramFocusId])
 
   useEffect(() => {
     reload()

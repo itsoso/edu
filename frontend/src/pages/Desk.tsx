@@ -30,7 +30,9 @@ import DeskWebFinishSummaryCard from '../components/DeskWebFinishSummaryCard'
 import DeskWebLiveView, { WebCropBox } from '../components/DeskWebLiveView'
 import DeskWebMicroBoard from '../components/DeskWebMicroBoard'
 import DeskWebSheetMapModal from '../components/DeskWebSheetMapModal'
-import DeskWebTranslatePanel from '../components/DeskWebTranslatePanel'
+import DeskWebTranslatePanel, {
+  DeskLastCheckSummary,
+} from '../components/DeskWebTranslatePanel'
 import MathText from '../components/MathText'
 import QrCodeSvg from '../components/QrCodeSvg'
 import {
@@ -43,6 +45,43 @@ import {
 } from '../lib/deskSpeech'
 
 type FocusBox = { x1: number; y1: number; x2: number; y2: number }
+
+const LAST_CHECK_STORAGE_PREFIX = 'edu.desk.lastCheck.v1:'
+const LAST_CHECK_MAX_AGE_MS = 12 * 3600 * 1000
+
+function loadLastCheckSummary(userId?: number | string | null): DeskLastCheckSummary | null {
+  if (!userId) return null
+  try {
+    const raw = window.localStorage.getItem(`${LAST_CHECK_STORAGE_PREFIX}u${userId}`)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<DeskLastCheckSummary>
+    if (
+      !parsed ||
+      typeof parsed.ts !== 'number' ||
+      Date.now() - parsed.ts > LAST_CHECK_MAX_AGE_MS ||
+      typeof parsed.subject !== 'string' ||
+      typeof parsed.correct !== 'number' ||
+      typeof parsed.incorrect !== 'number' ||
+      typeof parsed.partial !== 'number' ||
+      typeof parsed.total !== 'number' ||
+      !Array.isArray(parsed.wrongRefs)
+    ) {
+      return null
+    }
+    return parsed as DeskLastCheckSummary
+  } catch {
+    return null
+  }
+}
+
+function saveLastCheckSummary(userId: number | string | null | undefined, summary: DeskLastCheckSummary) {
+  if (!userId) return
+  try {
+    window.localStorage.setItem(`${LAST_CHECK_STORAGE_PREFIX}u${userId}`, JSON.stringify(summary))
+  } catch {
+    /* ignore storage errors */
+  }
+}
 type WebCleanCropPreset = 'compact' | 'standard' | 'tall'
 
 const WEB_CLEAN_CROP_PRESETS: Record<
@@ -144,10 +183,14 @@ export default function Desk() {
   const [showHwGuide, setShowHwGuide] = useState(false)
   const [standaloneTranslateOpen, setStandaloneTranslateOpen] = useState(false)
   const [standaloneInitialVocab, setStandaloneInitialVocab] = useState(false)
+  const [standaloneRestoreLatestCheck, setStandaloneRestoreLatestCheck] = useState(false)
   const [showAdvancedStart, setShowAdvancedStart] = useState(false)
   const [openMistakeTotal, setOpenMistakeTotal] = useState(0)
   const [recentMistakes, setRecentMistakes] = useState<Mistake[]>([])
   const [dueVocabCount, setDueVocabCount] = useState(0)
+  const [expandedFocusMistakeId, setExpandedFocusMistakeId] = useState<number | null>(null)
+  const [focusMistakeBusyId, setFocusMistakeBusyId] = useState<number | null>(null)
+  const [lastCheckSummary, setLastCheckSummary] = useState<DeskLastCheckSummary | null>(null)
   const [copiedHwCmd, setCopiedHwCmd] = useState(false)
   const [sheetModalOpen, setSheetModalOpen] = useState(false)
   const [sheetBusy, setSheetBusy] = useState(false)
@@ -200,6 +243,96 @@ export default function Desk() {
   subjectRef.current = subject
 
   const isStudent = user?.role === 'student'
+
+  const refreshFocusData = useCallback(async () => {
+    try {
+      const [mkRes, vcRes] = await Promise.all([
+        api.listMistakesPaged
+          ? api.listMistakesPaged({ mastered: 0, limit: 3 }).catch(() => null)
+          : Promise.resolve(null),
+        api.listDeskVocab ? api.listDeskVocab('due', 1).catch(() => null) : Promise.resolve(null),
+      ])
+      if (mkRes && Array.isArray(mkRes.items)) {
+        setOpenMistakeTotal(typeof mkRes.total === 'number' ? mkRes.total : mkRes.items.length)
+        setRecentMistakes(mkRes.items.slice(0, 3))
+      }
+      if (vcRes) {
+        setDueVocabCount(Number(vcRes.due_count ?? vcRes.active_count ?? 0))
+      }
+    } catch {
+      /* ignore focus refresh errors */
+    }
+  }, [])
+
+  useEffect(() => {
+    setLastCheckSummary(loadLastCheckSummary(user?.id))
+  }, [user?.id])
+
+  const handleCheckCompleted = useCallback(
+    (summary: DeskLastCheckSummary) => {
+      setLastCheckSummary(summary)
+      saveLastCheckSummary(user?.id, summary)
+    },
+    [user?.id]
+  )
+
+  const handleMarkFocusMistakeMastered = async (m: Mistake) => {
+    if (focusMistakeBusyId !== null || startingProblemRef.current) return
+    setFocusMistakeBusyId(m.id)
+    setError(null)
+    try {
+      await api.updateMistake(m.id, { mastered: 1 })
+      setRecentMistakes((prev) => prev.filter((item) => item.id !== m.id))
+      setOpenMistakeTotal((prev) => Math.max(0, prev - 1))
+      setExpandedFocusMistakeId((cur) => (cur === m.id ? null : cur))
+      setStatusNotice(`✅ 已攻克并标记掌握：${m.knowledge_point || m.subject || `错题 #${m.id}`}`)
+      window.setTimeout(() => setStatusNotice(null), 2800)
+      void refreshFocusData()
+    } catch (e: any) {
+      setError(e?.message || '标记掌握失败，请重试')
+    } finally {
+      setFocusMistakeBusyId(null)
+    }
+  }
+
+  const handleRedoMistakeDirect = async (mistakeId: number, subj?: string) => {
+    if (focusMistakeBusyId !== null || startingProblemRef.current) return
+    setFocusMistakeBusyId(mistakeId)
+    startingProblemRef.current = true
+    setStartingProblem(true)
+    setError(null)
+    try {
+      const targetSub: DeskSubject =
+        subj && ['科学', '物理', '化学', '生物'].includes(subj) ? '科学' : '数学'
+      let current = session
+      if (!current || current.ended) {
+        current = await api.createDeskSession({
+          experiment_mode: experimentMode,
+          sleep_guard_enabled: sleepGuard,
+          sleep_guard_hour: 22,
+          default_subject: targetSub,
+        })
+      }
+      const st = await api.startDeskProblemFromMistake(current.session_id, {
+        mistake_id: mistakeId,
+        redo_mode: 'fading_1',
+        preset,
+      })
+      setSession(st)
+      setStandaloneTranslateOpen(false)
+      setStandaloneRestoreLatestCheck(false)
+      setExpandedFocusMistakeId(null)
+      resetProblemScopedUi()
+      setStatusNotice('🔁 已载入本题上灯杆重做（最多 1 条线索 · 独立写出第一步）')
+      window.setTimeout(() => setStatusNotice(null), 3200)
+    } catch (e: any) {
+      setError(e?.message || '启动错题重做失败，请稍后重试')
+    } finally {
+      startingProblemRef.current = false
+      setStartingProblem(false)
+      setFocusMistakeBusyId(null)
+    }
+  }
 
   const loadHistory = useCallback(async () => {
     try {
@@ -1657,8 +1790,12 @@ export default function Desk() {
             paused={Boolean(session?.paused)}
             previewRevision={session?.preview_revision ?? 0}
             initialVocabOpen={standaloneInitialVocab}
+            initialRestoreLatestCheck={standaloneRestoreLatestCheck}
             userId={user?.id}
-            onOpenErrorBook={() => navigate('/mistakes')}
+            onOpenErrorBook={() => navigate('/mistakes?status=0')}
+            onMistakeSaved={() => void refreshFocusData()}
+            onCheckCompleted={handleCheckCompleted}
+            onRedoMistake={(mid, subj) => void handleRedoMistakeDirect(mid, subj)}
             onRequestHdPreview={
               session && !session.ended && session.camera_connected
                 ? () => handleRemoteCameraCapture('capture_preview')
@@ -1667,14 +1804,15 @@ export default function Desk() {
             onClose={() => {
               setStandaloneTranslateOpen(false)
               setStandaloneInitialVocab(false)
+              setStandaloneRestoreLatestCheck(false)
             }}
           />
         )}
 
-        {/* 场景 A: 尚未开题 -> 今日学习焦点（一键查错+待攻克错题）+ 实时画面 + 极简开题与配对 + 折叠式晚间编排 */}
+        {/* 场景 A: 尚未开题 -> 今日学习焦点（一键查错+最近准确率+待攻克错题就地速学）+ 实时画面 + 极简开题与配对 + 折叠式晚间编排 */}
         {!problem && (
           <div className="space-y-5">
-            {/* 🎯 今日学习焦点：一眼看清下一步 + 待攻克错题直达 */}
+            {/* 🎯 今日学习焦点：一眼看清下一步 + 最近批改准确率 + 待攻克错题就地攻克 */}
             <section className="rounded-3xl border border-emerald-400/30 bg-gradient-to-br from-[#12332a] via-[#102923] to-[#0d221d] p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -1692,6 +1830,7 @@ export default function Desk() {
                     type="button"
                     onClick={() => {
                       setStandaloneInitialVocab(false)
+                      setStandaloneRestoreLatestCheck(false)
                       setStandaloneTranslateOpen(true)
                     }}
                     className="rounded-xl bg-[#daf1ce] px-4 py-2 text-xs font-semibold text-[#11392e] shadow-sm transition hover:bg-[#c9e9ba]"
@@ -1700,7 +1839,7 @@ export default function Desk() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => navigate('/mistakes')}
+                    onClick={() => navigate('/mistakes?status=0')}
                     className={`rounded-xl border px-3.5 py-2 text-xs font-medium transition ${
                       openMistakeTotal > 0
                         ? 'border-rose-400/50 bg-rose-950/45 text-rose-100 hover:bg-rose-950/65'
@@ -1714,6 +1853,7 @@ export default function Desk() {
                       type="button"
                       onClick={() => {
                         setStandaloneInitialVocab(true)
+                        setStandaloneRestoreLatestCheck(false)
                         setStandaloneTranslateOpen(true)
                       }}
                       className="rounded-xl border border-amber-400/45 bg-amber-950/40 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-amber-950/65"
@@ -1724,44 +1864,148 @@ export default function Desk() {
                 </div>
               </div>
 
+              {lastCheckSummary && (
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-3.5 py-2.5 text-xs ${
+                    lastCheckSummary.incorrect + lastCheckSummary.partial > 0
+                      ? 'border-rose-400/35 bg-rose-950/25 text-rose-100'
+                      : 'border-emerald-400/35 bg-emerald-950/30 text-emerald-100'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold">
+                      📊 最近核对 · {lastCheckSummary.subject}
+                    </span>
+                    {lastCheckSummary.accuracyPct !== null && (
+                      <span
+                        className={`rounded-md px-2 py-0.5 font-bold ${
+                          lastCheckSummary.accuracyPct === 100
+                            ? 'bg-emerald-900/70 text-emerald-200'
+                            : lastCheckSummary.accuracyPct >= 70
+                              ? 'bg-amber-900/70 text-amber-200'
+                              : 'bg-rose-900/70 text-rose-200'
+                        }`}
+                      >
+                        准确率 {lastCheckSummary.accuracyPct}%
+                      </span>
+                    )}
+                    <span className="text-[11px] text-[#bcd8cc]">
+                      ✅ {lastCheckSummary.correct} 对
+                      {lastCheckSummary.incorrect > 0 ? ` · ❌ ${lastCheckSummary.incorrect} 错` : ''}
+                      {lastCheckSummary.partial > 0 ? ` · ⚠️ ${lastCheckSummary.partial} 偏` : ''}
+                      {lastCheckSummary.wrongRefs.length > 0
+                        ? `（待改：${lastCheckSummary.wrongRefs.join('、')}）`
+                        : ''}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStandaloneInitialVocab(false)
+                      setStandaloneRestoreLatestCheck(true)
+                      setStandaloneTranslateOpen(true)
+                    }}
+                    className="rounded-lg border border-white/20 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/20"
+                  >
+                    {lastCheckSummary.incorrect + lastCheckSummary.partial > 0
+                      ? '🔥 直达本次错题 →'
+                      : '查看本次报告 →'}
+                  </button>
+                </div>
+              )}
+
               {recentMistakes.length > 0 && (
                 <div className="space-y-1.5 border-t border-white/10 pt-3">
                   <div className="flex items-center justify-between text-[11px] text-[#9ec4b5]">
-                    <span>🔥 最近待攻克错题（点一下直达复盘）</span>
+                    <span>🔥 最近待攻克错题（轻点就地看错因 · 一键重做或标已掌握）</span>
                     <button
                       type="button"
-                      onClick={() => navigate('/mistakes')}
+                      onClick={() => navigate('/mistakes?status=0')}
                       className="text-emerald-300 hover:underline"
                     >
                       查看全部 →
                     </button>
                   </div>
                   <div className="grid gap-2 sm:grid-cols-3">
-                    {recentMistakes.map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => navigate('/mistakes')}
-                        className="flex flex-col justify-between gap-1.5 rounded-2xl border border-rose-400/25 bg-[#191d1f]/80 p-3 text-left transition hover:border-rose-300/55 hover:bg-[#222227]"
-                      >
-                        <div className="flex items-center justify-between gap-1.5 text-[11px]">
-                          <span className="rounded-md bg-rose-950/70 px-1.5 py-0.5 font-semibold text-rose-200">
-                            {m.subject || '综合'}
-                          </span>
-                          <span className="truncate text-[#8fb6a6]">
-                            {m.knowledge_point || m.reason || '待复盘'}
-                          </span>
+                    {recentMistakes.map((m) => {
+                      const isOpen = expandedFocusMistakeId === m.id
+                      const isBusy = focusMistakeBusyId !== null || startingProblem
+                      const isThisBusy = focusMistakeBusyId === m.id
+                      return (
+                        <div
+                          key={m.id}
+                          className={`flex flex-col justify-between gap-2 rounded-2xl border p-3 text-left transition ${
+                            isOpen
+                              ? 'border-rose-300/65 bg-[#241f24] shadow-md'
+                              : 'border-rose-400/25 bg-[#191d1f]/80 hover:border-rose-300/55 hover:bg-[#222227]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setExpandedFocusMistakeId(isOpen ? null : m.id)}
+                            className="flex flex-col gap-1.5 rounded-xl text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-rose-300/60"
+                          >
+                            <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                              <span className="rounded-md bg-rose-950/70 px-1.5 py-0.5 font-semibold text-rose-200">
+                                {m.subject || '综合'}
+                              </span>
+                              <span className="truncate text-[#8fb6a6]">
+                                {m.knowledge_point || m.reason || '待复盘'}
+                              </span>
+                            </div>
+                            <div className="line-clamp-2 text-xs font-medium text-[#eef6f1]">
+                              <MathText text={m.question_text || m.reason || `错题 #${m.id}`} />
+                            </div>
+                            {m.wrong_answer && (
+                              <div className="truncate text-[11px] text-amber-200/85">
+                                上次作答：{m.wrong_answer}
+                              </div>
+                            )}
+                          </button>
+                          {isOpen && (
+                            <div className="space-y-2 border-t border-white/10 pt-2 text-[11px]">
+                              {m.reason && (
+                                <div className="text-[#d6e9df]">
+                                  <span className="text-rose-300">错因：</span>
+                                  {m.reason}
+                                </div>
+                              )}
+                              {m.correct_answer && (
+                                <div className="text-emerald-200/95">
+                                  <span className="text-emerald-300">正解：</span>
+                                  <MathText text={m.correct_answer} />
+                                </div>
+                              )}
+                              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleRedoMistakeDirect(m.id, m.subject)}
+                                  className="rounded-lg bg-[#daf1ce] px-2.5 py-1 text-[11px] font-semibold text-[#11392e] hover:bg-[#c8e8b8] disabled:opacity-50"
+                                >
+                                  {isThisBusy ? '载入中…' : '🔁 上灯杆重做'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleMarkFocusMistakeMastered(m)}
+                                  className="rounded-lg border border-emerald-400/50 bg-emerald-950/60 px-2 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-900/70 disabled:opacity-50"
+                                >
+                                  ✅ 标已掌握
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => navigate(`/mistakes?status=0&focus=${m.id}`)}
+                                  className="rounded-lg border border-white/15 bg-black/25 px-2 py-1 text-[11px] text-[#c4dfd3] hover:text-white"
+                                >
+                                  📓 详情
+                                </button>
+                              </div>
+                            </div>
+                          )}
                         </div>
-                        <div className="line-clamp-2 text-xs font-medium text-[#eef6f1]">
-                          {m.question_text || m.reason || `错题 #${m.id}`}
-                        </div>
-                        {m.wrong_answer && (
-                          <div className="truncate text-[11px] text-amber-200/85">
-                            上次作答：{m.wrong_answer}
-                          </div>
-                        )}
-                      </button>
-                    ))}
+                      )
+                    })}
                   </div>
                 </div>
               )}
@@ -1778,7 +2022,10 @@ export default function Desk() {
                 previewRevision={session.preview_revision ?? 0}
                 remoteShutterBusy={remoteShutterBusy}
                 userId={user?.id}
-                onOpenErrorBook={() => navigate('/mistakes')}
+                onOpenErrorBook={() => navigate('/mistakes?status=0')}
+                onMistakeSaved={() => void refreshFocusData()}
+                onCheckCompleted={handleCheckCompleted}
+                onRedoMistake={(mid, subj) => void handleRedoMistakeDirect(mid, subj)}
                 onToggleLiveView={(enabled) =>
                   void handleUpdateCameraSettings({ live_view: enabled }, false)
                 }
@@ -2381,7 +2628,10 @@ export default function Desk() {
                   previewRevision={session.preview_revision ?? 0}
                   remoteShutterBusy={remoteShutterBusy}
                   userId={user?.id}
-                  onOpenErrorBook={() => navigate('/mistakes')}
+                  onOpenErrorBook={() => navigate('/mistakes?status=0')}
+                  onMistakeSaved={() => void refreshFocusData()}
+                  onCheckCompleted={handleCheckCompleted}
+                  onRedoMistake={(mid, subj) => void handleRedoMistakeDirect(mid, subj)}
                   onToggleLiveView={(enabled) =>
                     void handleUpdateCameraSettings({ live_view: enabled }, false)
                   }

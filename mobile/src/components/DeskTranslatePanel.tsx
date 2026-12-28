@@ -35,6 +35,40 @@ export type MobileTranslateCropRequest = {
   note?: string
 }
 
+export type DeskLastCheckSummary = {
+  subject: string
+  accuracyPct: number | null
+  total: number
+  correct: number
+  incorrect: number
+  partial: number
+  wrongRefs: string[]
+  ts: number
+}
+
+export function buildMobileCheckSummary(chk: DeskCheckWorkResult): DeskLastCheckSummary {
+  const correct = chk.items.filter((it) => it.verdict === 'correct').length
+  const incorrect = chk.items.filter((it) => it.verdict === 'incorrect').length
+  const partial = chk.items.filter((it) => it.verdict === 'partial').length
+  const wrongCnt = incorrect + partial
+  const graded = correct + wrongCnt
+  const wrongRefs = chk.items
+    .filter((it) => it.verdict === 'incorrect' || it.verdict === 'partial')
+    .map((it) => it.question_ref)
+    .filter(Boolean)
+    .slice(0, 4)
+  return {
+    subject: chk.subject || '综合',
+    accuracyPct: graded > 0 ? Math.round((correct / graded) * 100) : null,
+    total: chk.items.length,
+    correct,
+    incorrect,
+    partial,
+    wrongRefs,
+    ts: Date.now(),
+  }
+}
+
 type Props = {
   sessionId?: string | null
   cameraConnected?: boolean
@@ -46,8 +80,12 @@ type Props = {
   onRotate90?: () => void
   onAutoRotate?: () => Promise<void> | void
   onOpenErrorBook?: () => void
+  onMistakeSaved?: (mistakeId: number) => void
+  onCheckCompleted?: (summary: DeskLastCheckSummary) => void
+  onRedoMistake?: (mistakeId: number, subject?: string) => void
   userId?: string | number | null
   initialVocabOpen?: boolean
+  initialRestoreLatestCheck?: boolean
   pendingCropRequest?: MobileTranslateCropRequest | null
   onClose?: () => void
 }
@@ -150,8 +188,12 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   onRotate90,
   onAutoRotate,
   onOpenErrorBook,
+  onMistakeSaved,
+  onCheckCompleted,
+  onRedoMistake,
   userId = null,
   initialVocabOpen = false,
+  initialRestoreLatestCheck = false,
   pendingCropRequest = null,
   onClose,
 }: Props) {
@@ -176,6 +218,11 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   const [showTextInput, setShowTextInput] = useState(false)
   const [showMoreTools, setShowMoreTools] = useState(false)
   const [checkFilter, setCheckFilter] = useState<'wrong' | 'all'>('all')
+  const [focusedItemIdx, setFocusedItemIdx] = useState<number | null>(null)
+  const onCheckCompletedRef = useRef(onCheckCompleted)
+  onCheckCompletedRef.current = onCheckCompleted
+  const onMistakeSavedRef = useRef(onMistakeSaved)
+  onMistakeSavedRef.current = onMistakeSaved
   const [pasteText, setPasteText] = useState('')
   const [askInput, setAskInput] = useState('')
   const [askLoading, setAskLoading] = useState(false)
@@ -405,6 +452,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
     setQaList([])
     setHistory([])
     setActiveHistoryId(null)
+    setFocusedItemIdx(null)
     activeStandaloneImageRef.current = null
     setError(null)
     let cancelled = false
@@ -418,11 +466,24 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
         )
         return restored
       })
+      if (initialRestoreLatestCheck) {
+        const latestCheck = restored.find((it) => it.kind === 'check' && it.checkResult)
+        if (latestCheck && latestCheck.checkResult) {
+          setCheckResult(latestCheck.checkResult)
+          setQaList(latestCheck.qaList || [])
+          setWasCropped(latestCheck.wasCropped)
+          setActiveHistoryId(latestCheck.id)
+          const wCnt = latestCheck.checkResult.items.filter(
+            (it) => it.verdict === 'incorrect' || it.verdict === 'partial'
+          ).length
+          setCheckFilter(wCnt > 0 ? 'wrong' : 'all')
+        }
+      }
     })
     return () => {
       cancelled = true
     }
-  }, [sessionId, historyScopeKey, releaseDictation])
+  }, [sessionId, historyScopeKey, initialRestoreLatestCheck, releaseDictation])
 
   const pushHistory = useCallback(
     (entry: Omit<MobileHistoryItem, 'id' | 'timeStr'>) => {
@@ -644,6 +705,8 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
             (it) => it.verdict === 'incorrect' || it.verdict === 'partial'
           ).length
           setCheckFilter(wrongCnt > 0 ? 'wrong' : 'all')
+          setFocusedItemIdx(null)
+          onCheckCompletedRef.current?.(buildMobileCheckSummary(res.check))
           const standaloneImg = !sessionId && imgB64 ? imgB64 : null
           activeStandaloneImageRef.current = standaloneImg
           pushHistory({
@@ -923,6 +986,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
       })
       if (mountedRef.current && saveGen === reqGenRef.current && res?.ok) {
         setSavedMistakes((prev) => ({ ...prev, [idx]: res.mistake_id }))
+        onMistakeSavedRef.current?.(res.mistake_id)
       }
     } catch (e: any) {
       if (mountedRef.current && saveGen === reqGenRef.current) {
@@ -1691,11 +1755,54 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                 )}
               </View>
             )}
+            {checkResult.items.length >= 2 && (
+              <View style={styles.chipRow}>
+                {checkResult.items.map((it, origIdx) => {
+                  const isWrong = it.verdict === 'incorrect'
+                  const isPartial = it.verdict === 'partial'
+                  const isCorrect = it.verdict === 'correct'
+                  const isFocused = focusedItemIdx === origIdx
+                  const icon = isWrong ? '❌' : isPartial ? '⚠️' : isCorrect ? '✅' : '💡'
+                  return (
+                    <Pressable
+                      key={`map-${it.question_ref}-${origIdx}`}
+                      onPress={() => {
+                        if (onlyWrongActive && !isWrong && !isPartial) {
+                          setCheckFilter('all')
+                        }
+                        setFocusedItemIdx(origIdx)
+                      }}
+                      style={[
+                        styles.qMapPill,
+                        isWrong && styles.qMapWrong,
+                        isPartial && styles.qMapPartial,
+                        isCorrect && styles.qMapCorrect,
+                        isFocused && styles.qMapFocused,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.qMapText,
+                          isWrong && { color: '#ffe4e6' },
+                          isPartial && { color: '#fef3c7' },
+                          isCorrect && { color: '#a7f3d0' },
+                        ]}
+                      >
+                        {it.question_ref} {icon}
+                      </Text>
+                    </Pressable>
+                  )
+                })}
+              </View>
+            )}
             <View style={styles.chipRow}>
               {wrongCnt > 0 && (
                 <>
                   <Pressable
-                    onPress={() => setCheckFilter('wrong')}
+                    onPress={() => {
+                      setCheckFilter('wrong')
+                      setFocusedItemIdx(null)
+                    }}
                     style={[styles.chip, onlyWrongActive && styles.wrongFilterActive]}
                   >
                     <Text style={[styles.chipText, onlyWrongActive && { color: '#ffe4e6', fontWeight: '700' }]}>
@@ -1703,7 +1810,10 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                     </Text>
                   </Pressable>
                   <Pressable
-                    onPress={() => setCheckFilter('all')}
+                    onPress={() => {
+                      setCheckFilter('all')
+                      setFocusedItemIdx(null)
+                    }}
                     style={[styles.chip, !onlyWrongActive && styles.autoOnChip]}
                   >
                     <Text style={[styles.chipText, !onlyWrongActive && styles.autoOnText]}>
@@ -1795,6 +1905,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                   styles.paraCard,
                   item.verdict === 'incorrect' && styles.wrongCardIncorrect,
                   item.verdict === 'partial' && styles.wrongCardPartial,
+                  focusedItemIdx === idx && styles.focusedItemCard,
                 ]}
               >
                 <View style={styles.topRow}>
@@ -1859,14 +1970,26 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                   </Pressable>
                   {(item.verdict === 'incorrect' || item.verdict === 'partial') && (
                     savedMistakes[idx] && onOpenErrorBook ? (
-                      <Pressable
-                        onPress={onOpenErrorBook}
-                        style={[styles.chip, styles.autoOnChip]}
-                      >
-                        <Text style={[styles.chipText, styles.autoOnText]}>
-                          ✓ 已收错题本 #{savedMistakes[idx]} · 查看
-                        </Text>
-                      </Pressable>
+                      <>
+                        <Pressable
+                          onPress={onOpenErrorBook}
+                          style={[styles.chip, styles.autoOnChip]}
+                        >
+                          <Text style={[styles.chipText, styles.autoOnText]}>
+                            ✓ 已收错题本 #{savedMistakes[idx]} · 查看
+                          </Text>
+                        </Pressable>
+                        {onRedoMistake && (
+                          <Pressable
+                            onPress={() => onRedoMistake(savedMistakes[idx], checkResult.subject)}
+                            style={[styles.chip, styles.redoNowChip]}
+                          >
+                            <Text style={[styles.chipText, { color: '#e8faef', fontWeight: '700' }]}>
+                              🔁 立即重做
+                            </Text>
+                          </Pressable>
+                        )}
+                      </>
                     ) : (
                       <Pressable
                         disabled={Boolean(savingMistakeMap[idx]) || Boolean(savedMistakes[idx])}
@@ -2446,5 +2569,38 @@ const styles = StyleSheet.create({
     color: '#e7f4ec',
     fontSize: 12,
     paddingHorizontal: 10,
+  },
+  qMapPill: {
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#295348',
+    backgroundColor: '#102b24',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  qMapWrong: {
+    borderColor: 'rgba(251,113,133,0.6)',
+    backgroundColor: 'rgba(136,19,55,0.55)',
+  },
+  qMapPartial: {
+    borderColor: 'rgba(251,191,36,0.55)',
+    backgroundColor: 'rgba(120,53,15,0.5)',
+  },
+  qMapCorrect: {
+    borderColor: 'rgba(52,211,153,0.4)',
+    backgroundColor: 'rgba(6,78,59,0.45)',
+  },
+  qMapFocused: {
+    borderColor: '#ffffff',
+    borderWidth: 1.5,
+  },
+  qMapText: { color: '#cde6da', fontSize: 11, fontWeight: '600' },
+  focusedItemCard: {
+    borderColor: '#6ee7b7',
+    borderWidth: 1.5,
+  },
+  redoNowChip: {
+    borderColor: 'rgba(218,241,206,0.65)',
+    backgroundColor: '#1a493c',
   },
 })

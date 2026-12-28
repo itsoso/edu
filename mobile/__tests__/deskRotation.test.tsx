@@ -1460,4 +1460,146 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
     expect(extractText(tree.root)).toContain('引导:')
     act(() => tree.unmount())
   })
+
+  it('Build 64: 移动端题号红绿灯速览条、收错后一键立即重做与 MistakesScreen 深链过滤定位', async () => {
+    const DeskTranslatePanel = require('../src/components/DeskTranslatePanel').default
+    const MistakesScreen = require('../src/screens/MistakesScreen').default
+    jest.spyOn(api, 'listDeskVocab').mockResolvedValue({
+      due_count: 0,
+      active_count: 0,
+      mastered_count: 0,
+      items: [],
+    })
+    jest.spyOn(api, 'checkDeskWork').mockResolvedValue({
+      ok: true,
+      status: 'ok',
+      latency_ms: 490,
+      check: {
+        legible: true,
+        subject: '物理',
+        overall_summary: '1 对 1 错。',
+        items: [
+          {
+            question_ref: '第 1 题',
+            question_summary: '基础力学',
+            detected_answer: 'A',
+            verdict: 'correct',
+            feedback: '第1题移动端全对反馈。',
+            hint: '',
+            correct_explanation: '第1题解析。',
+          },
+          {
+            question_ref: '第 2 题',
+            question_summary: '滑轮效率',
+            detected_answer: 'B',
+            verdict: 'incorrect',
+            feedback: '第2题漏额外功。',
+            hint: '先算总功。',
+            correct_explanation: '选 C。',
+          },
+        ],
+      },
+    })
+    jest.spyOn(api, 'saveDeskCheckMistake').mockResolvedValue({
+      ok: true,
+      mistake_id: 964,
+      has_image: true,
+    })
+
+    const onCheckCompleted = jest.fn()
+    const onMistakeSaved = jest.fn()
+    const onRedoMistake = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    await act(async () => {
+      tree = renderer.create(
+        <DeskTranslatePanel
+          sessionId="sid_b64"
+          cameraConnected
+          paused={false}
+          onOpenErrorBook={jest.fn()}
+          onCheckCompleted={onCheckCompleted}
+          onMistakeSaved={onMistakeSaved}
+          onRedoMistake={onRedoMistake}
+        />
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    await act(async () => {
+      findPressableWithText(tree.root, '✅ 校验我的作答').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(onCheckCompleted).toHaveBeenCalledWith(
+      expect.objectContaining({
+        subject: '物理',
+        accuracyPct: 50,
+        correct: 1,
+        incorrect: 1,
+        wrongRefs: ['第 2 题'],
+      })
+    )
+    expect(extractText(tree.root)).toContain('第 1 题 ✅')
+    expect(extractText(tree.root)).toContain('第 2 题 ❌')
+    expect(extractText(tree.root)).not.toContain('第1题移动端全对反馈。')
+
+    // 点绿胶囊自动切回全部并显示第 1 题反馈
+    act(() => {
+      findPressableWithText(tree.root, '第 1 题 ✅').props.onPress()
+    })
+    expect(extractText(tree.root)).toContain('第1题移动端全对反馈。')
+
+    // 收进错题本 -> 回调 onMistakeSaved 并暴露「🔁 立即重做」
+    await act(async () => {
+      findPressableWithText(tree.root, '📌 收进错题本').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(onMistakeSaved).toHaveBeenCalledWith(964)
+    act(() => {
+      findPressableWithText(tree.root, '🔁 立即重做').props.onPress()
+    })
+    expect(onRedoMistake).toHaveBeenCalledWith(964, '物理')
+    act(() => tree.unmount())
+
+    // MistakesScreen 接收 status='0' & focusMistakeId=964 自动仅拉未掌握错题
+    const { NavigationContext } = require('@react-navigation/native')
+    const authMod = require('../src/lib/auth')
+    jest.spyOn(authMod, 'useAuth').mockReturnValue({
+      user: { id: 1, username: 'stu', role: 'student' },
+    })
+    const fakeNav = { navigate: jest.fn(), goBack: jest.fn(), addListener: jest.fn(() => () => {}) }
+    const listMistakesSpy = jest.spyOn(api, 'listMistakesPaged').mockResolvedValue({
+      total: 1,
+      items: [
+        {
+          id: 964,
+          subject: '物理',
+          exam_name: '作业核对',
+          question_text: '滑轮效率',
+          wrong_answer: 'B',
+          correct_answer: 'C',
+          reason: '漏额外功',
+          knowledge_point: '机械效率',
+          mastered: 0,
+          created_at: '2026-12-29',
+        },
+      ],
+    } as any)
+    await act(async () => {
+      tree = renderer.create(
+        <NavigationContext.Provider value={fakeNav}>
+          <MistakesScreen route={{ params: { status: '0', focusMistakeId: 964 } }} />
+        </NavigationContext.Provider>
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listMistakesSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ mastered: 0 })
+    )
+    act(() => tree.unmount())
+  })
 })

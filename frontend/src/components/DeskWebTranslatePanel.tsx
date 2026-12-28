@@ -25,6 +25,40 @@ export type TranslateCropRequest = {
   box?: { x1: number; y1: number; x2: number; y2: number } | null
 }
 
+export type DeskLastCheckSummary = {
+  subject: string
+  accuracyPct: number | null
+  total: number
+  correct: number
+  incorrect: number
+  partial: number
+  wrongRefs: string[]
+  ts: number
+}
+
+export function buildDeskCheckSummary(chk: DeskCheckWorkResult): DeskLastCheckSummary {
+  const correct = chk.items.filter((it) => it.verdict === 'correct').length
+  const incorrect = chk.items.filter((it) => it.verdict === 'incorrect').length
+  const partial = chk.items.filter((it) => it.verdict === 'partial').length
+  const wrongCnt = incorrect + partial
+  const graded = correct + wrongCnt
+  const wrongRefs = chk.items
+    .filter((it) => it.verdict === 'incorrect' || it.verdict === 'partial')
+    .map((it) => it.question_ref)
+    .filter(Boolean)
+    .slice(0, 4)
+  return {
+    subject: chk.subject || '综合',
+    accuracyPct: graded > 0 ? Math.round((correct / graded) * 100) : null,
+    total: chk.items.length,
+    correct,
+    incorrect,
+    partial,
+    wrongRefs,
+    ts: Date.now(),
+  }
+}
+
 type Props = {
   sessionId?: string | null
   cameraConnected?: boolean
@@ -35,8 +69,12 @@ type Props = {
   onRotate90?: () => void
   onAutoRotate?: () => Promise<void> | void
   onOpenErrorBook?: () => void
+  onMistakeSaved?: (mistakeId: number) => void
+  onCheckCompleted?: (summary: DeskLastCheckSummary) => void
+  onRedoMistake?: (mistakeId: number, subject?: string) => void
   userId?: string | number | null
   initialVocabOpen?: boolean
+  initialRestoreLatestCheck?: boolean
   pendingCropRequest?: TranslateCropRequest | null
   onClose?: () => void
 }
@@ -112,8 +150,12 @@ export default function DeskWebTranslatePanel({
   onRotate90,
   onAutoRotate,
   onOpenErrorBook,
+  onMistakeSaved,
+  onCheckCompleted,
+  onRedoMistake,
   userId = null,
   initialVocabOpen = false,
+  initialRestoreLatestCheck = false,
   pendingCropRequest = null,
   onClose,
 }: Props) {
@@ -138,6 +180,13 @@ export default function DeskWebTranslatePanel({
   const [showTextInput, setShowTextInput] = useState(false)
   const [showMoreTools, setShowMoreTools] = useState(false)
   const [checkFilter, setCheckFilter] = useState<'wrong' | 'all'>('all')
+  const [focusedItemIdx, setFocusedItemIdx] = useState<number | null>(null)
+  const itemCardRefs = useRef<Record<number, HTMLDivElement | null>>({})
+  const focusScrollTimerRef = useRef<number | null>(null)
+  const onCheckCompletedRef = useRef(onCheckCompleted)
+  onCheckCompletedRef.current = onCheckCompleted
+  const onMistakeSavedRef = useRef(onMistakeSaved)
+  onMistakeSavedRef.current = onMistakeSaved
   const [pasteText, setPasteText] = useState('')
   const [askInput, setAskInput] = useState('')
   const [askLoading, setAskLoading] = useState(false)
@@ -257,6 +306,10 @@ export default function DeskWebTranslatePanel({
         window.clearTimeout(loadingStageTimerRef.current)
         loadingStageTimerRef.current = null
       }
+      if (focusScrollTimerRef.current !== null) {
+        window.clearTimeout(focusScrollTimerRef.current)
+        focusScrollTimerRef.current = null
+      }
     }
   }, [refreshVocab])
 
@@ -312,9 +365,23 @@ export default function DeskWebTranslatePanel({
     historySeqRef.current = restored.reduce((mx, it) => Math.max(mx, it.id), 0)
     setHistory(restored)
     setActiveHistoryId(null)
+    setFocusedItemIdx(null)
     activeStandaloneImageRef.current = null
     setError(null)
-  }, [sessionId, historyScopeKey])
+    if (initialRestoreLatestCheck) {
+      const latestCheck = restored.find((it) => it.kind === 'check' && it.checkResult)
+      if (latestCheck && latestCheck.checkResult) {
+        setCheckResult(latestCheck.checkResult)
+        setQaList(latestCheck.qaList || [])
+        setWasCropped(latestCheck.wasCropped)
+        setActiveHistoryId(latestCheck.id)
+        const wCnt = latestCheck.checkResult.items.filter(
+          (it) => it.verdict === 'incorrect' || it.verdict === 'partial'
+        ).length
+        setCheckFilter(wCnt > 0 ? 'wrong' : 'all')
+      }
+    }
+  }, [sessionId, historyScopeKey, initialRestoreLatestCheck])
 
   const pushHistory = useCallback(
     (entry: Omit<PanelHistoryItem, 'id' | 'timeStr'>) => {
@@ -526,6 +593,8 @@ export default function DeskWebTranslatePanel({
             (it) => it.verdict === 'incorrect' || it.verdict === 'partial'
           ).length
           setCheckFilter(wrongCnt > 0 ? 'wrong' : 'all')
+          setFocusedItemIdx(null)
+          onCheckCompletedRef.current?.(buildDeskCheckSummary(res.check))
           const standaloneImg = !sessionId && blob ? blob : null
           activeStandaloneImageRef.current = standaloneImg
           pushHistory({
@@ -828,6 +897,7 @@ export default function DeskWebTranslatePanel({
       })
       if (mountedRef.current && saveGen === reqGenRef.current && res?.ok) {
         setSavedMistakes((prev) => ({ ...prev, [idx]: res.mistake_id }))
+        onMistakeSavedRef.current?.(res.mistake_id)
       }
     } catch (e: any) {
       if (mountedRef.current && saveGen === reqGenRef.current) {
@@ -1753,13 +1823,64 @@ export default function DeskWebTranslatePanel({
               </div>
             )}
 
+            {/* 题号红绿灯速览条：0.5 秒纵览全卷对错，点击精准跳到对应题卡 */}
+            {checkResult.items.length >= 2 && (
+              <div className="flex flex-wrap items-center gap-1.5" aria-label="题号准确率速览">
+                {checkResult.items.map((it, origIdx) => {
+                  const isWrong = it.verdict === 'incorrect'
+                  const isPartial = it.verdict === 'partial'
+                  const isCorrect = it.verdict === 'correct'
+                  const isFocused = focusedItemIdx === origIdx
+                  const pillCls = isWrong
+                    ? 'border-rose-400/55 bg-rose-950/65 text-rose-100 hover:bg-rose-950/90'
+                    : isPartial
+                      ? 'border-amber-400/55 bg-amber-950/60 text-amber-100 hover:bg-amber-950/85'
+                      : isCorrect
+                        ? 'border-emerald-400/35 bg-emerald-950/45 text-emerald-200 hover:bg-emerald-950/75'
+                        : 'border-sky-400/35 bg-sky-950/45 text-sky-200'
+                  const icon = isWrong ? '❌' : isPartial ? '⚠️' : isCorrect ? '✅' : '💡'
+                  return (
+                    <button
+                      key={`map-${it.question_ref}-${origIdx}`}
+                      type="button"
+                      onClick={() => {
+                        if (onlyWrongActive && !isWrong && !isPartial) {
+                          setCheckFilter('all')
+                        }
+                        setFocusedItemIdx(origIdx)
+                        if (focusScrollTimerRef.current !== null) {
+                          window.clearTimeout(focusScrollTimerRef.current)
+                        }
+                        focusScrollTimerRef.current = window.setTimeout(() => {
+                          focusScrollTimerRef.current = null
+                          if (!mountedRef.current) return
+                          itemCardRefs.current[origIdx]?.scrollIntoView?.({
+                            behavior: 'smooth',
+                            block: 'nearest',
+                          })
+                        }, 30)
+                      }}
+                      className={`rounded-lg border px-2 py-0.5 text-[11px] font-medium transition ${pillCls} ${
+                        isFocused ? 'ring-2 ring-white/75' : ''
+                      }`}
+                    >
+                      {it.question_ref} {icon}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex flex-wrap items-center gap-1.5">
                 {wrongCnt > 0 && (
                   <>
                     <button
                       type="button"
-                      onClick={() => setCheckFilter('wrong')}
+                      onClick={() => {
+                        setCheckFilter('wrong')
+                        setFocusedItemIdx(null)
+                      }}
                       className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
                         onlyWrongActive
                           ? 'border-rose-300/70 bg-rose-950/70 text-rose-100'
@@ -1770,7 +1891,10 @@ export default function DeskWebTranslatePanel({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setCheckFilter('all')}
+                      onClick={() => {
+                        setCheckFilter('all')
+                        setFocusedItemIdx(null)
+                      }}
                       className={`rounded-lg border px-2.5 py-1 text-[11px] transition ${
                         !onlyWrongActive
                           ? 'border-emerald-300/60 bg-[#174638] font-medium text-[#e6faef]'
@@ -1878,10 +2002,16 @@ export default function DeskWebTranslatePanel({
                   ? 'border-[#443822] border-l-4 border-l-amber-400 bg-[#1c1d18]'
                   : 'border-[#224c41] bg-[#0e2620]'
             const expOpen = Boolean(revealedExp[idx])
+            const isCardFocused = focusedItemIdx === idx
             return (
               <div
                 key={`${item.question_ref}-${idx}`}
-                className={`rounded-xl border p-3.5 space-y-2 text-xs ${cardAccent}`}
+                ref={(el) => {
+                  itemCardRefs.current[idx] = el
+                }}
+                className={`rounded-xl border p-3.5 space-y-2 text-xs transition ${cardAccent} ${
+                  isCardFocused ? 'ring-2 ring-emerald-300/80' : ''
+                }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
@@ -1954,13 +2084,24 @@ export default function DeskWebTranslatePanel({
                   </button>
                   {(item.verdict === 'incorrect' || item.verdict === 'partial') && (
                     savedMistakes[idx] && onOpenErrorBook ? (
-                      <button
-                        type="button"
-                        onClick={onOpenErrorBook}
-                        className="rounded-lg border border-emerald-400/50 bg-emerald-950/60 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-900/60"
-                      >
-                        ✓ 已收错题本 #{savedMistakes[idx]} · 查看
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={onOpenErrorBook}
+                          className="rounded-lg border border-emerald-400/50 bg-emerald-950/60 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-900/60"
+                        >
+                          ✓ 已收错题本 #{savedMistakes[idx]} · 查看
+                        </button>
+                        {onRedoMistake && (
+                          <button
+                            type="button"
+                            onClick={() => onRedoMistake(savedMistakes[idx], checkResult.subject)}
+                            className="rounded-lg border border-[#daf1ce]/60 bg-[#1a493c] px-2.5 py-1 text-[11px] font-semibold text-[#e8faef] hover:bg-[#225b4b]"
+                          >
+                            🔁 立即重做
+                          </button>
+                        )}
+                      </>
                     ) : (
                       <button
                         type="button"

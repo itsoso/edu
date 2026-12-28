@@ -215,3 +215,23 @@ def test_evening_plan_subject_preservation_and_pdf_limit_10(v31_client):
     meta = stu.get("/api/desk/printable-worksheet/meta?days=14&limit=10").get_json()
     assert meta["count"] == 10
     assert meta["pages"] == 5
+
+
+def test_build64_physics_mistake_redo_maps_to_science_persona(v31_client):
+    stu = v31_client
+    with db_mod.db() as conn:
+        uid = int(conn.execute("SELECT id FROM users WHERE username='v31_stu'").fetchone()["id"])
+        cur = conn.execute(
+            """INSERT INTO mistakes
+               (owner_user_id, subject, question_text, reason, knowledge_point, mastered)
+               VALUES (?, '物理', '求动滑轮机械效率。', '漏算额外功', '机械效率', 0)""",
+            (uid,),
+        )
+        mid = int(cur.lastrowid)
+    sess = stu.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    r_redo = stu.post(
+        f"/api/desk/sessions/{sess['session_id']}/start-from-mistake",
+        json={"mistake_id": mid, "scaffold_mode": "fading_1"},
+    )
+    assert r_redo.status_code == 200
+    assert r_redo.get_json()["problem"]["subject"] == "科学"

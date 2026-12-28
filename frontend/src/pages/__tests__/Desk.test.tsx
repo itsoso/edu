@@ -2,10 +2,12 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { MemoryRouter, useLocation } from 'react-router-dom'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import Desk from '../Desk'
+import ErrorBook from '../ErrorBook'
 import Feynman from '../Feynman'
 import CuratorBlock from '../../components/CuratorBlock'
 import DeskWebLiveView from '../../components/DeskWebLiveView'
 import DeskWebTranslatePanel from '../../components/DeskWebTranslatePanel'
+import { ToastProvider } from '../../components/Toast'
 import TutorCard from '../../components/TutorCard'
 import DeskCamera from '../DeskCamera'
 import { api } from '../../api'
@@ -3011,5 +3013,207 @@ describe('Desk (下一笔 iPad 副屏)', () => {
     const goErrorBookBtn = await screen.findByRole('button', { name: '📓 去错题本集中攻克 →' })
     fireEvent.click(goErrorBookBtn)
     expect(onOpenErrorBook).toHaveBeenCalledTimes(1)
+  })
+
+  it('Build 64: 题号红绿灯速览条、控制台最近正确率战报、错题就地速学标掌握与错题本深链定位', async () => {
+    window.localStorage.clear()
+    vi.spyOn(api, 'listDeskVocab').mockResolvedValue({
+      due_count: 1,
+      active_count: 1,
+      mastered_count: 0,
+      items: [],
+    })
+    vi.spyOn(api, 'checkDeskWork').mockResolvedValue({
+      ok: true,
+      status: 'ok',
+      latency_ms: 520,
+      check: {
+        legible: true,
+        subject: '物理',
+        overall_summary: '3 题中 1 对 1 错 1 偏。',
+        items: [
+          {
+            question_ref: '第 1 题',
+            question_summary: '基础概念',
+            detected_answer: 'A',
+            verdict: 'correct',
+            feedback: '第1题全对反馈。',
+            hint: '',
+            correct_explanation: '第1题解析。',
+          },
+          {
+            question_ref: '第 2 题',
+            question_summary: '机械效率',
+            detected_answer: 'B',
+            verdict: 'incorrect',
+            feedback: '第2题漏额外功。',
+            hint: '先算总功。',
+            correct_explanation: '选 C。',
+          },
+          {
+            question_ref: '第 3 题',
+            question_summary: '滑轮受力',
+            detected_answer: 'D',
+            verdict: 'partial',
+            feedback: '第3题漏摩擦力。',
+            hint: '画受力图。',
+            correct_explanation: '补阻力项。',
+          },
+        ],
+      },
+    })
+    vi.spyOn(api, 'saveDeskCheckMistake').mockResolvedValue({
+      ok: true,
+      mistake_id: 964,
+      has_image: true,
+    })
+
+    const onCheckCompleted = vi.fn()
+    const onMistakeSaved = vi.fn()
+    const onRedoMistake = vi.fn()
+    const { unmount } = render(
+      <DeskWebTranslatePanel
+        sessionId="desk_b64"
+        cameraConnected
+        paused={false}
+        onOpenErrorBook={vi.fn()}
+        onCheckCompleted={onCheckCompleted}
+        onMistakeSaved={onMistakeSaved}
+        onRedoMistake={onRedoMistake}
+      />
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '✅ 校验我的作答' }))
+    expect(await screen.findByText('准确率 33%')).toBeInTheDocument()
+    expect(onCheckCompleted).toHaveBeenCalledWith(
+      expect.objectContaining({
+        subject: '物理',
+        accuracyPct: 33,
+        total: 3,
+        correct: 1,
+        incorrect: 1,
+        partial: 1,
+        wrongRefs: ['第 2 题', '第 3 题'],
+      })
+    )
+
+    // 1. 题号红绿灯速览条：点击绿胶囊自动切回全部并显示第1题反馈
+    expect(screen.getByRole('button', { name: '第 1 题 ✅' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '第 2 题 ❌' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '第 3 题 ⚠️' })).toBeInTheDocument()
+    expect(screen.queryByText('第1题全对反馈。')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '第 1 题 ✅' }))
+    expect(screen.getByText('第1题全对反馈。')).toBeInTheDocument()
+
+    // 2. 单题收进错题本 -> 触发 onMistakeSaved 并暴露「🔁 立即重做」按钮
+    fireEvent.click(screen.getAllByRole('button', { name: '📌 收进错题本' })[0])
+    const redoNowBtn = await screen.findByRole('button', { name: '🔁 立即重做' })
+    expect(onMistakeSaved).toHaveBeenCalledWith(964)
+    fireEvent.click(redoNowBtn)
+    expect(onRedoMistake).toHaveBeenCalledWith(964, '物理')
+    unmount()
+
+    // 3. 控制台：最近批改准确率脉冲条 + 待攻克错题就地展开与一键标已掌握
+    window.localStorage.setItem(
+      'edu.desk.lastCheck.v1:u1',
+      JSON.stringify({
+        subject: '物理',
+        accuracyPct: 50,
+        total: 2,
+        correct: 1,
+        incorrect: 1,
+        partial: 0,
+        wrongRefs: ['第 18 题'],
+        ts: Date.now(),
+      })
+    )
+    vi.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen4-max',
+      solver_configured: true,
+      solver_model: 'qwen4-max',
+      hint_model: 'qwen4-max',
+      solver_protocol: 'openai',
+    })
+    vi.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    vi.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+    })
+    vi.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: null })
+    vi.spyOn(api, 'getDeskEveningPlan').mockResolvedValue({
+      study_date: '2026-12-29',
+      plan: { study_date: '2026-12-29', target_finish_time: '22:30', items: [] },
+      pacing: null as any,
+    })
+    const sampleMistakes = [
+      {
+        id: 901,
+        subject: '物理',
+        exam_name: '期中卷',
+        question_text: '第 18 题机械效率计算',
+        wrong_answer: 'B',
+        correct_answer: 'C (75%)',
+        reason: '漏算额外功',
+        knowledge_point: '机械效率',
+        mastered: 0,
+        created_at: '2026-12-29',
+      },
+      {
+        id: 902,
+        subject: '英语',
+        exam_name: 'Unit 5',
+        question_text: 'Where is Tom?',
+        wrong_answer: 'has been',
+        correct_answer: 'has gone',
+        reason: '时态混淆',
+        knowledge_point: '现在完成时',
+        mastered: 0,
+        created_at: '2026-12-29',
+      },
+    ]
+    const listMistakesSpy = vi
+      .spyOn(api, 'listMistakesPaged')
+      .mockResolvedValueOnce({ total: 2, items: sampleMistakes } as any)
+      .mockResolvedValue({ total: 1, items: [sampleMistakes[1]] } as any)
+    const updateMistakeSpy = vi.spyOn(api, 'updateMistake').mockResolvedValue({ ok: true } as any)
+
+    const deskView = render(
+      <MemoryRouter>
+        <Desk />
+      </MemoryRouter>
+    )
+    expect(await screen.findByText('📊 最近核对 · 物理')).toBeInTheDocument()
+    expect(screen.getByText('准确率 50%')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '🔥 直达本次错题 →' })).toBeInTheDocument()
+    expect(await screen.findByText('❌ 待攻克错题 (2)')).toBeInTheDocument()
+
+    // 轻点错题卡片就地展开错因与一键标已掌握
+    fireEvent.click(screen.getByText('第 18 题机械效率计算'))
+    expect(screen.getByText('漏算额外功')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '🔁 上灯杆重做' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '✅ 标已掌握' }))
+    await waitFor(() => {
+      expect(updateMistakeSpy).toHaveBeenCalledWith(901, { mastered: 1 })
+      expect(screen.getByText('❌ 待攻克错题 (1)')).toBeInTheDocument()
+    })
+    deskView.unmount()
+
+    // 4. ErrorBook 深链 ?status=0&focus=902：默认过滤未掌握并高亮目标错题
+    vi.spyOn(api, 'mistakeStats').mockResolvedValue({ by_reason: [], by_subject: [] })
+    vi.spyOn(api, 'listPracticeSets').mockResolvedValue([])
+    render(
+      <ToastProvider>
+        <MemoryRouter initialEntries={['/mistakes?status=0&focus=902']}>
+          <ErrorBook />
+        </MemoryRouter>
+      </ToastProvider>
+    )
+    expect(await screen.findByText('🎯 控制台定位')).toBeInTheDocument()
+    expect(listMistakesSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mastered: 0 })
+    )
   })
 })

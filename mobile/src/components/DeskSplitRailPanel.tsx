@@ -21,7 +21,10 @@ import {
 } from '../lib/deskDeviceRole'
 import { isValidBbox } from '../lib/deskPacing'
 import DeskLiveCameraView from './DeskLiveCameraView'
-import { MobileTranslateCropRequest } from './DeskTranslatePanel'
+import {
+  DeskLastCheckSummary,
+  MobileTranslateCropRequest,
+} from './DeskTranslatePanel'
 import MathText from './MathText'
 
 export type RailTabKey = 'clean' | 'draft' | 'preview' | 'extract'
@@ -64,6 +67,9 @@ type Props = {
     triggerPreview?: boolean
   ) => void
   onOpenErrorBook?: () => void
+  onMistakeSaved?: (mistakeId: number) => void
+  onCheckCompleted?: (summary: DeskLastCheckSummary) => void
+  onRedoMistake?: (mistakeId: number, subject?: string) => void
   userId?: string | number | null
   externalPanelRequest?: MobileTranslateCropRequest | null
 }
@@ -100,6 +106,9 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
   onCaptureCleanCropped,
   onUpdateCameraSettings,
   onOpenErrorBook,
+  onMistakeSaved,
+  onCheckCompleted,
+  onRedoMistake,
   userId = null,
   externalPanelRequest = null,
 }: Props) {
@@ -482,6 +491,9 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
             onRequestHdPreview={onCapturePreview}
             onOpenLightbox={onOpenLightbox}
             onOpenErrorBook={onOpenErrorBook}
+            onMistakeSaved={onMistakeSaved}
+            onCheckCompleted={onCheckCompleted}
+            onRedoMistake={onRedoMistake}
             userId={userId}
             externalPanelRequest={externalPanelRequest}
           />

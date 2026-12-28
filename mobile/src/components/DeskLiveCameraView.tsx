@@ -29,7 +29,10 @@ import {
   DeskWebRtcViewerHandle,
   toMobileLanMjpegUrl,
 } from './DeskWebRtcBridge'
-import DeskTranslatePanel, { MobileTranslateCropRequest } from './DeskTranslatePanel'
+import DeskTranslatePanel, {
+  DeskLastCheckSummary,
+  MobileTranslateCropRequest,
+} from './DeskTranslatePanel'
 
 type Props = {
   sessionId: string
@@ -53,6 +56,9 @@ type Props = {
   onRequestHdPreview?: () => Promise<void> | void
   onOpenLightbox?: (source: ImageSourcePropType, title: string, subtitle?: string) => void
   onOpenErrorBook?: () => void
+  onMistakeSaved?: (mistakeId: number) => void
+  onCheckCompleted?: (summary: DeskLastCheckSummary) => void
+  onRedoMistake?: (mistakeId: number, subject?: string) => void
   userId?: string | number | null
   externalPanelRequest?: MobileTranslateCropRequest | null
 }
@@ -104,6 +110,9 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   onRequestHdPreview,
   onOpenLightbox,
   onOpenErrorBook,
+  onMistakeSaved,
+  onCheckCompleted,
+  onRedoMistake,
   userId = null,
   externalPanelRequest = null,
 }: Props) {
@@ -1108,6 +1117,9 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
           onRotate90={() => stepRotation(90)}
           onAutoRotate={() => void handleAutoRotate()}
           onOpenErrorBook={onOpenErrorBook}
+          onMistakeSaved={onMistakeSaved}
+          onCheckCompleted={onCheckCompleted}
+          onRedoMistake={onRedoMistake}
           userId={userId}
           pendingCropRequest={translateCropReq}
           onClose={() => {

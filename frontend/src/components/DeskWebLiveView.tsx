@@ -6,7 +6,10 @@ import {
   isWebRtcSupported,
   toLanMjpegUrl,
 } from '../lib/deskWebRtc'
-import DeskWebTranslatePanel, { TranslateCropRequest } from './DeskWebTranslatePanel'
+import DeskWebTranslatePanel, {
+  DeskLastCheckSummary,
+  TranslateCropRequest,
+} from './DeskWebTranslatePanel'
 
 export type WebCropBox = { x1: number; y1: number; x2: number; y2: number }
 
@@ -63,6 +66,9 @@ type Props = {
   onCaptureDraft?: () => void
   onRequestHdPreview?: () => Promise<void> | void
   onOpenErrorBook?: () => void
+  onMistakeSaved?: (mistakeId: number) => void
+  onCheckCompleted?: (summary: DeskLastCheckSummary) => void
+  onRedoMistake?: (mistakeId: number, subject?: string) => void
   userId?: string | number | null
 }
 
@@ -88,6 +94,9 @@ export default function DeskWebLiveView({
   onCaptureDraft,
   onRequestHdPreview,
   onOpenErrorBook,
+  onMistakeSaved,
+  onCheckCompleted,
+  onRedoMistake,
   userId = null,
 }: Props) {
   const liveViewOn = Boolean(cameraSettings?.live_view)
@@ -1153,6 +1162,9 @@ export default function DeskWebLiveView({
           onRotate90={() => stepRotation(90)}
           onAutoRotate={() => void handleAutoRotate()}
           onOpenErrorBook={onOpenErrorBook}
+          onMistakeSaved={onMistakeSaved}
+          onCheckCompleted={onCheckCompleted}
+          onRedoMistake={onRedoMistake}
           userId={userId}
           pendingCropRequest={translateCropReq}
           onClose={() => {

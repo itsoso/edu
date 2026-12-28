@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { api, Mistake, PracticeSet } from '../api'
 import { useAuth } from '../auth'
 import { useToast } from '../components/Toast'
@@ -41,7 +41,10 @@ export default function ErrorBook() {
   const { user } = useAuth()
   const isStudent = user?.role === 'student'
   const nav = useNavigate()
+  const [searchParams] = useSearchParams()
   const toast = useToast()
+  const initStatus = searchParams.get('status')
+  const focusMistakeId = Number.parseInt(searchParams.get('focus') || '', 10) || null
   const [mistakes, setMistakes] = useState<Mistake[]>([])
   const [total, setTotal] = useState(0)
   const [loadingMore, setLoadingMore] = useState(false)
@@ -49,7 +52,11 @@ export default function ErrorBook() {
   const [err, setErr] = useState('')
   const [stats, setStats] = useState<{ by_reason: any[]; by_subject: any[] }>({ by_reason: [], by_subject: [] })
   const [filterSubject, setFilterSubject] = useState<string>('')
-  const [filterStatus, setFilterStatus] = useState<'' | '0' | '1'>('')
+  const [filterStatus, setFilterStatus] = useState<'' | '0' | '1'>(
+    initStatus === '0' || initStatus === '1' ? initStatus : ''
+  )
+  const focusCardRefs = useRef<Record<number, HTMLDivElement | null>>({})
+  const scrolledFocusRef = useRef<number | null>(null)
   const [showAdd, setShowAdd] = useState(false)
   const [form, setForm] = useState<Form>({ ...empty })
   const [generatingId, setGeneratingId] = useState<number | null>(null)
@@ -108,8 +115,24 @@ export default function ErrorBook() {
   }
 
   useEffect(() => {
+    const st = searchParams.get('status')
+    if (st === '0' || st === '1') {
+      setFilterStatus(st)
+    }
+  }, [searchParams])
+
+  useEffect(() => {
     reload()
   }, [filterSubject, filterStatus])
+
+  useEffect(() => {
+    if (!focusMistakeId || scrolledFocusRef.current === focusMistakeId) return
+    const el = focusCardRefs.current[focusMistakeId]
+    if (el) {
+      scrolledFocusRef.current = focusMistakeId
+      el.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+    }
+  }, [focusMistakeId, mistakes])
 
   const totalReason = stats.by_reason.reduce((s, r) => s + r.n, 0)
 
@@ -425,11 +448,20 @@ export default function ErrorBook() {
             ctaTo="/scan"
           />
         ) : (
-          mistakes.map((m) => (
+          mistakes.map((m) => {
+            const isFocused = focusMistakeId === m.id
+            return (
             <div
               key={m.id}
-              className={`bg-white border rounded-lg p-4 ${
-                m.mastered ? 'border-green-200 bg-green-50' : 'border-slate-200'
+              ref={(el) => {
+                focusCardRefs.current[m.id] = el
+              }}
+              className={`bg-white border rounded-lg p-4 transition ${
+                isFocused
+                  ? 'border-rose-400 ring-2 ring-rose-300/80 bg-rose-50/40'
+                  : m.mastered
+                    ? 'border-green-200 bg-green-50'
+                    : 'border-slate-200'
               }`}
             >
               <div className="flex items-start justify-between gap-3">
@@ -443,6 +475,11 @@ export default function ErrorBook() {
                 </label>
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2 mb-2 flex-wrap">
+                    {isFocused && (
+                      <span className="text-xs px-2 py-0.5 bg-rose-600 text-white font-semibold rounded">
+                        🎯 控制台定位
+                      </span>
+                    )}
                     <span className="text-xs px-1.5 py-0.5 bg-brand-100 text-brand-700 rounded">
                       {m.subject}
                     </span>
@@ -540,7 +577,8 @@ export default function ErrorBook() {
                 </div>
               </div>
             </div>
-          ))
+            )
+          })
         )}
         {mistakes.length < total && (
           <button
