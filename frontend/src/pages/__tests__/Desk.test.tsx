@@ -1916,4 +1916,74 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       expect(screen.getByTestId('loc-probe').textContent).toBe('/practice?set=33')
     })
   })
+
+  it('Build 53: TutorCard 放行站内相对路径跳转并拒绝协议相对外链，CuratorBlock 严格按结构化 subject 判定', async () => {
+    function LocationProbe() {
+      const loc = useLocation()
+      return <div data-testid="loc-probe-53">{`${loc.pathname}${loc.search}`}</div>
+    }
+
+    vi.spyOn(api, 'acceptSuggestion').mockResolvedValueOnce({
+      ok: true,
+      action: { type: 'navigate', navigate_to: '/desk?redo_mistake=45' },
+      result: {},
+    } as any)
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/']}>
+        <LocationProbe />
+        <TutorCard
+          suggestion={{
+            id: 530,
+            suggestion_id: 's_530',
+            kind: 'knowledge_refresh',
+            wording: '回看一道科学错题？',
+            rationale: 'knowledge_refresh',
+            evidence_refs: { subject: '科学' },
+            accept_action: { type: 'navigate', navigate_to: '/desk?redo_mistake=45' },
+            profile_version: 12,
+            created_at: '2026-12-28T05:00:00Z',
+          }}
+          onResolved={vi.fn()}
+        />
+      </MemoryRouter>
+    )
+
+    fireEvent.click(screen.getByText('好, 我试试'))
+    await waitFor(() => {
+      expect(screen.getByTestId('loc-probe-53').textContent).toBe('/desk?redo_mistake=45')
+    })
+    unmount()
+
+    // CuratorBlock: 即使标题含「数学」但 subject 缺失或为英语，也不展示「上灯杆重做」（fail-closed）
+    vi.spyOn(api, 'getCuratedToday').mockResolvedValueOnce({
+      date: '2026-12-28',
+      items: [
+        {
+          id: 531,
+          kind: 'review_mistake',
+          source_table: 'mistakes',
+          source_id: 91,
+          subject: '英语',
+          title: '复习英语 · 数学相关阅读词汇',
+          description: '阅读理解',
+          rationale: '巩固词汇',
+          estimated_minutes: 5,
+          priority: 1,
+          status: 'pending',
+          completed_at: null,
+          created_at: '2026-12-28T05:00:00Z',
+        },
+      ],
+    })
+
+    render(
+      <MemoryRouter>
+        <CuratorBlock />
+      </MemoryRouter>
+    )
+
+    expect(await screen.findByText('🎓 讲给 AI')).toBeInTheDocument()
+    expect(screen.queryByText('🖋️ 上灯杆重做')).not.toBeInTheDocument()
+  })
 })

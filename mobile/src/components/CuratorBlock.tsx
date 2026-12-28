@@ -122,9 +122,7 @@ export default function CuratorBlock({ onNavigate }: Props) {
 
   function isDeskMistake(item: CuratedItem): boolean {
     if (item.source_table !== 'mistakes' || !item.source_id) return false
-    if (item.subject === '数学' || item.subject === '科学') return true
-    if (!item.subject && (item.title.includes('数学') || item.title.includes('科学'))) return true
-    return false
+    return item.subject === '数学' || item.subject === '科学'
   }
 
   function handleRedoOnDesk(item: CuratedItem) {

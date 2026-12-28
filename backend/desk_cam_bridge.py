@@ -789,7 +789,7 @@ class DeskCameraBridgeClient:
         if not self.session_id or not self.camera_token:
             return False
         status, _data = self._json_post(
-            f"/api/desk/sessions/{self.session_id}/observe",
+            f"/api/desk/sessions/{self.session_id}/observe?slim=1",
             {"event": event},
         )
         return status == 200

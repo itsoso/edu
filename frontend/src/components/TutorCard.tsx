@@ -29,6 +29,10 @@ function formatEvidenceLines(ev: any): string[] {
 }
 
 function webPathForTarget(target?: string): string | null {
+  if (!target) return null
+  if (target.startsWith('/') && !target.startsWith('//')) {
+    return target
+  }
   switch (target) {
     case 'Mistakes':
       return '/mistakes'

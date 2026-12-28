@@ -490,13 +490,26 @@ function NextActionCard({
             <p className="mt-1 text-xs leading-5 text-slate-500">{action.reason.evidence}</p>
           )}
         </div>
-        <Link
-          to={action.cta_path}
-          onClick={onClick}
-          className="inline-flex shrink-0 items-center justify-center rounded-full bg-brand-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-brand-700"
-        >
-          {action.cta_label} →
-        </Link>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {action.kind === 'mistake' &&
+            action.source_mistake_id &&
+            (action.subject === '数学' || action.subject === '科学') && (
+              <Link
+                to={`/desk?redo_mistake=${action.source_mistake_id}&redo_mode=fading_1`}
+                onClick={onClick}
+                className="inline-flex shrink-0 items-center justify-center rounded-full bg-emerald-700 px-4 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-emerald-800"
+              >
+                🖋️ 上灯杆重做
+              </Link>
+            )}
+          <Link
+            to={action.cta_path}
+            onClick={onClick}
+            className="inline-flex shrink-0 items-center justify-center rounded-full bg-brand-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-brand-700"
+          >
+            {action.cta_label} →
+          </Link>
+        </div>
       </div>
     </div>
   )

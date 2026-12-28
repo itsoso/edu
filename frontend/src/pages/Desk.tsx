@@ -245,10 +245,12 @@ export default function Desk() {
         if (
           Number.isFinite(redoMistakeId) &&
           redoMistakeId > 0 &&
-          consumedRedoQueryRef.current !== redoQueryKey
+          consumedRedoQueryRef.current !== redoQueryKey &&
+          !startingProblemRef.current
         ) {
           consumedRedoQueryRef.current = redoQueryKey
-          setSearchParams({}, { replace: true })
+          startingProblemRef.current = true
+          setStartingProblem(true)
           try {
             let targetSess = resolvedSession
             if (!targetSess || targetSess.ended) {
@@ -266,6 +268,8 @@ export default function Desk() {
             })
             if (active) {
               setSession(redoSt)
+              resetProblemScopedUi()
+              setSearchParams({}, { replace: true })
               setStatusNotice(
                 redoModeParam === 'solo_0'
                   ? '🏆 已从错题本载入零提示挑战（写完自动标掌握）'
@@ -274,7 +278,11 @@ export default function Desk() {
               window.setTimeout(() => setStatusNotice(null), 3600)
             }
           } catch (redoErr: any) {
+            consumedRedoQueryRef.current = null
             if (active) setError(redoErr?.message || '自动载入错题重做失败，请稍后重试')
+          } finally {
+            startingProblemRef.current = false
+            if (active) setStartingProblem(false)
           }
         }
       } catch (e: any) {
@@ -1183,15 +1191,31 @@ export default function Desk() {
     setCropCleanBusy(true)
     setError(null)
     try {
-      await api.cropDeskCleanFrame(session.session_id, { x1, y1, x2, y2 })
-      const st = await api.getDeskSession(session.session_id).catch(() => null)
-      if (st) {
-        setSession(st)
-      }
+      const cropRes = await api.cropDeskCleanFrame(session.session_id, { x1, y1, x2, y2 })
+      // 先立即用裁剪响应中的新 clean_revision / blueprint_status 更新本地预览，防止后续刷新抖动时仍显示旧整页图
+      setSession((prev) =>
+        prev && prev.problem && prev.problem.problem_id === cropRes.problem_id
+          ? {
+              ...prev,
+              problem: {
+                ...prev.problem,
+                clean_revision: cropRes.clean_revision,
+                blueprint_status: 'extracting',
+              },
+            }
+          : prev
+      )
       setActiveHint(null)
       setCleanCropCenter(null)
-      setStatusNotice('✂️ 已按框选裁出单题，正在重新识题与后台预解…')
-      window.setTimeout(() => setStatusNotice(null), 3200)
+      try {
+        const st = await api.getDeskSession(session.session_id)
+        setSession(st)
+        setStatusNotice('✂️ 已按框选裁出单题，正在重新识题与后台预解…')
+        window.setTimeout(() => setStatusNotice(null), 3200)
+      } catch {
+        setStatusNotice('✂️ 已按框选裁出单题，状态将在几秒内自动同步…')
+        window.setTimeout(() => setStatusNotice(null), 3600)
+      }
     } catch (e: any) {
       setError(e?.message || '框选裁题失败，请稍后重试')
     } finally {
@@ -2425,7 +2449,7 @@ export default function Desk() {
                         <img
                           src={`/api/desk/sessions/${session?.session_id}/clean-frame?rev=${problem.clean_revision ?? problem.draft_revision}&thumb=1`}
                           alt="已定格原题预览"
-                          className="block max-h-60 w-auto max-w-full select-none object-contain"
+                          className="block max-h-60 h-auto w-auto max-w-full select-none"
                         />
                         {cropBox && (
                           <div
