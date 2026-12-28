@@ -4,6 +4,7 @@ import type { DeskRegion } from '../lib/api'
 
 type Props = {
   hasCleanFrame: boolean
+  hasTextExtract?: boolean
   blueprintStatus: 'idle' | 'extracting' | 'solving' | 'ready' | 'failed'
   legible: boolean
   draftFrameCount: number
@@ -109,6 +110,7 @@ function StepNode({
  */
 const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
   hasCleanFrame,
+  hasTextExtract = false,
   blueprintStatus,
   legible,
   draftFrameCount,
@@ -135,8 +137,14 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
   retryPresolveBusy = false,
   remoteBusy = false,
 }: Props) {
-  const s1Tone: StepTone = hasCleanFrame ? 'done' : 'idle'
-  const s1Text = hasCleanFrame ? '✓ 已定格' : cameraConnected ? '待远程拍摄' : '可单机补拍'
+  const s1Tone: StepTone = hasCleanFrame || hasTextExtract ? 'done' : 'idle'
+  const s1Text = hasCleanFrame
+    ? '✓ 已定格'
+    : hasTextExtract
+      ? '✓ 题干已载入'
+      : cameraConnected
+        ? '待远程拍摄'
+        : '可单机补拍'
 
   let s2Tone: StepTone = 'idle'
   let s2Text = '等待原题'
@@ -162,6 +170,9 @@ const DeskLiveStatusStrip = React.memo(function DeskLiveStatusStrip({
   } else if (blueprintStatus === 'ready') {
     s2Tone = 'done'
     s2Text = '● 蓝图就绪'
+  } else if (hasTextExtract) {
+    s2Tone = 'done'
+    s2Text = '✓ 题干就绪'
   }
 
   let s3Tone: StepTone = 'idle'

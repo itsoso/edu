@@ -289,3 +289,117 @@ def test_feynman_start_session_reuses_recent_empty_session(client, helpers, monk
     assert s3["session_id"] != s1["session_id"]
     assert s3.get("reused") is not True
     assert len(opening_calls) == 2
+
+
+def test_start_from_mistake_web_aliases_and_text_only_blueprint_presolve(client, helpers, monkeypatch):
+    import db as db_mod
+    import routes.desk as desk_routes
+
+    helpers.register_student(client, username="redo_text_kid")
+    with db_mod.db() as conn:
+        uid = conn.execute("SELECT id FROM users WHERE username = 'redo_text_kid'").fetchone()["id"]
+        cur = conn.execute(
+            """INSERT INTO mistakes (owner_user_id, subject, question_text, reason, knowledge_point, mastered)
+               VALUES (?, '科学', '用滑轮组匀速提升 300N 重物，求机械效率', '计算错', '滑轮组机械效率', 0)""",
+            (uid,),
+        )
+        mid = cur.lastrowid
+
+    submitted: list[tuple] = []
+
+    class FakeSolver:
+        def configured(self):
+            return True
+
+        def presolve_blueprint(self, extract):
+            return {"steps": ["确认动滑轮承担物重的绳子段数 n"], "final_answer": "80%"}
+
+    monkeypatch.setattr(desk_routes, "get_desk_solver", lambda: FakeSolver())
+    monkeypatch.setattr(desk_routes, "bg_submit", lambda fn, *a, **k: submitted.append((fn, a, k)))
+
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+
+    # 使用 Web 端字段别名 redo_mode='solo_0' 启动无原图纯文本错题重做
+    r = client.post(
+        f"/api/desk/sessions/{sid}/start-from-mistake",
+        json={"mistake_id": mid, "redo_mode": "solo_0"},
+    )
+    assert r.status_code == 200
+    body = r.get_json()
+    prob = body["problem"]
+    assert prob["redo_mode"] == "solo_0"
+    assert prob["max_hints"] == 0
+    assert prob["subject"] == "科学"
+    assert prob["has_clean_frame"] is False
+    assert prob["blueprint_status"] == "solving"
+    assert "300N" in prob["problem_extract"]["problem_text"]
+    assert len(submitted) == 1
+    assert submitted[0][0] is desk_routes._run_text_blueprint_bg
+
+    # 执行后台纯文本蓝图预解后，blueprint_status 应变为 ready
+    fn, args, kwargs = submitted[0]
+    fn(*args, **kwargs)
+    st_after = client.get(f"/api/desk/sessions/{sid}").get_json()
+    assert st_after["problem"]["blueprint_status"] == "ready"
+
+    # 同时验证仅传 log_id 别名（无 mistake_id）也可正常启动而非 400
+    fin = client.post(f"/api/desk/sessions/{sid}/finish-problem", json={"parked": True, "save_to_mistakes": False})
+    assert fin.status_code == 200
+    log_id = fin.get_json()["log_id"]
+    r_log = client.post(
+        f"/api/desk/sessions/{sid}/start-from-mistake",
+        json={"log_id": log_id, "redo_mode": "fading_1"},
+    )
+    assert r_log.status_code == 200
+    assert r_log.get_json()["problem"]["redo_mode"] == "fading_1"
+
+
+def test_curator_180d_window_cooldown_and_subject_balance(client, helpers, monkeypatch):
+    import datetime as dt
+    import json
+    import agent_curator
+    import db as db_mod
+
+    helpers.register_student(client, username="curator_180d_kid")
+    old_75d = (dt.date.today() - dt.timedelta(days=75)).isoformat() + " 10:00:00"
+    yesterday = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+
+    with db_mod.db() as conn:
+        uid = conn.execute("SELECT id FROM users WHERE username = 'curator_180d_kid'").fetchone()["id"]
+        conn.execute(
+            """INSERT INTO student_profile (owner_user_id, version, profile_json, build_method, is_monthly_snapshot)
+               VALUES (?, 1, ?, 'manual_rebuild', 0)""",
+            (uid, json.dumps({"engagement": {"score_7d": 0.4}, "knowledge": {}})),
+        )
+        m1 = conn.execute(
+            """INSERT INTO mistakes (owner_user_id, subject, question_text, reason, knowledge_point, mastered, created_at)
+               VALUES (?, '数学', '二次函数区间最值问题', '不会做', '二次函数最值；分类讨论', 0, ?)""",
+            (uid, old_75d),
+        ).lastrowid
+        m2 = conn.execute(
+            """INSERT INTO mistakes (owner_user_id, subject, question_text, reason, knowledge_point, mastered, created_at)
+               VALUES (?, '科学', '酸碱盐反应顺序图像', '概念模糊', '反应顺序；图像拐点', 0, ?)""",
+            (uid, old_75d),
+        ).lastrowid
+        # 标记 m1 昨天刚推过，今天应优先把新鲜的 m2 排在前面
+        conn.execute(
+            """INSERT INTO curated_items
+               (owner_user_id, date, kind, source_table, source_id, title, description, rationale, estimated_minutes, priority, profile_version)
+               VALUES (?, ?, 'review_mistake', 'mistakes', ?, '旧推荐', 'desc', 'rat', 5, 1, 1)""",
+            (uid, yesterday, m1),
+        )
+
+    monkeypatch.setattr(agent_curator, "_generate_rationale", lambda item: f"理由:{item['title']}")
+    res = agent_curator.curate_for_user(uid)
+    assert res["generated"] == 2
+
+    with db_mod.db() as conn:
+        today_rows = conn.execute(
+            """SELECT source_id, title FROM curated_items
+               WHERE owner_user_id = ? AND date = ? ORDER BY id ASC""",
+            (uid, dt.date.today().isoformat()),
+        ).fetchall()
+    assert [r["source_id"] for r in today_rows] == [m2, m1]
+    assert "复习科学 · 反应顺序" == today_rows[0]["title"]
+    assert "复习数学 · 二次函数最值" == today_rows[1]["title"]

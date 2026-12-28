@@ -1608,4 +1608,121 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       )
     })
   })
+
+  it('Build 49: 支持 /desk?redo_mistake=99&redo_mode=solo_0 深链直启并常驻展示无原图错题文字题干', async () => {
+    vi.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen4-max',
+      solver_configured: true,
+      solver_model: 'qwen4-max',
+      hint_model: 'qwen4-max',
+      solver_protocol: 'openai',
+    })
+    vi.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: null })
+    vi.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    vi.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+    })
+    vi.spyOn(api, 'getDeskYesterdayReview').mockResolvedValue({
+      total_pending: 0,
+      fire_compressed_count: 0,
+      items: [],
+    })
+    vi.spyOn(api, 'getDeskEveningPlan').mockResolvedValue({
+      study_date: '2026-12-28',
+      plan: null,
+      pacing: {
+        total_count: 0,
+        done_count: 0,
+        parked_count: 0,
+        remaining_count: 0,
+        remaining_est_min: 0,
+        remaining_hard_count: 0,
+        remaining_base_count: 0,
+        target_finish_time: '22:30',
+        projected_finish_time: '22:00',
+        buffer_min: 30,
+        recommended_hard_budget_min: 12,
+        needs_easy_first_sort: false,
+        tone: 'empty',
+        message: '',
+      },
+    })
+    vi.spyOn(api, 'listDeskTrustedCameras').mockResolvedValue([])
+
+    const baseSess = {
+      session_id: 'desk_web_49',
+      experiment_mode: 'B_vision' as const,
+      default_subject: '数学' as const,
+      sleep_guard_enabled: true,
+      sleep_guard_hour: 22,
+      sleep_guard_active: false,
+      pair_code: 'DL49AB',
+      pair_code_expires_in: 600,
+      camera_connected: false,
+      camera_client: '',
+      paused: false,
+      occluded: false,
+      ended: false,
+      problem: null,
+    }
+    const textRedoSess = {
+      ...baseSess,
+      problem: {
+        problem_id: 'p_text_99',
+        label: '重做 · 二次函数最值',
+        subject: '数学' as const,
+        preset: 'standard' as const,
+        early_min: 3,
+        late_min: 6,
+        effective_late_min: 6,
+        elapsed_sec: 0,
+        has_clean_frame: false,
+        draft_frame_count: 0,
+        draft_revision: 0,
+        blueprint_status: 'solving' as const,
+        problem_extract: {
+          topic_tag: '二次函数最值',
+          difficulty_tier: 'standard',
+          problem_text: '当区间为 [m-3, 5] 时，函数最大值与最小值的差为 8，求 m。',
+          given_conditions: [],
+          target_question: '',
+          condition_regions: [],
+          legible: true,
+        },
+        hints_given: [],
+        hints_used: 0,
+        max_hints: 0,
+        redo_mode: 'solo_0' as const,
+        misread_count: 0,
+        pending_invite: null,
+        late_reminded: false,
+      },
+    }
+
+    vi.spyOn(api, 'createDeskSession').mockResolvedValue(baseSess)
+    const startSpy = vi
+      .spyOn(api, 'startDeskProblemFromMistake')
+      .mockResolvedValue(textRedoSess)
+
+    render(
+      <MemoryRouter initialEntries={['/desk?redo_mistake=99&redo_mode=solo_0']}>
+        <Desk />
+      </MemoryRouter>
+    )
+
+    await waitFor(() => {
+      expect(startSpy).toHaveBeenCalledWith('desk_web_49', {
+        mistake_id: 99,
+        redo_mode: 'solo_0',
+        preset: 'standard',
+      })
+      // 无需打开隐藏抽屉，直接在主舞台看到无原图错题文字题干
+      expect(screen.getByText(/本次重做错题/)).toBeInTheDocument()
+      expect(screen.getByText(/函数最大值与最小值的差为 8/)).toBeInTheDocument()
+    })
+  })
 })

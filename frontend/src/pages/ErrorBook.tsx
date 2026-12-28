@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api, Mistake, PracticeSet } from '../api'
+import { useAuth } from '../auth'
 import { useToast } from '../components/Toast'
 import EmptyState from '../components/EmptyState'
 import ReflectionPrompt from '../components/ReflectionPrompt'
@@ -37,6 +38,8 @@ const empty: Form = {
 const PAGE_SIZE = 50
 
 export default function ErrorBook() {
+  const { user } = useAuth()
+  const isStudent = user?.role === 'student'
   const nav = useNavigate()
   const toast = useToast()
   const [mistakes, setMistakes] = useState<Mistake[]>([])
@@ -496,6 +499,14 @@ export default function ErrorBook() {
                   />
                 </div>
                 <div className="flex flex-col gap-1">
+                  {isStudent && (m.subject === '数学' || m.subject === '科学') && (
+                    <Link
+                      to={`/desk?redo_mistake=${m.id}&redo_mode=fading_1`}
+                      className="text-xs px-2 py-1 bg-emerald-700 text-white rounded hover:bg-emerald-800 whitespace-nowrap text-center"
+                    >
+                      🖋️ 上灯杆重做
+                    </Link>
+                  )}
                   <button
                     onClick={() => generatePractice(m.id)}
                     disabled={generatingId === m.id}

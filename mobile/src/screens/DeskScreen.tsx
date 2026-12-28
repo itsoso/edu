@@ -1602,13 +1602,18 @@ export default function DeskScreen({ navigation, route }: any) {
         setClarifyReply('')
         setSubQuestionFocus('')
         setShowParkModal(false)
-        if (st.problem?.has_clean_frame) {
+        const hasImg = Boolean(st.problem?.has_clean_frame)
+        if (hasImg) {
           setRailTab('clean')
         }
         showToastNotice(
           opts.scaffoldMode === 'solo_0'
-            ? '🏆 已载入错题原图，进入零提示独立挑战！写完点「写完了」自动打卡掌握'
-            : '🔁 已载入错题原图（撤脚手架：最多 1 条线索），放心在纸上独立重写第一步',
+            ? hasImg
+              ? '🏆 已载入错题原图，进入零提示独立挑战！写完点「写完了」自动打卡掌握'
+              : '🏆 已载入错题题干，进入零提示独立挑战！盖住旧稿在纸上写完自动打卡掌握'
+            : hasImg
+              ? '🔁 已载入错题原图（撤脚手架：最多 1 条线索），放心在纸上独立重写第一步'
+              : '🔁 已载入错题题干（撤脚手架：最多 1 条线索），直接在纸上独立重写第一步',
           4000
         )
       } catch (e: any) {
@@ -3133,6 +3138,7 @@ export default function DeskScreen({ navigation, route }: any) {
             {/* 实时答题管道态势条 + 关键画面缩略图（竖屏/单栏时常驻显示原题与最新草稿，轻点全屏放大） */}
             <DeskLiveStatusStrip
               hasCleanFrame={problem.has_clean_frame}
+              hasTextExtract={Boolean(problem.problem_extract?.problem_text)}
               blueprintStatus={problem.blueprint_status}
               legible={problem.problem_extract?.legible !== false}
               draftFrameCount={problem.draft_frame_count}
@@ -3159,6 +3165,24 @@ export default function DeskScreen({ navigation, route }: any) {
               retryPresolveBusy={retryPresolveBusy}
               remoteBusy={remoteShutterBusy}
             />
+
+            {/* 无原图旧错题重做时常驻展示文字题干卡片（支持 LaTeX 数学/化学式），无需手动点开抽屉 */}
+            {Boolean(problem.redo_mode) &&
+              !problem.has_clean_frame &&
+              Boolean(problem.problem_extract?.problem_text) &&
+              !session?.paused && (
+                <View style={styles.extractDrawer}>
+                  <View style={styles.calibHeader}>
+                    <Text style={styles.calibOkTitle}>
+                      📄 本次重做错题（盖住旧稿 · 在纸上独立写出步骤）
+                    </Text>
+                  </View>
+                  <MathText
+                    text={problem.problem_extract!.problem_text}
+                    style={{ fontSize: 15, color: '#ecf4ee', lineHeight: 23 }}
+                  />
+                </View>
+              )}
 
             {/* 镜头草稿看不清提示条（防止横拍/反光导致连续多次草稿识别失败却毫无提示） */}
             {problem.draft_legible === false && !session?.paused && (

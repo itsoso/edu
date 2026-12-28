@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import {
   api,
   DeskCameraExposure,
@@ -94,6 +94,8 @@ function fileToBase64(file: File): Promise<string> {
 
 export default function Desk() {
   const { user } = useAuth()
+  const [searchParams, setSearchParams] = useSearchParams()
+  const consumedRedoQueryRef = useRef<string | null>(null)
   const [config, setConfig] = useState<DeskConfig | null>(null)
   const [session, setSession] = useState<DeskSessionState | null>(null)
   const [logs, setLogs] = useState<DeskLogItem[]>([])
@@ -221,8 +223,10 @@ export default function Desk() {
         ])
         if (!active) return
         setConfig(cfg)
-        if (activeRes?.session && !activeRes.session.ended) {
-          setSession(activeRes.session)
+        let resolvedSession: DeskSessionState | null =
+          activeRes?.session && !activeRes.session.ended ? activeRes.session : null
+        if (resolvedSession) {
+          setSession(resolvedSession)
         }
         setLogs(recent)
         setStats(st)
@@ -232,6 +236,47 @@ export default function Desk() {
           setEveningPacing(ep.pacing || null)
         }
         if (Array.isArray(tc)) setTrustedCameras(tc)
+
+        // 支持从错题本一键深链 ?redo_mistake=<id>&redo_mode=fading_1|solo_0 自动上灯杆重做
+        const redoParamRaw = searchParams.get('redo_mistake')
+        const redoMistakeId = redoParamRaw ? Number.parseInt(redoParamRaw, 10) : 0
+        const redoModeParam = searchParams.get('redo_mode') === 'solo_0' ? 'solo_0' : 'fading_1'
+        const redoQueryKey = `${redoMistakeId}|${redoModeParam}`
+        if (
+          Number.isFinite(redoMistakeId) &&
+          redoMistakeId > 0 &&
+          consumedRedoQueryRef.current !== redoQueryKey
+        ) {
+          consumedRedoQueryRef.current = redoQueryKey
+          setSearchParams({}, { replace: true })
+          try {
+            let targetSess = resolvedSession
+            if (!targetSess || targetSess.ended) {
+              targetSess = await api.createDeskSession({
+                experiment_mode: experimentMode,
+                sleep_guard_enabled: sleepGuard,
+                sleep_guard_hour: 22,
+                default_subject: subjectRef.current,
+              })
+            }
+            const redoSt = await api.startDeskProblemFromMistake(targetSess.session_id, {
+              mistake_id: redoMistakeId,
+              redo_mode: redoModeParam,
+              preset,
+            })
+            if (active) {
+              setSession(redoSt)
+              setStatusNotice(
+                redoModeParam === 'solo_0'
+                  ? '🏆 已从错题本载入零提示挑战（写完自动标掌握）'
+                  : '🔁 已从错题本载入本题（最多 1 条线索 · 盖住旧稿独立写第一步）'
+              )
+              window.setTimeout(() => setStatusNotice(null), 3600)
+            }
+          } catch (redoErr: any) {
+            if (active) setError(redoErr?.message || '自动载入错题重做失败，请稍后重试')
+          }
+        }
       } catch (e: any) {
         if (active) setError(e?.message || '初始化失败')
       }
@@ -2148,6 +2193,24 @@ export default function Desk() {
                 />
               </div>
             )}
+
+            {/* 无原图旧错题重做时常驻展示文字题干卡片（支持 LaTeX），无需点开隐藏抽屉 */}
+            {Boolean(problem.redo_mode) &&
+              !problem.has_clean_frame &&
+              Boolean(problem.problem_extract?.problem_text) &&
+              !session?.paused && (
+                <div className="mt-4 rounded-2xl border border-emerald-400/35 bg-[#0e2620] p-4 text-left space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-emerald-200">
+                    <span>📄 本次重做错题（盖住旧稿 · 在纸上独立写出步骤）</span>
+                    <span className="rounded-md bg-black/25 px-2 py-0.5 text-[11px] font-normal text-[#9bc2b1]">
+                      {problem.redo_mode === 'solo_0' ? '零提示挑战' : '撤脚手架 · 最多 1 条线索'}
+                    </span>
+                  </div>
+                  <div className="text-sm sm:text-base leading-relaxed text-[#eef6f0]">
+                    <MathText text={problem.problem_extract!.problem_text} />
+                  </div>
+                </div>
+              )}
 
             {/* 镜头草稿看不清提示条（防止横拍/反光导致连续识别失败无反馈） */}
             {problem.draft_legible === false && !session?.paused && (

@@ -1469,7 +1469,12 @@ class DeskSessionStore:
             return s
 
     def seed_problem_extract(
-        self, session_id: str, problem_id: str, extract: dict[str, Any]
+        self,
+        session_id: str,
+        problem_id: str,
+        extract: dict[str, Any],
+        *,
+        start_solving: bool = False,
     ) -> bool:
         """无原图旧错题重做时直接预填题干上下文（不覆盖已有原题识别）."""
         with self._tx(write=True) as conn:
@@ -1477,6 +1482,8 @@ class DeskSessionStore:
             if not s or s.ended or not s.problem or s.problem.problem_id != problem_id:
                 return False
             s.problem.problem_extract = extract
+            if start_solving:
+                s.problem.blueprint_status = "solving"
             s.updated_at = _now()
             self._save(conn, s, "problem_seeded")
             return True

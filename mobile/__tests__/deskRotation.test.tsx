@@ -218,5 +218,32 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
     })
     expect(onOpenCropClean).toHaveBeenCalledTimes(1)
     act(() => tree.unmount())
+
+    // 无原图纯文本错题重做态：态势条应展示「✓ 题干已载入」而非「待远程拍摄」
+    act(() => {
+      tree = renderer.create(
+        <DeskLiveStatusStrip
+          hasCleanFrame={false}
+          hasTextExtract
+          blueprintStatus="solving"
+          legible
+          draftFrameCount={0}
+          draftAnalysisWarm={false}
+          hintsUsed={0}
+          maxHints={1}
+          redoMode="fading_1"
+          paused={false}
+          occluded={false}
+          cameraConnected
+          showThumbnails={false}
+          onOpenImage={jest.fn()}
+        />
+      )
+    })
+    const textRedoStrip = extractText(tree.root)
+    expect(textRedoStrip).toContain('✓ 题干已载入')
+    expect(textRedoStrip).toContain('✓ 已识题·可求助')
+    expect(textRedoStrip).not.toContain('待远程拍摄')
+    act(() => tree.unmount())
   })
 })

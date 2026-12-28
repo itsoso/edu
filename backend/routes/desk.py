@@ -339,6 +339,29 @@ def _run_t0_presolve_bg(session_id: str, problem_id: str, clean_bytes: bytes, pr
         desk_store.update_blueprint(session_id, problem_id, None, ok=False)
 
 
+def _run_text_blueprint_bg(session_id: str, problem_id: str, extract: dict[str, Any]) -> None:
+    """无原图旧错题重做时，直接基于文字题干后台预解苏格拉底蓝图（零视觉等待，不阻塞开题）."""
+    t0 = time.perf_counter()
+    try:
+        solver = get_desk_solver()
+        if not solver.configured():
+            desk_store.update_blueprint(session_id, problem_id, None, ok=False)
+            return
+        try:
+            blueprint = solver.presolve_blueprint(extract)
+            desk_store.update_blueprint(session_id, problem_id, blueprint, ok=True)
+            logger.info(
+                "desk text blueprint ready sid=%s pid=%s ms=%d",
+                session_id, problem_id, int((time.perf_counter() - t0) * 1000),
+            )
+        except LLMError as e:
+            logger.warning("desk text blueprint presolve failed: %s", e)
+            desk_store.update_blueprint(session_id, problem_id, None, ok=False)
+    except Exception:
+        logger.exception("desk text blueprint unexpected error")
+        desk_store.update_blueprint(session_id, problem_id, None, ok=False)
+
+
 def _run_draft_analyze_bg(snap: dict[str, Any]) -> None:
     """后台预分析最新草稿帧: 预热缓存 (使 Tn 求助零视觉等待) + 快捕前置抄错/符号错."""
     vision = get_desk_vision()
@@ -880,11 +903,11 @@ def start_desk_problem_from_mistake(session_id: str):
     payload = json_body()
     explicit_mistake_id = _safe_int(payload.get("mistake_id"), 0) or None
     mistake_id = explicit_mistake_id
-    review_log_id = _safe_int(payload.get("review_log_id"), 0) or None
+    review_log_id = _safe_int(payload.get("review_log_id") or payload.get("log_id"), 0) or None
     if not mistake_id and not review_log_id:
         return jsonify({"error": "mistake_or_log_required"}), 400
 
-    scaffold_raw = str(payload.get("scaffold_mode") or "fading_1").strip()
+    scaffold_raw = str(payload.get("scaffold_mode") or payload.get("redo_mode") or "fading_1").strip()
     scaffold_mode = "solo_0" if scaffold_raw == "solo_0" else "fading_1"
     max_hints = 0 if scaffold_mode == "solo_0" else 1
     early_min = 3 if scaffold_mode == "solo_0" else 2
@@ -979,20 +1002,25 @@ def start_desk_problem_from_mistake(session_id: str):
         )
         q_text = str(mistake_row["question_text"] or "").strip() if mistake_row else ""
         if q_text or topic_tag:
-            desk_store.seed_problem_extract(
+            seeded_extract = {
+                "legible": True,
+                "subject": redo_subject,
+                "topic_tag": topic_tag or f"初三{redo_subject}",
+                "difficulty_tier": "standard",
+                "problem_text": q_text[:2000],
+                "given_conditions": [],
+                "target_question": "",
+                "condition_regions": [],
+            }
+            should_presolve = bool(q_text) and get_desk_solver().configured()
+            seeded_ok = desk_store.seed_problem_extract(
                 s.session_id,
                 pid,
-                {
-                    "legible": True,
-                    "subject": redo_subject,
-                    "topic_tag": topic_tag or f"初三{redo_subject}",
-                    "difficulty_tier": "standard",
-                    "problem_text": q_text[:2000],
-                    "given_conditions": [],
-                    "target_question": "",
-                    "condition_regions": [],
-                },
+                seeded_extract,
+                start_solving=should_presolve,
             )
+            if seeded_ok and should_presolve:
+                bg_submit(_run_text_blueprint_bg, s.session_id, pid, seeded_extract)
 
     fresh = desk_store.get_session_for_student(s.session_id, g.owner_id) or s
     return jsonify(fresh.public_state())

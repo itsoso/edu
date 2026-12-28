@@ -1243,13 +1243,22 @@ export const api = {
     payload: {
       mistake_id?: number
       log_id?: number
+      review_log_id?: number
       redo_mode?: 'fading_1' | 'solo_0'
+      scaffold_mode?: 'fading_1' | 'solo_0'
       preset?: 'standard' | 'challenge'
     }
   ) =>
     request<DeskSessionState>(`/desk/sessions/${sessionId}/start-from-mistake`, {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...(payload.mistake_id ? { mistake_id: payload.mistake_id } : {}),
+        ...(payload.review_log_id || payload.log_id
+          ? { review_log_id: payload.review_log_id ?? payload.log_id }
+          : {}),
+        scaffold_mode: payload.scaffold_mode ?? payload.redo_mode ?? 'fading_1',
+        ...(payload.preset ? { preset: payload.preset } : {}),
+      }),
     }),
   reportDeskMisread: (sessionId: string) =>
     request<DeskSessionState>(`/desk/sessions/${sessionId}/misread`, {

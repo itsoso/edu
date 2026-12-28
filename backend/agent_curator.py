@@ -29,7 +29,8 @@ LLM_MAX_TOKENS_RATIONALE = 120
 
 # 决策参数
 SPACED_REVIEW_MIN_DAYS = 12       # 至少 N 天没练才考虑复习
-SPACED_REVIEW_MAX_DAYS = 60       # 超过 N 天就抛弃, 太老
+SPACED_REVIEW_MAX_DAYS = 180      # 覆盖整个学期/初三中考备考周期，避免未掌握旧错题过 60 天断崖消失
+SPACED_REVIEW_COOLDOWN_DAYS = 3   # 3 天内刚推过的错题自动降权轮换，避免天天推同一道
 MASTERY_LOW_FOR_REVIEW = 0.6      # mastery 低于此值才推复习
 PATTERN_MIN_OCCURRENCES = 3
 PATTERN_MIN_CONFIDENCE = 0.7
@@ -65,17 +66,30 @@ def _get_latest_profile(conn, user_id: int) -> tuple[dict, int] | None:
 # ============================================================
 
 def _candidates_review_mistake(conn, user_id: int, profile: dict) -> list[dict]:
-    """从最近的错题 + 知识地图找 mastery 低 + 12-30 天没碰的."""
+    """从未掌握错题 + 知识地图找 mastery 低且 12~180 天没碰的题，带 3 天轮换与跨科均衡."""
     today = dt.date.today()
+    today_str = today.isoformat()
+    recent_rows = conn.execute("""
+        SELECT DISTINCT source_id
+        FROM curated_items
+        WHERE owner_user_id = ?
+          AND kind = 'review_mistake'
+          AND source_table = 'mistakes'
+          AND source_id IS NOT NULL
+          AND date >= date('now', ?)
+          AND date < ?
+    """, (user_id, f"-{SPACED_REVIEW_COOLDOWN_DAYS} days", today_str)).fetchall()
+    recent_ids = {int(r["source_id"]) for r in recent_rows if r["source_id"] is not None}
+
     rows = conn.execute("""
         SELECT id, subject, knowledge_point, question_text, reason,
                created_at, mastered, mastered_at
         FROM mistakes
         WHERE owner_user_id = ? AND mastered = 0
-          AND created_at >= date('now','-60 days')
+          AND created_at >= date('now', ?)
         ORDER BY created_at DESC
-        LIMIT 100
-    """, (user_id,)).fetchall()
+        LIMIT 120
+    """, (user_id, f"-{SPACED_REVIEW_MAX_DAYS} days")).fetchall()
 
     out = []
     knowledge = profile.get("knowledge") or {}
@@ -87,57 +101,101 @@ def _candidates_review_mistake(conn, user_id: int, profile: dict) -> list[dict]:
             continue
         if age_days < SPACED_REVIEW_MIN_DAYS or age_days > SPACED_REVIEW_MAX_DAYS:
             continue
-        # mastery from profile (if available)
-        subj, kp = r["subject"], r["knowledge_point"]
+        subj, kp = r["subject"], (r["knowledge_point"] or "").strip()
         mastery = 0.5
         if subj and kp and subj in knowledge and kp in knowledge[subj]:
             mastery = knowledge[subj][kp].get("mastery", 0.5)
         if mastery > MASTERY_LOW_FOR_REVIEW:
             continue  # 已经掌握得不错, 不推
+        kp_short = kp.split("；")[0].split("、")[0].strip()[:18] if kp else ""
+        title = f"复习{subj or '错题'} · {kp_short}" if kp_short else f"复习这道{subj or '题'}"
         out.append({
             "kind": "review_mistake",
             "source_table": "mistakes",
             "source_id": r["id"],
-            "title": f"复习这道{subj or '题'}",
+            "title": title,
             "description": (r["question_text"] or "")[:80],
             "estimated_minutes": 5,
             "priority": 1,
             "_meta": {
-                "subject": subj,
+                "subject": subj or "",
                 "kp": kp,
                 "age_days": age_days,
                 "mastery": mastery,
+                "recently_curated": r["id"] in recent_ids,
             },
         })
-    # 按 (1-mastery) × age_days 排序, 最该复习的先
-    out.sort(key=lambda x: -((1 - x["_meta"]["mastery"]) * x["_meta"]["age_days"]))
-    return out[:3]  # 最多取 3 候选
+    # 优先推最近 3 天未推过的新鲜错题，组内按 (1-mastery) × min(age_days, 90) 排序
+    out.sort(
+        key=lambda x: (
+            1 if x["_meta"]["recently_curated"] else 0,
+            -((1 - x["_meta"]["mastery"]) * min(x["_meta"]["age_days"], 90)),
+        )
+    )
+    # 跨科均衡：尽量让数学/科学/其他科目轮换出现，避免连续 3 道同一科
+    picked: list[dict] = []
+    picked_ids: set[int] = set()
+    seen_subjects: set[str] = set()
+    for item in out:
+        subj_key = item["_meta"]["subject"]
+        if subj_key not in seen_subjects:
+            picked.append(item)
+            picked_ids.add(item["source_id"])
+            seen_subjects.add(subj_key)
+            if len(picked) >= 3:
+                return picked
+    for item in out:
+        if item["source_id"] not in picked_ids:
+            picked.append(item)
+            picked_ids.add(item["source_id"])
+            if len(picked) >= 3:
+                break
+    return picked
 
 
 def _candidates_pattern_drill(conn, user_id: int, profile: dict) -> list[dict]:
-    """从 error_patterns 推 1 个 drill."""
+    """从 error_patterns 推 1 个 drill（带 2 天去重轮换与明确学科标题）."""
+    today_str = _today_str()
+    recent_rows = conn.execute("""
+        SELECT DISTINCT source_id
+        FROM curated_items
+        WHERE owner_user_id = ?
+          AND kind = 'pattern_drill'
+          AND source_id IS NOT NULL
+          AND date >= date('now', '-2 days')
+          AND date < ?
+    """, (user_id, today_str)).fetchall()
+    recent_ids = {int(r["source_id"]) for r in recent_rows if r["source_id"] is not None}
+
     patterns = profile.get("error_patterns") or []
     eligible = [
         p for p in patterns
         if p.get("occurrences", 0) >= PATTERN_MIN_OCCURRENCES
         and p.get("confidence", 0) >= PATTERN_MIN_CONFIDENCE
         and p.get("trend") != "weakening"
+        and p.get("evidence_mistake_ids")
     ]
     if not eligible:
         return []
-    best = max(eligible, key=lambda p: p.get("confidence", 0) * p.get("occurrences", 1))
+    eligible.sort(
+        key=lambda p: (
+            1 if int(p["evidence_mistake_ids"][0]) in recent_ids else 0,
+            -(p.get("confidence", 0) * p.get("occurrences", 1)),
+        )
+    )
+    best = eligible[0]
     mids = best.get("evidence_mistake_ids", [])
-    if not mids:
-        return []
+    subj = (best.get("subject") or "").strip()
+    repeated = int(mids[0]) in recent_ids
     return [{
         "kind": "pattern_drill",
         "source_table": "mistakes",
         "source_id": mids[0],
-        "title": f"针对你的弱项练 3 道",
+        "title": f"专攻{subj}薄弱模式 · 练 3 道" if subj else "针对你的弱项练 3 道",
         "description": (best.get("description") or "")[:80],
         "estimated_minutes": 15,
-        "priority": 1,
-        "_meta": {"pattern_id": best.get("id"), "subject": best.get("subject")},
+        "priority": 2 if repeated else 1,
+        "_meta": {"pattern_id": best.get("id"), "subject": subj},
     }]
 
 
