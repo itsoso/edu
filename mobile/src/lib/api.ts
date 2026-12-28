@@ -2214,6 +2214,7 @@ export type CuratedItem = {
     | 'rest_recommended'
   source_table: string | null
   source_id: number | null
+  subject?: string | null
   title: string
   description: string | null
   rationale: string | null

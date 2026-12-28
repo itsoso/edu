@@ -107,6 +107,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   const [cropPreset, setCropPreset] = useState<CropPresetKey>('standard')
   const [vpSize, setVpSize] = useState({ width: 0, height: 0 })
   const [natSize, setNatSize] = useState({ width: 0, height: 0 })
+  const [expandedView, setExpandedView] = useState(false)
 
   const tapBox = useMemo(
     () => (tapCenter ? buildTapCropBox(tapCenter.cx, tapCenter.cy, cropPreset) : null),
@@ -332,6 +333,27 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   }, [liveReady, lanPreviewUrl, useLanDirect, slotRots, frontSlot, rotation])
 
   const visualSwapped = visualDelta === 90 || visualDelta === 270
+  const isPortraitFrame = Boolean(
+    liveReady &&
+      natSize.width > 0 &&
+      natSize.height > 0 &&
+      (visualSwapped ? natSize.width > natSize.height : natSize.height > natSize.width)
+  )
+  const adaptiveViewportHeight = expandedView
+    ? vpSize.width >= 560
+      ? 500
+      : 390
+    : isPortraitFrame
+      ? compact
+        ? 300
+        : vpSize.width >= 560
+          ? 400
+          : 320
+      : compact
+        ? 200
+        : vpSize.width >= 560
+          ? 285
+          : 225
 
   const renderRect = useMemo(() => {
     const bw = vpSize.width
@@ -485,6 +507,20 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
               </Text>
             </Pressable>
           )}
+          {!paused && (
+            <Pressable
+              onPress={() => setExpandedView((v) => !v)}
+              style={({ pressed }) => [
+                styles.miniChip,
+                expandedView && styles.rotateHeaderBtnActive,
+                pressed && styles.pressed,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={expandedView ? '收小画面' : '放大画面'}
+            >
+              <Text style={styles.miniChipText}>{expandedView ? '⤡ 收小' : '⤢ 大窗'}</Text>
+            </Pressable>
+          )}
           {activeSource && onOpenLightbox && (
             <Pressable
               onPress={() =>
@@ -511,11 +547,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
       <Pressable
         onLayout={handleViewportLayout}
         onPress={handleTapViewport}
-        style={[
-          styles.viewport,
-          !compact && vpSize.width >= 560 && styles.viewportTablet,
-          compact && styles.viewportCompact,
-        ]}
+        style={[styles.viewport, { height: adaptiveViewportHeight }]}
       >
         {slot0Source && (
           <Image

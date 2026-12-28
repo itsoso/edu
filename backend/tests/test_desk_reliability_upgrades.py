@@ -403,3 +403,45 @@ def test_curator_180d_window_cooldown_and_subject_balance(client, helpers, monke
     assert [r["source_id"] for r in today_rows] == [m2, m1]
     assert "复习科学 · 反应顺序" == today_rows[0]["title"]
     assert "复习数学 · 二次函数最值" == today_rows[1]["title"]
+
+
+def test_curator_today_includes_subject_and_desk_finish_auto_completes(client, helpers):
+    import datetime as dt
+    import db as db_mod
+
+    helpers.register_student(client, username="curator_desk_sync_kid")
+    today_str = dt.date.today().isoformat()
+    with db_mod.db() as conn:
+        uid = conn.execute("SELECT id FROM users WHERE username = 'curator_desk_sync_kid'").fetchone()["id"]
+        mid = conn.execute(
+            """INSERT INTO mistakes (owner_user_id, subject, question_text, reason, knowledge_point, mastered)
+               VALUES (?, '科学', '判断沉淀先后顺序', '概念模糊', '反应顺序', 0)""",
+            (uid,),
+        ).lastrowid
+        conn.execute(
+            """INSERT INTO curated_items
+               (owner_user_id, date, kind, source_table, source_id, title, description, rationale, estimated_minutes, priority, profile_version)
+               VALUES (?, ?, 'review_mistake', 'mistakes', ?, '复习科学 · 反应顺序', '判断沉淀先后顺序', '待巩固', 5, 1, 1)""",
+            (uid, today_str, mid),
+        )
+
+    # 1. GET /api/curator/today 透传真实学科 subject='科学'
+    cur_res = client.get("/api/curator/today")
+    assert cur_res.status_code == 200
+    items = cur_res.get_json()["items"]
+    assert len(items) == 1
+    assert items[0]["subject"] == "科学"
+    assert items[0]["status"] == "pending"
+
+    # 2. 在「下一笔」真正重做完该错题并收笔 -> 自动回写今日 curated_items 为 completed
+    sid = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()["session_id"]
+    r_start = client.post(
+        f"/api/desk/sessions/{sid}/start-from-mistake",
+        json={"mistake_id": mid, "scaffold_mode": "solo_0"},
+    )
+    assert r_start.status_code == 200
+    r_fin = client.post(f"/api/desk/sessions/{sid}/finish-problem", json={"parked": False})
+    assert r_fin.status_code == 200
+
+    cur_after = client.get("/api/curator/today").get_json()["items"]
+    assert cur_after[0]["status"] == "completed"

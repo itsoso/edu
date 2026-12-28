@@ -105,6 +105,24 @@ export default function CuratorBlock() {
     }
   }
 
+  function isDeskMistake(item: CuratedItem): boolean {
+    if (item.source_table !== 'mistakes' || !item.source_id) return false
+    if (item.subject === '数学' || item.subject === '科学') return true
+    if (!item.subject && (item.title.includes('数学') || item.title.includes('科学'))) return true
+    return false
+  }
+
+  function handleRedoOnDesk(item: CuratedItem) {
+    if (!item.source_id) return
+    // 不提前标完成：在「下一笔」独立写完收笔后由后端自动同步完成
+    navigate(`/desk?redo_mistake=${item.source_id}&redo_mode=fading_1`)
+  }
+
+  function handleTeachFeynman(item: CuratedItem) {
+    if (!item.source_id) return
+    navigate(`/feynman?source_table=mistakes&source_id=${item.source_id}`)
+  }
+
   async function handleDo(item: CuratedItem) {
     try {
       await api.completeCuratedItem(item.id)
@@ -207,7 +225,7 @@ export default function CuratorBlock() {
                       </span>
                     </div>
                   )}
-                  <div className="flex gap-2 mt-1">
+                  <div className="flex flex-wrap gap-2 mt-1">
                     {isRest ? (
                       <button
                         type="button"
@@ -216,6 +234,36 @@ export default function CuratorBlock() {
                       >
                         知道了
                       </button>
+                    ) : item.kind === 'review_mistake' && item.source_table === 'mistakes' && item.source_id ? (
+                      <>
+                        {isDeskMistake(item) && (
+                          <button
+                            type="button"
+                            onClick={() => handleRedoOnDesk(item)}
+                            className="px-3 py-1 text-sm bg-emerald-600 text-white rounded hover:bg-emerald-700 font-medium"
+                          >
+                            🖋️ 上灯杆重做
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleTeachFeynman(item)}
+                          className={
+                            isDeskMistake(item)
+                              ? 'px-3 py-1 text-sm border border-purple-200 bg-purple-50 text-purple-700 rounded hover:bg-purple-100 font-medium'
+                              : 'px-3 py-1 text-sm bg-emerald-600 text-white rounded hover:bg-emerald-700 font-medium'
+                          }
+                        >
+                          🎓 讲给 AI
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSkip(item)}
+                          className="px-3 py-1 text-sm border border-slate-200 text-slate-500 rounded hover:bg-slate-50"
+                        >
+                          跳过
+                        </button>
+                      </>
                     ) : (
                       <>
                         <button

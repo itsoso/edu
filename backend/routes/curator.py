@@ -27,12 +27,17 @@ def get_today():
     today = dt.date.today().isoformat()
     with db() as conn:
         rows = conn.execute("""
-            SELECT id, kind, source_table, source_id, title, description,
-                   rationale, estimated_minutes, priority, status, completed_at,
-                   profile_version, created_at
-            FROM curated_items
-            WHERE owner_user_id = ? AND date = ?
-            ORDER BY priority, id
+            SELECT ci.id, ci.kind, ci.source_table, ci.source_id, ci.title, ci.description,
+                   ci.rationale, ci.estimated_minutes, ci.priority, ci.status, ci.completed_at,
+                   ci.profile_version, ci.created_at,
+                   CASE WHEN ci.source_table = 'mistakes' THEN m.subject ELSE NULL END AS subject
+            FROM curated_items ci
+            LEFT JOIN mistakes m
+              ON ci.source_table = 'mistakes'
+             AND ci.source_id = m.id
+             AND m.owner_user_id = ci.owner_user_id
+            WHERE ci.owner_user_id = ? AND ci.date = ?
+            ORDER BY ci.priority, ci.id
         """, (g.owner_id, today)).fetchall()
     return jsonify({
         "date": today,

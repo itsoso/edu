@@ -120,6 +120,31 @@ export default function CuratorBlock({ onNavigate }: Props) {
     }
   }
 
+  function isDeskMistake(item: CuratedItem): boolean {
+    if (item.source_table !== 'mistakes' || !item.source_id) return false
+    if (item.subject === '数学' || item.subject === '科学') return true
+    if (!item.subject && (item.title.includes('数学') || item.title.includes('科学'))) return true
+    return false
+  }
+
+  function handleRedoOnDesk(item: CuratedItem) {
+    if (!item.source_id || !onNavigate) return
+    // 不提前标完成：在「下一笔」真正独立写完收笔后由后端自动同步完成
+    onNavigate('Desk', {
+      redoMistakeId: item.source_id,
+      redoMode: 'fading_1',
+      redoNonce: Date.now(),
+    })
+  }
+
+  function handleTeachFeynman(item: CuratedItem) {
+    if (!item.source_id || !onNavigate) return
+    onNavigate('Feynman', {
+      source_table: 'mistakes',
+      source_id: item.source_id,
+    })
+  }
+
   async function handleDo(item: CuratedItem) {
     try {
       await api.completeCuratedItem(item.id)
@@ -244,6 +269,31 @@ export default function CuratorBlock({ onNavigate }: Props) {
                         >
                           <Text style={styles.btnDoText}>知道了</Text>
                         </Pressable>
+                      ) : item.kind === 'review_mistake' && item.source_table === 'mistakes' && item.source_id ? (
+                        <>
+                          {isDeskMistake(item) ? (
+                            <Pressable
+                              style={[styles.btn, styles.btnDo]}
+                              onPress={() => handleRedoOnDesk(item)}
+                            >
+                              <Text style={styles.btnDoText}>🖋️ 上灯杆重做</Text>
+                            </Pressable>
+                          ) : null}
+                          <Pressable
+                            style={[styles.btn, isDeskMistake(item) ? styles.btnFeynman : styles.btnDo]}
+                            onPress={() => handleTeachFeynman(item)}
+                          >
+                            <Text style={isDeskMistake(item) ? styles.btnFeynmanText : styles.btnDoText}>
+                              🎓 讲给 AI
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            style={[styles.btn, styles.btnSkip]}
+                            onPress={() => handleSkip(item)}
+                          >
+                            <Text style={styles.btnSkipText}>跳过</Text>
+                          </Pressable>
+                        </>
                       ) : (
                         <>
                           <Pressable
@@ -376,6 +426,7 @@ const styles = StyleSheet.create({
   },
   actionRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 8,
     marginTop: 6,
   },
@@ -388,6 +439,12 @@ const styles = StyleSheet.create({
     backgroundColor: '#16a34a',
   },
   btnDoText: { color: '#fff', fontSize: 13, fontWeight: '600' },
+  btnFeynman: {
+    backgroundColor: '#f3e8ff',
+    borderWidth: 1,
+    borderColor: '#d8b4fe',
+  },
+  btnFeynmanText: { color: '#6b21a8', fontSize: 13, fontWeight: '600' },
   btnSkip: {
     backgroundColor: 'transparent',
     borderWidth: 1,

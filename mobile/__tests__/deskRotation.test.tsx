@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, jest } from '@jest/globals'
 import React from 'react'
 import { Pressable, Text } from 'react-native'
 import renderer, { act } from 'react-test-renderer'
+import CuratorBlock from '../src/components/CuratorBlock'
 import DeskCleanCropModal from '../src/components/DeskCleanCropModal'
 import DeskLiveCameraView from '../src/components/DeskLiveCameraView'
 import DeskLiveStatusStrip from '../src/components/DeskLiveStatusStrip'
@@ -244,6 +245,96 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
     expect(textRedoStrip).toContain('✓ 题干已载入')
     expect(textRedoStrip).toContain('✓ 已识题·可求助')
     expect(textRedoStrip).not.toContain('待远程拍摄')
+    act(() => tree.unmount())
+  })
+
+  it('DeskLiveCameraView 支持一键切换大窗/收小，且 CuratorBlock 错题卡片直跳上灯杆重做或讲给 AI', async () => {
+    jest.spyOn(api, 'getDeskLiveFrameMeta').mockResolvedValue({
+      has_live_frame: true,
+      live_revision: 5,
+      live_view: true,
+      camera_connected: true,
+      paused: false,
+      ended: false,
+      rotation: 0,
+    })
+
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskLiveCameraView
+          sessionId="sid_zoom_toggle"
+          authToken="tok"
+          cameraConnected
+          paused={false}
+          cameraSettings={{ zoom: 1, rotation: 0, dim_screen: false, exposure: 'standard', live_view: true }}
+          onToggleLiveView={jest.fn()}
+          onUpdateCameraSettings={jest.fn()}
+        />
+      )
+    })
+
+    expect(extractText(tree.root)).toContain('⤢ 大窗')
+    act(() => {
+      findPressableWithText(tree.root, '⤢ 大窗').props.onPress()
+    })
+    expect(extractText(tree.root)).toContain('⤡ 收小')
+    act(() => tree.unmount())
+
+    // CuratorBlock: 科学错题提供「🖋️ 上灯杆重做」与「🎓 讲给 AI」，且点击重做不提前标完成
+    jest.spyOn(api, 'getCuratedToday').mockResolvedValue({
+      date: '2026-12-28',
+      items: [
+        {
+          id: 1543,
+          kind: 'review_mistake',
+          source_table: 'mistakes',
+          source_id: 45,
+          subject: '科学',
+          title: '复习科学 · 金属阳离子',
+          description: '判断反应顺序',
+          rationale: '63天未碰，记忆需重建',
+          estimated_minutes: 5,
+          priority: 1,
+          status: 'pending',
+          completed_at: null,
+          created_at: '2026-12-28T01:00:00Z',
+        },
+        {
+          id: 1544,
+          kind: 'review_mistake',
+          source_table: 'mistakes',
+          source_id: 20,
+          subject: '社会',
+          title: '复习社会 · 宪法原则',
+          description: '理解民主集中制',
+          rationale: '巩固基础',
+          estimated_minutes: 5,
+          priority: 1,
+          status: 'pending',
+          completed_at: null,
+          created_at: '2026-12-28T01:00:00Z',
+        },
+      ],
+    })
+    const completeSpy = jest.spyOn(api, 'completeCuratedItem').mockResolvedValue({ ok: true })
+    const onNavigate = jest.fn()
+
+    await act(async () => {
+      tree = renderer.create(<CuratorBlock onNavigate={onNavigate} />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(extractText(tree.root)).toContain('🖋️ 上灯杆重做')
+    act(() => {
+      findPressableWithText(tree.root, '🖋️ 上灯杆重做').props.onPress()
+    })
+    expect(completeSpy).not.toHaveBeenCalled()
+    expect(onNavigate).toHaveBeenCalledWith(
+      'Desk',
+      expect.objectContaining({ redoMistakeId: 45, redoMode: 'fading_1' })
+    )
     act(() => tree.unmount())
   })
 })

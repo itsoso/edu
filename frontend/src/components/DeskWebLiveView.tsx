@@ -97,6 +97,7 @@ export default function DeskWebLiveView({
   const [cropPreset, setCropPreset] = useState<CropPresetKey>('standard')
   const [natSize, setNatSize] = useState({ width: 0, height: 0 })
   const [vpSize, setVpSize] = useState({ width: 0, height: 0 })
+  const [expandedView, setExpandedView] = useState(false)
 
   const latestRevRef = useRef(0)
   const slotsRef = useRef<[number, number]>([0, 0])
@@ -133,6 +134,12 @@ export default function DeskWebLiveView({
   }, [liveReady, allowLanDirect, useLanDirect, slotRots, frontSlot, rotation])
 
   const visualSwapped = visualDelta === 90 || visualDelta === 270
+  const isPortraitFrame = Boolean(
+    liveReady &&
+      natSize.width > 0 &&
+      natSize.height > 0 &&
+      (visualSwapped ? natSize.width > natSize.height : natSize.height > natSize.width)
+  )
 
   const renderRect = useMemo(() => {
     const bw = vpSize.width
@@ -447,17 +454,30 @@ export default function DeskWebLiveView({
             </button>
           )}
           {!paused && (
-            <button
-              type="button"
-              onClick={() => stepRotation(90)}
-              className={`rounded-xl border px-3 py-1 text-xs font-semibold ${
-                rotation !== 0
-                  ? 'border-emerald-300/70 bg-[#1b4d3f] text-[#daf1ce]'
-                  : 'border-[#367563] bg-[#14382f] text-[#daf1ce]'
-              }`}
-            >
-              🔄 旋转{rotation !== 0 ? ` ${rotation}°` : ''}
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => stepRotation(90)}
+                className={`rounded-xl border px-3 py-1 text-xs font-semibold ${
+                  rotation !== 0
+                    ? 'border-emerald-300/70 bg-[#1b4d3f] text-[#daf1ce]'
+                    : 'border-[#367563] bg-[#14382f] text-[#daf1ce]'
+                }`}
+              >
+                🔄 旋转{rotation !== 0 ? ` ${rotation}°` : ''}
+              </button>
+              <button
+                type="button"
+                onClick={() => setExpandedView((v) => !v)}
+                className={`rounded-xl border px-2.5 py-1 text-xs font-medium ${
+                  expandedView
+                    ? 'border-emerald-300/70 bg-[#1b4d3f] text-[#daf1ce]'
+                    : 'border-[#2a544b] bg-[#112a24] text-[#d0e6dc]'
+                }`}
+              >
+                {expandedView ? '⤡ 收小' : '⤢ 大窗'}
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -472,7 +492,13 @@ export default function DeskWebLiveView({
       <div
         ref={viewportRef}
         onClick={handleViewportClick}
-        className="relative h-64 sm:h-72 w-full cursor-crosshair overflow-hidden rounded-2xl border border-[#1e4239] bg-[#050b09]"
+        className={`relative w-full cursor-crosshair overflow-hidden rounded-2xl border border-[#1e4239] bg-[#050b09] transition-[height] duration-200 ${
+          expandedView
+            ? 'h-[28rem] sm:h-[34rem]'
+            : isPortraitFrame
+              ? 'h-80 sm:h-[26rem]'
+              : 'h-64 sm:h-72'
+        }`}
       >
         {url0 && (
           <img

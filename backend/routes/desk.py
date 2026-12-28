@@ -2273,6 +2273,17 @@ def finish_desk_problem(session_id: str):
                     )
                     if cur_u.rowcount > 0:
                         auto_mastered_mistake_id = int(source_mistake_id)
+                if source_mistake_id:
+                    conn.execute(
+                        """UPDATE curated_items
+                           SET status = 'completed', completed_at = CURRENT_TIMESTAMP
+                           WHERE owner_user_id = ?
+                             AND date = ?
+                             AND source_table = 'mistakes'
+                             AND source_id = ?
+                             AND status = 'pending'""",
+                        (g.owner_id, today_str, source_mistake_id),
+                    )
 
             new_log_transfer = (
                 "full_ok"

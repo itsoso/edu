@@ -2,6 +2,8 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import Desk from '../Desk'
+import CuratorBlock from '../../components/CuratorBlock'
+import DeskWebLiveView from '../../components/DeskWebLiveView'
 import DeskCamera from '../DeskCamera'
 import { api } from '../../api'
 
@@ -1724,5 +1726,66 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       expect(screen.getByText(/本次重做错题/)).toBeInTheDocument()
       expect(screen.getByText(/函数最大值与最小值的差为 8/)).toBeInTheDocument()
     })
+  })
+
+  it('Build 50: Web DeskWebLiveView 支持一键大窗切换，CuratorBlock 错题推荐直跳上灯杆重做与讲给 AI', async () => {
+    vi.spyOn(api, 'getDeskLiveFrameMeta').mockResolvedValue({
+      has_live_frame: true,
+      live_revision: 3,
+      live_view: true,
+      camera_connected: true,
+      paused: false,
+      ended: false,
+      rotation: 0,
+    })
+
+    const { unmount } = render(
+      <DeskWebLiveView
+        sessionId="sid_web_zoom"
+        cameraConnected
+        paused={false}
+        cameraSettings={{ zoom: 1, rotation: 0, dim_screen: false, exposure: 'standard', live_view: true }}
+        onToggleLiveView={vi.fn()}
+        onUpdateCameraSettings={vi.fn()}
+      />
+    )
+    const expandBtn = screen.getByText('⤢ 大窗')
+    fireEvent.click(expandBtn)
+    expect(screen.getByText('⤡ 收小')).toBeInTheDocument()
+    unmount()
+
+    vi.spyOn(api, 'getCuratedToday').mockResolvedValue({
+      date: '2026-12-28',
+      items: [
+        {
+          id: 1543,
+          kind: 'review_mistake',
+          source_table: 'mistakes',
+          source_id: 45,
+          subject: '科学',
+          title: '复习科学 · 金属阳离子',
+          description: '判断反应顺序',
+          rationale: '63天未碰',
+          estimated_minutes: 5,
+          priority: 1,
+          status: 'pending',
+          completed_at: null,
+          created_at: '2026-12-28T01:00:00Z',
+        },
+      ],
+    })
+    const completeSpy = vi.spyOn(api, 'completeCuratedItem').mockResolvedValue({ ok: true })
+
+    render(
+      <MemoryRouter>
+        <CuratorBlock />
+      </MemoryRouter>
+    )
+
+    const redoBtn = await screen.findByText('🖋️ 上灯杆重做')
+    expect(screen.getByText('🎓 讲给 AI')).toBeInTheDocument()
+    fireEvent.click(redoBtn)
+    // 不提前标完成，留待「下一笔」真正完成收笔时自动同步
+    expect(completeSpy).not.toHaveBeenCalled()
   })
 })
