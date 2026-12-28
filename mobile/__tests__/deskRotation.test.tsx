@@ -629,4 +629,90 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
     expect(extractText(tree.root)).toContain('✓ 已收错题本 #77')
     act(() => tree.unmount())
   })
+
+  it('Build 57: 移动端语音播报开关双向同步、开启即时播报，且支持作业核对自动朗读与英词 en-US 发音', async () => {
+    const voiceMod = require('../src/lib/deskVoice')
+    const origSupported = voiceMod.deskVoiceNative.isSupported
+    voiceMod.deskVoiceNative.isSupported = true
+    const speakSpy = jest.spyOn(voiceMod.deskVoiceNative, 'speak').mockImplementation(() => {})
+    const speakEnSpy = jest.spyOn(voiceMod.deskVoiceNative, 'speakEnglish').mockImplementation(() => {})
+
+    jest.spyOn(api, 'getDeskLiveFrameMeta').mockResolvedValue({
+      has_live_frame: true,
+      live_revision: 7,
+      live_view: true,
+      camera_connected: true,
+      paused: false,
+      ended: false,
+      rotation: 0,
+    })
+    jest.spyOn(api, 'checkDeskWork').mockResolvedValue({
+      ok: true,
+      status: 'ok',
+      latency_ms: 920,
+      check: {
+        legible: true,
+        subject: '英语',
+        overall_summary: '第一题选 B 有误。',
+        items: [
+          {
+            question_ref: '第 1 题',
+            question_summary: 'Where is Tom?',
+            detected_answer: '手写 B',
+            verdict: 'incorrect',
+            feedback: 'B 不符合语境。',
+            hint: '区分 has been to 和 has gone to。',
+            correct_explanation: '选 C。',
+          },
+        ],
+      },
+    })
+
+    let tree!: renderer.ReactTestRenderer
+    try {
+      await act(async () => {
+        tree = renderer.create(
+          <DeskLiveCameraView
+            sessionId="sid_tts_57"
+            authToken="tok"
+            cameraConnected
+            paused={false}
+            cameraSettings={{ zoom: 1, rotation: 0, dim_screen: false, exposure: 'standard', live_view: true }}
+            onToggleLiveView={jest.fn()}
+            onUpdateCameraSettings={jest.fn()}
+          />
+        )
+        await Promise.resolve()
+      })
+
+      act(() => {
+        findPressableWithText(tree.root, '📖 实时翻译').props.onPress()
+      })
+      await act(async () => {
+        await Promise.resolve()
+      })
+
+      // 开启播报开关 -> 立即试播确认并持久化偏好
+      act(() => {
+        findPressableWithText(tree.root, '🔇 播报').props.onPress()
+      })
+      expect(extractText(tree.root)).toContain('🔊 播报 · 开')
+      expect(speakSpy).toHaveBeenCalledWith('语音播报已开启', expect.objectContaining({ rate: 0.48 }))
+
+      // 执行核对 -> 自动朗读核对结果与提示
+      await act(async () => {
+        findPressableWithText(tree.root, '✅ 校验我的作答').props.onPress()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(speakSpy).toHaveBeenCalledWith(
+        expect.stringContaining('B 不符合语境'),
+        expect.any(Object)
+      )
+      expect(speakEnSpy).not.toHaveBeenCalled()
+      act(() => tree.unmount())
+    } finally {
+      voiceMod.deskVoiceNative.isSupported = origSupported
+    }
+  })
 })

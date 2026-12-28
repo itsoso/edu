@@ -32,7 +32,14 @@ import DeskWebSheetMapModal from '../components/DeskWebSheetMapModal'
 import DeskWebTranslatePanel from '../components/DeskWebTranslatePanel'
 import MathText from '../components/MathText'
 import QrCodeSvg from '../components/QrCodeSvg'
-import { isWebSpeechSupported, speakDeskText, stopDeskSpeech } from '../lib/deskSpeech'
+import {
+  getWebTtsEnabled,
+  isWebSpeechSupported,
+  setWebTtsEnabled,
+  speakDeskText,
+  stopDeskSpeech,
+  subscribeWebTts,
+} from '../lib/deskSpeech'
 
 type FocusBox = { x1: number; y1: number; x2: number; y2: number }
 type WebCleanCropPreset = 'compact' | 'standard' | 'tall'
@@ -109,13 +116,7 @@ export default function Desk() {
   const [weekendDrill, setWeekendDrill] = useState<DeskWeekendDrillResponse | null>(null)
   const [weekendDrillBusy, setWeekendDrillBusy] = useState(false)
   const [revealedDrillIdx, setRevealedDrillIdx] = useState<Record<number, boolean>>({})
-  const [ttsEnabled, setTtsEnabled] = useState<boolean>(() => {
-    try {
-      return typeof window !== 'undefined' && window.localStorage?.getItem('edu.desk.webTts') === '1'
-    } catch {
-      return false
-    }
-  })
+  const [ttsEnabled, setTtsEnabled] = useState<boolean>(() => getWebTtsEnabled())
   const [error, setError] = useState<string | null>(null)
 
   // 开题表单状态
@@ -296,9 +297,11 @@ export default function Desk() {
     }
   }, [isStudent])
 
-  // 组件卸载时停止浏览器朗读
+  // 组件卸载时停止浏览器朗读，并与翻译/核对面板的播报开关保持双向同步
   useEffect(() => {
+    const unsub = subscribeWebTts((enabled) => setTtsEnabled(enabled))
     return () => {
+      unsub()
       stopDeskSpeech()
     }
   }, [])
@@ -730,11 +733,12 @@ export default function Desk() {
   const handleToggleTts = () => {
     setTtsEnabled((prev) => {
       const next = !prev
-      if (!next) stopDeskSpeech()
-      try {
-        window.localStorage?.setItem('edu.desk.webTts', next ? '1' : '0')
-      } catch {
-        /* ignore */
+      setWebTtsEnabled(next)
+      if (!next) {
+        stopDeskSpeech()
+      } else {
+        // 在点击手势内立刻轻声播报确认，同时解锁 Safari/Chrome 异步回调语音权限
+        speakDeskText('语音播报已开启')
       }
       return next
     })

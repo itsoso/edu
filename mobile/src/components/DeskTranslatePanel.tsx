@@ -17,7 +17,12 @@ import {
   DeskTranslationResult,
 } from '../lib/api'
 import { NormalizedBox } from '../lib/deskPacing'
-import { deskVoiceNative } from '../lib/deskVoice'
+import {
+  deskVoiceNative,
+  loadDeskVoicePrefs,
+  saveDeskVoicePrefs,
+  subscribeDeskVoicePrefs,
+} from '../lib/deskVoice'
 import MathText from './MathText'
 
 export type MobileTranslateCropRequest = {
@@ -130,6 +135,10 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   const dictatingForRef = useRef<'check' | 'ask' | null>(null)
   const dictationTokenRef = useRef(0)
   const savingMistakeRef = useRef<Record<number, boolean>>({})
+  const voicePrefsCacheRef = useRef<{ ttsEnabled: boolean; wakeListeningEnabled: boolean }>({
+    ttsEnabled: false,
+    wakeListeningEnabled: false,
+  })
   const ttsAutoRef = useRef(ttsAuto)
   ttsAutoRef.current = ttsAuto
   const checkNoteRef = useRef(checkNote)
@@ -151,11 +160,24 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
 
   useEffect(() => {
     mountedRef.current = true
+    void loadDeskVoicePrefs().then((prefs) => {
+      if (mountedRef.current) {
+        voicePrefsCacheRef.current = prefs
+        setTtsAuto(Boolean(prefs.ttsEnabled))
+      }
+    })
+    const unsubPrefs = subscribeDeskVoicePrefs((prefs) => {
+      if (mountedRef.current) {
+        voicePrefsCacheRef.current = prefs
+        setTtsAuto(Boolean(prefs.ttsEnabled))
+      }
+    })
     const sub = AppState.addEventListener('change', (next) => {
       appActiveRef.current = next !== 'background'
       if (next === 'background') releaseDictation()
     })
     return () => {
+      unsubPrefs()
       mountedRef.current = false
       reqGenRef.current += 1
       releaseDictation()
@@ -284,6 +306,13 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
           setError(null)
           if (isAuto) {
             setAutoHint(`已自动同步新页 · ${new Date().toLocaleTimeString()}`)
+          }
+          if (ttsAutoRef.current && deskVoiceNative.isSupported && res.translation.legible) {
+            const spoken =
+              res.translation.summary ||
+              res.translation.paragraphs[0]?.zh ||
+              ''
+            if (spoken) deskVoiceNative.speak(spoken, { rate: 0.48, volume: 0.9 })
           }
         }
       } catch (e: any) {
@@ -663,12 +692,18 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
         </Pressable>
         {deskVoiceNative.isSupported && (
           <Pressable
-            onPress={() =>
-              setTtsAuto((v) => {
-                if (v) deskVoiceNative.stopSpeaking()
-                return !v
-              })
-            }
+            onPress={() => {
+              const next = !ttsAutoRef.current
+              const updated = { ...voicePrefsCacheRef.current, ttsEnabled: next }
+              voicePrefsCacheRef.current = updated
+              setTtsAuto(next)
+              void saveDeskVoicePrefs(updated)
+              if (!next) {
+                deskVoiceNative.stopSpeaking()
+              } else {
+                deskVoiceNative.speak('语音播报已开启', { rate: 0.48, volume: 0.9 })
+              }
+            }}
             style={[styles.chip, ttsAuto && styles.autoOnChip]}
           >
             <Text style={[styles.chipText, ttsAuto && styles.autoOnText]}>
@@ -1008,7 +1043,23 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
 
           {result.legible && (result.title || result.summary) ? (
             <View style={styles.summaryBox}>
-              {!!result.title && <Text style={styles.summaryTitle}>{result.title}</Text>}
+              <View style={styles.topRow}>
+                <Text style={styles.summaryTitle}>{result.title || '📌 译文摘要'}</Text>
+                {deskVoiceNative.isSupported && (
+                  <Pressable
+                    onPress={() =>
+                      deskVoiceNative.speak(
+                        result.summary ||
+                          result.paragraphs.map((p) => p.zh).filter(Boolean).join('。'),
+                        { rate: 0.48, volume: 0.9 }
+                      )
+                    }
+                    style={styles.chip}
+                  >
+                    <Text style={styles.chipText}>🔊 播报译文</Text>
+                  </Pressable>
+                )}
+              </View>
               {!!result.summary && (
                 <MathText
                   text={`📌 核心大意：${result.summary}`}
@@ -1050,7 +1101,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                     key={`${g.word}-${i}`}
                     onPress={() => {
                       if (deskVoiceNative.isSupported) {
-                        deskVoiceNative.speak(g.word, { rate: 0.48, volume: 0.9 })
+                        deskVoiceNative.speakEnglish(g.word, { rate: 0.46, volume: 0.92 })
                       }
                     }}
                     style={styles.glossCard}

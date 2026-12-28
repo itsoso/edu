@@ -74,6 +74,7 @@ import {
   ParsedVoiceCommand,
   parseVoiceCommand,
   saveDeskVoicePrefs,
+  subscribeDeskVoicePrefs,
 } from '../lib/deskVoice'
 import DeskCameraPairingPanel from '../components/DeskCameraPairingPanel'
 import DeskCleanCropModal from '../components/DeskCleanCropModal'
@@ -425,6 +426,13 @@ export default function DeskScreen({ navigation, route }: any) {
     void saveDeskVoicePrefs(next)
   }, [])
 
+  useEffect(() => {
+    return subscribeDeskVoicePrefs((next) => {
+      voicePrefsRef.current = next
+      setVoicePrefs(next)
+    })
+  }, [])
+
   const startWakeListeningIfEligible = useCallback(async () => {
     if (!deskVoiceNative.isSupported || voiceStartingRef.current) return
     const cur = sessionRef.current
@@ -532,7 +540,21 @@ export default function DeskScreen({ navigation, route }: any) {
     }
   }, [showToastNotice, startWakeListeningIfEligible])
 
-  // 严格隐私与心流守卫：暂停/未开题/退后台立刻释放麦克风并静音；开启免唤醒且做题中自动挂起监听
+  // 严格隐私守卫：仅当真正暂停或结束会话时立刻静音并释放麦克风（绝不因未开题/免开题查作业而打断正在朗读的语音播报！）
+  useEffect(() => {
+    if (!deskVoiceNative.isSupported) return
+    if (session?.paused || session?.ended) {
+      if (voiceWakeResumeTimerRef.current) {
+        clearTimeout(voiceWakeResumeTimerRef.current)
+        voiceWakeResumeTimerRef.current = null
+      }
+      deskVoiceNative.stopSpeaking()
+      deskVoiceNative.stopListening()
+      deskVoiceNative.setDictationOwner(null)
+    }
+  }, [session?.paused, session?.ended])
+
+  // 免唤醒监听心流守卫：仅管理麦克风唤醒监听，不误杀翻译/作业核对语音播报
   useEffect(() => {
     if (!deskVoiceNative.isSupported) return
     const canListen = Boolean(
@@ -547,12 +569,7 @@ export default function DeskScreen({ navigation, route }: any) {
         clearTimeout(voiceWakeResumeTimerRef.current)
         voiceWakeResumeTimerRef.current = null
       }
-      if (
-        deskVoiceNative.getDictationOwner() !== 'translate_panel' ||
-        session?.paused ||
-        session?.ended
-      ) {
-        deskVoiceNative.stopSpeaking()
+      if (deskVoiceNative.getDictationOwner() !== 'translate_panel') {
         deskVoiceNative.stopListening()
       }
       return
@@ -581,7 +598,8 @@ export default function DeskScreen({ navigation, route }: any) {
       deskVoiceNative.stopSpeaking()
       showToastNotice('🔇 已切回静默模式', 2000)
     } else {
-      showToastNotice('🔊 轻语音已开启：收到提示会轻声读给你听', 2600)
+      deskVoiceNative.speak('语音播报已开启', { rate: 0.48, volume: 0.9 })
+      showToastNotice('🔊 轻语音已开启：收到提示或作业核对会轻声读给你听', 2600)
     }
   }, [showToastNotice, updateVoicePrefs])
 

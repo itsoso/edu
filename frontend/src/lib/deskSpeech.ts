@@ -183,7 +183,115 @@ export function isWebSpeechSupported(): boolean {
   )
 }
 
+const WEB_TTS_STORAGE_KEY = 'edu.desk.webTts'
+const webTtsListeners = new Set<(enabled: boolean) => void>()
+let activeUtterance: SpeechSynthesisUtterance | null = null
+let pendingSpeakTimer: number | null = null
+let speechGen = 0
+
+export function getWebTtsEnabled(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.localStorage?.getItem(WEB_TTS_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+export function setWebTtsEnabled(enabled: boolean): void {
+  try {
+    window.localStorage?.setItem(WEB_TTS_STORAGE_KEY, enabled ? '1' : '0')
+  } catch {
+    /* ignore */
+  }
+  webTtsListeners.forEach((fn) => {
+    try {
+      fn(enabled)
+    } catch {
+      /* ignore */
+    }
+  })
+}
+
+export function subscribeWebTts(listener: (enabled: boolean) => void): () => void {
+  webTtsListeners.add(listener)
+  return () => {
+    webTtsListeners.delete(listener)
+  }
+}
+
+function pickWebVoice(langPrefix: string): SpeechSynthesisVoice | null {
+  try {
+    const voices = window.speechSynthesis.getVoices?.() || []
+    if (!voices.length) return null
+    const lower = langPrefix.toLowerCase()
+    const exact = voices.find((v) => v.lang?.toLowerCase() === lower && v.localService)
+    if (exact) return exact
+    const exactAny = voices.find((v) => v.lang?.toLowerCase() === lower)
+    if (exactAny) return exactAny
+    const short = lower.split('-')[0]
+    return voices.find((v) => v.lang?.toLowerCase().startsWith(short)) || null
+  } catch {
+    return null
+  }
+}
+
+function queueWebUtterance(text: string, lang: string, rate: number, volume: number): void {
+  if (!isWebSpeechSupported() || !text) return
+  const synth = window.speechSynthesis
+  const gen = ++speechGen
+  if (pendingSpeakTimer !== null) {
+    window.clearTimeout(pendingSpeakTimer)
+    pendingSpeakTimer = null
+  }
+
+  const start = () => {
+    if (gen !== speechGen) return
+    try {
+      // 恢复 Chrome / Safari 可能暂停的语音队列，避免静默卡死
+      if (synth.paused) synth.resume()
+      const utter = new window.SpeechSynthesisUtterance(text)
+      utter.lang = lang
+      utter.rate = rate
+      utter.volume = volume
+      const matchedVoice = pickWebVoice(lang)
+      if (matchedVoice) utter.voice = matchedVoice
+      activeUtterance = utter
+      utter.onend = () => {
+        if (activeUtterance === utter) activeUtterance = null
+      }
+      utter.onerror = () => {
+        if (activeUtterance === utter) activeUtterance = null
+      }
+      synth.speak(utter)
+      if (synth.paused) synth.resume()
+    } catch {
+      activeUtterance = null
+    }
+  }
+
+  try {
+    // 规避 Chrome/Safari 同步 cancel() 紧跟 speak() 静默吞掉新朗读的经典缺陷
+    if (synth.speaking || synth.pending) {
+      synth.cancel()
+      pendingSpeakTimer = window.setTimeout(() => {
+        pendingSpeakTimer = null
+        start()
+      }, 45)
+    } else {
+      start()
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 export function stopDeskSpeech(): void {
+  speechGen += 1
+  if (pendingSpeakTimer !== null) {
+    window.clearTimeout(pendingSpeakTimer)
+    pendingSpeakTimer = null
+  }
+  activeUtterance = null
   if (!isWebSpeechSupported()) return
   try {
     window.speechSynthesis.cancel()
@@ -196,16 +304,7 @@ export function speakDeskText(raw: string): void {
   if (!isWebSpeechSupported()) return
   const spoken = mathTextToSpeech(raw)
   if (!spoken) return
-  try {
-    window.speechSynthesis.cancel()
-    const utter = new window.SpeechSynthesisUtterance(spoken)
-    utter.lang = 'zh-CN'
-    utter.rate = 0.95
-    utter.volume = 0.85
-    window.speechSynthesis.speak(utter)
-  } catch {
-    /* ignore */
-  }
+  queueWebUtterance(spoken, 'zh-CN', 0.96, 0.9)
 }
 
 export function speakEnglishText(raw: string): void {
@@ -215,16 +314,7 @@ export function speakEnglishText(raw: string): void {
     .replace(/\s+/g, ' ')
     .trim()
   if (!clean) return
-  try {
-    window.speechSynthesis.cancel()
-    const utter = new window.SpeechSynthesisUtterance(clean)
-    utter.lang = 'en-US'
-    utter.rate = 0.92
-    utter.volume = 0.9
-    window.speechSynthesis.speak(utter)
-  } catch {
-    /* ignore */
-  }
+  queueWebUtterance(clean, 'en-US', 0.92, 0.92)
 }
 
 type BrowserSpeechRecognitionCtor = new () => {

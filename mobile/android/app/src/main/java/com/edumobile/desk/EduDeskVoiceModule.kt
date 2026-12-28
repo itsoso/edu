@@ -37,6 +37,8 @@ class EduDeskVoiceModule(private val reactCtx: ReactApplicationContext) :
 
   @Volatile private var ttsReady = false
   private var tts: TextToSpeech? = null
+  private data class PendingSpeech(val text: String, val rate: Float, val volume: Float, val lang: String?)
+  @Volatile private var pendingSpeech: PendingSpeech? = null
   private var speechRecognizer: SpeechRecognizer? = null
   private var listening = false
   private var activeMode = "oneshot"
@@ -52,9 +54,16 @@ class EduDeskVoiceModule(private val reactCtx: ReactApplicationContext) :
     try {
       tts = TextToSpeech(reactCtx.applicationContext) { status ->
         if (status == TextToSpeech.SUCCESS) {
-          val langRes = tts?.setLanguage(Locale.SIMPLIFIED_CHINESE)
+          val engine = tts
+          var langRes = engine?.setLanguage(Locale.SIMPLIFIED_CHINESE) ?: TextToSpeech.LANG_NOT_SUPPORTED
+          if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+            langRes = engine?.setLanguage(Locale.CHINESE) ?: TextToSpeech.LANG_NOT_SUPPORTED
+          }
+          if (langRes == TextToSpeech.LANG_MISSING_DATA || langRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+            langRes = engine?.setLanguage(Locale.getDefault()) ?: TextToSpeech.LANG_NOT_SUPPORTED
+          }
           ttsReady = langRes != TextToSpeech.LANG_MISSING_DATA && langRes != TextToSpeech.LANG_NOT_SUPPORTED
-          tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+          engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
               emitEvent { it.putString("type", "tts_start") }
             }
@@ -81,6 +90,11 @@ class EduDeskVoiceModule(private val reactCtx: ReactApplicationContext) :
               }
             }
           })
+          val queued = pendingSpeech
+          pendingSpeech = null
+          if (queued != null && ttsReady) {
+            speakNow(queued.text, queued.rate, queued.volume, queued.lang)
+          }
         }
       }
     } catch (_: Exception) {
@@ -112,6 +126,8 @@ class EduDeskVoiceModule(private val reactCtx: ReactApplicationContext) :
 
   override fun invalidate() {
     listenerCount = 0
+    ttsReady = false
+    pendingSpeech = null
     stopSpeaking()
     mainHandler.post {
       teardownRecognizerLocked(emitStop = false, reason = "invalidate")
@@ -139,16 +155,18 @@ class EduDeskVoiceModule(private val reactCtx: ReactApplicationContext) :
     promise.resolve(map)
   }
 
-  @ReactMethod
-  fun speak(text: String, options: ReadableMap?) {
-    val trimmed = text.trim()
-    if (trimmed.isEmpty()) return
-    val rawRate = if (options?.hasKey("rate") == true) options.getDouble("rate").toFloat() else 0.48f
-    // iOS AVSpeech default ~0.48 maps cleanly to Android TTS ~0.95x natural speed
-    val androidRate = (rawRate * 2.0f).coerceIn(0.65f, 1.35f)
-    val volume = if (options?.hasKey("volume") == true) options.getDouble("volume").toFloat().coerceIn(0.1f, 1.0f) else 0.85f
+  private fun speakNow(trimmed: String, androidRate: Float, volume: Float, lang: String?) {
     val engine = tts ?: return
     try {
+      val locale = if (lang != null && lang.startsWith("en", ignoreCase = true)) {
+        Locale.US
+      } else {
+        Locale.SIMPLIFIED_CHINESE
+      }
+      val lr = engine.setLanguage(locale)
+      if (lr == TextToSpeech.LANG_MISSING_DATA || lr == TextToSpeech.LANG_NOT_SUPPORTED) {
+        engine.setLanguage(Locale.getDefault())
+      }
       engine.setSpeechRate(androidRate)
       val params = Bundle().apply {
         putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume)
@@ -159,7 +177,25 @@ class EduDeskVoiceModule(private val reactCtx: ReactApplicationContext) :
   }
 
   @ReactMethod
+  fun speak(text: String, options: ReadableMap?) {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return
+    val rawRate = if (options?.hasKey("rate") == true) options.getDouble("rate").toFloat() else 0.48f
+    // iOS AVSpeech default ~0.48 maps cleanly to Android TTS ~0.95x natural speed
+    val androidRate = (rawRate * 2.0f).coerceIn(0.65f, 1.35f)
+    val volume = if (options?.hasKey("volume") == true) options.getDouble("volume").toFloat().coerceIn(0.1f, 1.0f) else 0.9f
+    val lang = if (options?.hasKey("lang") == true) options.getString("lang") else null
+    if (!ttsReady) {
+      pendingSpeech = PendingSpeech(trimmed, androidRate, volume, lang)
+      if (tts == null) initTts()
+      return
+    }
+    speakNow(trimmed, androidRate, volume, lang)
+  }
+
+  @ReactMethod
   fun stopSpeaking() {
+    pendingSpeech = null
     try {
       tts?.stop()
     } catch (_: Exception) {

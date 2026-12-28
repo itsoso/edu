@@ -30,7 +30,7 @@ const VOICE_PREFS_KEY = 'edu.desk.voicePrefs.v1'
 
 type NativeVoiceModuleType = {
   getCapabilities: () => Promise<DeskVoiceCapabilities>
-  speak: (text: string, options: { rate?: number; volume?: number }) => void
+  speak: (text: string, options: { rate?: number; volume?: number; lang?: string }) => void
   stopSpeaking: () => void
   startListening: (options: {
     mode: 'oneshot' | 'wake'
@@ -48,6 +48,7 @@ const rawVoiceModule: NativeVoiceModuleType | undefined =
 
 const voiceEmitter = rawVoiceModule ? new NativeEventEmitter(rawVoiceModule as any) : null
 let activeDictationOwner: string | null = null
+const voicePrefsListeners = new Set<(prefs: DeskVoicePrefs) => void>()
 
 function findMatchingBrace(s: string, openBrace: number): number {
   if (s[openBrace] !== '{') return -1
@@ -359,10 +360,24 @@ export async function loadDeskVoicePrefs(): Promise<DeskVoicePrefs> {
 }
 
 export async function saveDeskVoicePrefs(prefs: DeskVoicePrefs): Promise<void> {
+  voicePrefsListeners.forEach((fn) => {
+    try {
+      fn(prefs)
+    } catch {
+      /* ignore */
+    }
+  })
   try {
     await AsyncStorage.setItem(VOICE_PREFS_KEY, JSON.stringify(prefs))
   } catch {
     /* ignore storage errors */
+  }
+}
+
+export function subscribeDeskVoicePrefs(listener: (prefs: DeskVoicePrefs) => void): () => void {
+  voicePrefsListeners.add(listener)
+  return () => {
+    voicePrefsListeners.delete(listener)
   }
 }
 
@@ -388,17 +403,24 @@ export const deskVoiceNative = {
     }
   },
 
-  speak(text: string, opts?: { rate?: number; volume?: number }): void {
-    const spoken = mathTextToSpeech(text)
+  speak(text: string, opts?: { rate?: number; volume?: number; lang?: 'zh-CN' | 'en-US' }): void {
+    const spoken = opts?.lang === 'en-US'
+      ? String(text || '').replace(/\$[^$]*\$/g, ' ').replace(/\s+/g, ' ').trim()
+      : mathTextToSpeech(text)
     if (!spoken || !rawVoiceModule) return
     try {
       rawVoiceModule.speak(spoken, {
         rate: opts?.rate ?? 0.48,
-        volume: opts?.volume ?? 0.85,
+        volume: opts?.volume ?? 0.9,
+        ...(opts?.lang ? { lang: opts.lang } : {}),
       })
     } catch {
       /* ignore */
     }
+  },
+
+  speakEnglish(text: string, opts?: { rate?: number; volume?: number }): void {
+    this.speak(text, { rate: opts?.rate ?? 0.46, volume: opts?.volume ?? 0.9, lang: 'en-US' })
   },
 
   stopSpeaking(): void {

@@ -7,12 +7,15 @@ import {
 } from '../api'
 import MathText from './MathText'
 import {
+  getWebTtsEnabled,
   isWebDictationSupported,
   isWebSpeechSupported,
+  setWebTtsEnabled,
   speakDeskText,
   speakEnglishText,
   startWebDictation,
   stopDeskSpeech,
+  subscribeWebTts,
 } from '../lib/deskSpeech'
 
 export type TranslateCropRequest = {
@@ -67,7 +70,7 @@ export default function DeskWebTranslatePanel({
   const [bilingual, setBilingual] = useState(true)
   const [autoFollow, setAutoFollow] = useState(false)
   const [autoCheck, setAutoCheck] = useState(false)
-  const [ttsAuto, setTtsAuto] = useState(false)
+  const [ttsAuto, setTtsAuto] = useState<boolean>(() => getWebTtsEnabled())
   const [autoHint, setAutoHint] = useState<string>('')
   const [loading, setLoading] = useState(false)
   const [hdWaiting, setHdWaiting] = useState(false)
@@ -108,7 +111,9 @@ export default function DeskWebTranslatePanel({
 
   useEffect(() => {
     mountedRef.current = true
+    const unsubTts = subscribeWebTts((enabled) => setTtsAuto(enabled))
     return () => {
+      unsubTts()
       mountedRef.current = false
       reqGenRef.current += 1
       dictationHandleRef.current?.cancel()
@@ -203,6 +208,13 @@ export default function DeskWebTranslatePanel({
           setError(null)
           if (isAuto) {
             setAutoHint(`已自动同步新页 · ${new Date().toLocaleTimeString()}`)
+          }
+          if (ttsAutoRef.current && res.translation.legible) {
+            const spoken =
+              res.translation.summary ||
+              res.translation.paragraphs[0]?.zh ||
+              ''
+            if (spoken) speakDeskText(spoken)
           }
         }
       } catch (e: any) {
@@ -581,8 +593,14 @@ export default function DeskWebTranslatePanel({
               type="button"
               onClick={() =>
                 setTtsAuto((v) => {
-                  if (v) stopDeskSpeech()
-                  return !v
+                  const next = !v
+                  setWebTtsEnabled(next)
+                  if (!next) {
+                    stopDeskSpeech()
+                  } else {
+                    speakDeskText('语音播报已开启')
+                  }
+                  return next
                 })
               }
               className={`rounded-lg border px-2.5 py-1 transition ${
@@ -958,9 +976,26 @@ export default function DeskWebTranslatePanel({
           {/* 核心主旨 */}
           {(result.title || result.summary) && result.legible && (
             <div className="rounded-xl border border-emerald-400/25 bg-[#112f27] px-3.5 py-2.5 space-y-1">
-              {result.title && (
-                <div className="text-xs font-semibold text-emerald-200">{result.title}</div>
-              )}
+              <div className="flex items-center justify-between gap-2">
+                {result.title ? (
+                  <div className="text-xs font-semibold text-emerald-200">{result.title}</div>
+                ) : (
+                  <span className="text-xs font-semibold text-emerald-200">📌 译文摘要</span>
+                )}
+                {speechOk && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      speakDeskText(
+                        result.summary || result.paragraphs.map((p) => p.zh).filter(Boolean).join('。')
+                      )
+                    }
+                    className="rounded-md border border-[#2d5d51] bg-[#12322a] px-2 py-0.5 text-[11px] text-[#cbe7da]"
+                  >
+                    🔊 播报译文
+                  </button>
+                )}
+              </div>
               {result.summary && (
                 <div className="text-xs leading-relaxed text-[#daf2e4]">
                   <span className="font-semibold text-emerald-300">📌 核心大意：</span>

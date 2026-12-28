@@ -2220,4 +2220,102 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       expect(screen.getByText('✓ 已收错题本 #88')).toBeInTheDocument()
     })
   })
+
+  it('Build 57: Web 语音播报支持全局开关同步、开启即时试播与 Chrome/Safari cancel+speak 防吞音', async () => {
+    const speakCalls: Array<{ text: string; lang: string }> = []
+    let speakingFlag = false
+    const mockCancel = vi.fn(() => {
+      speakingFlag = false
+    })
+    const mockResume = vi.fn()
+    const mockSpeak = vi.fn((utt: any) => {
+      speakingFlag = true
+      speakCalls.push({ text: utt.text, lang: utt.lang })
+    })
+    class MockUtterance {
+      text: string
+      lang = 'zh-CN'
+      rate = 1
+      volume = 1
+      voice: any = null
+      onend: any = null
+      onerror: any = null
+      constructor(t: string) {
+        this.text = t
+      }
+    }
+    const origSynth = window.speechSynthesis
+    const origUtter = window.SpeechSynthesisUtterance
+    Object.defineProperty(window, 'speechSynthesis', {
+      configurable: true,
+      value: {
+        get speaking() {
+          return speakingFlag
+        },
+        pending: false,
+        paused: true,
+        cancel: mockCancel,
+        resume: mockResume,
+        speak: mockSpeak,
+        getVoices: () => [{ lang: 'zh-CN', localService: true, name: 'Ting-Ting' }],
+      },
+    })
+    Object.defineProperty(window, 'SpeechSynthesisUtterance', {
+      configurable: true,
+      value: MockUtterance,
+    })
+
+    try {
+      const { getWebTtsEnabled, setWebTtsEnabled, speakDeskText } = await import('../../lib/deskSpeech')
+      setWebTtsEnabled(false)
+
+      vi.spyOn(api, 'checkDeskWork').mockResolvedValue({
+        ok: true,
+        status: 'ok',
+        latency_ms: 900,
+        check: {
+          legible: true,
+          subject: '英语',
+          overall_summary: '第一题选 B 有误。',
+          items: [
+            {
+              question_ref: '第 1 题',
+              question_summary: 'He ___ to Beijing.',
+              detected_answer: '手写 B',
+              verdict: 'incorrect',
+              feedback: '这里不能选 B。',
+              hint: '注意区分 been 和 gone。',
+              correct_explanation: '选 C。',
+            },
+          ],
+        },
+      })
+
+      render(
+        <DeskWebTranslatePanel
+          sessionId="desk_tts_57"
+          cameraConnected
+          paused={false}
+        />
+      )
+
+      // 点击开启面板播报 -> 同步持久化全局开关并立即试播确认
+      fireEvent.click(screen.getByRole('button', { name: '🔇 播报' }))
+      expect(getWebTtsEnabled()).toBe(true)
+      expect(screen.getByRole('button', { name: '🔊 播报 · 开' })).toBeInTheDocument()
+      expect(mockResume).toHaveBeenCalled()
+      expect(speakCalls.some((c) => c.text.includes('语音播报已开启'))).toBe(true)
+
+      // 正在朗读时再次触发 speakDeskText -> 先 cancel 再延迟入队，不丢弃新朗读
+      vi.useFakeTimers()
+      speakDeskText('新的中文反馈')
+      expect(mockCancel).toHaveBeenCalled()
+      vi.advanceTimersByTime(60)
+      expect(speakCalls.some((c) => c.text.includes('新的中文反馈'))).toBe(true)
+      vi.useRealTimers()
+    } finally {
+      Object.defineProperty(window, 'speechSynthesis', { configurable: true, value: origSynth })
+      Object.defineProperty(window, 'SpeechSynthesisUtterance', { configurable: true, value: origUtter })
+    }
+  })
 })

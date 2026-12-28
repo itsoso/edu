@@ -2244,7 +2244,7 @@ static NSString *const kDeskVoiceEventName = @"EduDeskVoiceEvent";
 + (instancetype)shared;
 @property (atomic, copy, nullable) void (^eventSink)(NSDictionary *payload);
 @property (atomic, strong, nullable) SFSpeechAudioBufferRecognitionRequest *activeRequest;
-- (void)speakText:(NSString *)text rate:(float)rate volume:(float)volume;
+- (void)speakText:(NSString *)text rate:(float)rate volume:(float)volume lang:(nullable NSString *)lang;
 - (void)stopSpeaking;
 - (void)startListeningWithMode:(NSString *)mode
               silenceTimeoutMs:(NSInteger)silenceTimeoutMs
@@ -2259,6 +2259,7 @@ static NSString *const kDeskVoiceEventName = @"EduDeskVoiceEvent";
 @implementation EduDeskVoiceCoordinator {
   dispatch_queue_t _voiceQueue;
   AVSpeechSynthesizer *_synthesizer;
+  AVSpeechUtterance *_currentUtterance;
   AVAudioEngine *_audioEngine;
   SFSpeechRecognizer *_recognizer;
   SFSpeechRecognitionTask *_recognitionTask;
@@ -2344,30 +2345,45 @@ static NSString *const kDeskVoiceEventName = @"EduDeskVoiceEvent";
   [self stopListeningWithReason:@"background"];
 }
 
-- (AVSpeechSynthesisVoice *)preferredChineseVoice {
+- (AVSpeechSynthesisVoice *)preferredVoiceForLanguage:(nullable NSString *)lang text:(NSString *)text {
+  NSString *targetLang = (lang.length > 0) ? lang : @"zh-CN";
+  if (lang.length == 0) {
+    // 纯 ASCII 英文单词/句默认切英文音色
+    BOOL hasCJK = NO;
+    for (NSUInteger i = 0; i < text.length; i++) {
+      unichar ch = [text characterAtIndex:i];
+      if (ch >= 0x4E00 && ch <= 0x9FFF) {
+        hasCJK = YES;
+        break;
+      }
+    }
+    if (!hasCJK) {
+      targetLang = @"en-US";
+    }
+  }
+  NSString *prefix = [targetLang hasPrefix:@"en"] ? @"en-US" : @"zh-CN";
+  NSString *altPrefix = [targetLang hasPrefix:@"en"] ? @"en_US" : @"zh_CN";
   NSArray<AVSpeechSynthesisVoice *> *voices = [AVSpeechSynthesisVoice speechVoices];
   AVSpeechSynthesisVoice *enhanced = nil;
-  AVSpeechSynthesisVoice *fallback = nil;
+  AVSpeechSynthesisVoice *standard = nil;
   for (AVSpeechSynthesisVoice *v in voices) {
-    if (![v.language hasPrefix:@"zh-CN"] && ![v.language hasPrefix:@"zh_CN"]) {
+    if (![v.language hasPrefix:prefix] && ![v.language hasPrefix:altPrefix]) {
       continue;
     }
-    if (!fallback) {
-      fallback = v;
-    }
-    if (@available(iOS 16.0, *)) {
-      if (v.quality == AVSpeechSynthesisVoiceQualityPremium) {
-        return v;
-      }
+    // 跳过部分 iOS 17/18 上未下载到本地的 Siri Premium 占位音色（会静默无声）
+    if ([v.identifier containsString:@".siri."]) {
+      continue;
     }
     if (v.quality == AVSpeechSynthesisVoiceQualityEnhanced && !enhanced) {
       enhanced = v;
+    } else if (!standard) {
+      standard = v;
     }
   }
-  return enhanced ?: (fallback ?: [AVSpeechSynthesisVoice voiceWithLanguage:@"zh-CN"]);
+  return enhanced ?: (standard ?: [AVSpeechSynthesisVoice voiceWithLanguage:prefix]);
 }
 
-- (void)speakText:(NSString *)text rate:(float)rate volume:(float)volume {
+- (void)speakText:(NSString *)text rate:(float)rate volume:(float)volume lang:(nullable NSString *)lang {
   NSString *trimmed = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
   if (trimmed.length == 0) {
     return;
@@ -2379,7 +2395,7 @@ static NSString *const kDeskVoiceEventName = @"EduDeskVoiceEvent";
   uint64_t gen = _ttsGen.fetch_add(1) + 1;
   float safeRate = fmaxf(AVSpeechUtteranceMinimumSpeechRate,
                          fminf(AVSpeechUtteranceMaximumSpeechRate, rate > 0 ? rate : 0.48f));
-  float safeVol = fmaxf(0.1f, fminf(1.0f, volume > 0 ? volume : 0.85f));
+  float safeVol = fmaxf(0.1f, fminf(1.0f, volume > 0 ? volume : 0.9f));
 
   dispatch_async(dispatch_get_main_queue(), ^{
     if (self->_ttsGen.load() != gen) {
@@ -2387,27 +2403,55 @@ static NSString *const kDeskVoiceEventName = @"EduDeskVoiceEvent";
     }
     NSError *sessErr = nil;
     AVAudioSession *session = [AVAudioSession sharedInstance];
-    [session setCategory:AVAudioSessionCategoryPlayback
-             withOptions:AVAudioSessionCategoryOptionDuckOthers | AVAudioSessionCategoryOptionMixWithOthers
-                   error:&sessErr];
+    BOOL ok = [session setCategory:AVAudioSessionCategoryPlayback
+                              mode:AVAudioSessionModeSpokenAudio
+                           options:AVAudioSessionCategoryOptionDuckOthers | AVAudioSessionCategoryOptionMixWithOthers
+                             error:&sessErr];
+    if (!ok) {
+      sessErr = nil;
+      [session setCategory:AVAudioSessionCategoryPlayback error:&sessErr];
+    }
+    sessErr = nil;
     [session setActive:YES error:&sessErr];
 
     if (!self->_synthesizer) {
       self->_synthesizer = [[AVSpeechSynthesizer alloc] init];
       self->_synthesizer.delegate = self;
-    }
-    if (self->_synthesizer.isSpeaking) {
-      [self->_synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+      if (@available(iOS 13.0, *)) {
+        self->_synthesizer.usesApplicationAudioSession = YES;
+      }
     }
 
-    AVSpeechUtterance *utt = [AVSpeechUtterance speechUtteranceWithString:trimmed];
-    utt.voice = [self preferredChineseVoice];
-    utt.rate = safeRate;
-    utt.volume = safeVol;
-    utt.pitchMultiplier = 1.02f;
-    self->_speaking.store(true);
-    [self emitEvent:@{ @"type": @"tts_start" }];
-    [self->_synthesizer speakUtterance:utt];
+    BOOL needDelay = NO;
+    if (self->_synthesizer.isSpeaking || self->_synthesizer.isPaused) {
+      self->_currentUtterance = nil;
+      [self->_synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+      needDelay = YES;
+    }
+
+    dispatch_block_t startBlock = ^{
+      if (self->_ttsGen.load() != gen) {
+        return;
+      }
+      AVSpeechUtterance *utt = [AVSpeechUtterance speechUtteranceWithString:trimmed];
+      utt.voice = [self preferredVoiceForLanguage:lang text:trimmed];
+      utt.rate = safeRate;
+      utt.volume = safeVol;
+      utt.pitchMultiplier = 1.02f;
+      self->_currentUtterance = utt;
+      self->_speaking.store(true);
+      [self emitEvent:@{ @"type": @"tts_start" }];
+      [self->_synthesizer speakUtterance:utt];
+    };
+
+    if (needDelay) {
+      // 规避 iOS 16+ 同帧 stopSpeaking + speakUtterance 静默吞音缺陷
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_MSEC)),
+                     dispatch_get_main_queue(),
+                     startBlock);
+    } else {
+      startBlock();
+    }
   });
 }
 
@@ -2415,7 +2459,8 @@ static NSString *const kDeskVoiceEventName = @"EduDeskVoiceEvent";
   _ttsGen.fetch_add(1);
   _speaking.store(false);
   dispatch_async(dispatch_get_main_queue(), ^{
-    BOOL wasSpeaking = (self->_synthesizer && self->_synthesizer.isSpeaking);
+    BOOL wasSpeaking = (self->_synthesizer && (self->_synthesizer.isSpeaking || self->_synthesizer.isPaused));
+    self->_currentUtterance = nil;
     if (wasSpeaking) {
       [self->_synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
     }
@@ -2428,12 +2473,20 @@ static NSString *const kDeskVoiceEventName = @"EduDeskVoiceEvent";
 
 - (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer
     didFinishSpeechUtterance:(AVSpeechUtterance *)utterance {
+  if (self->_currentUtterance && self->_currentUtterance != utterance) {
+    return;
+  }
+  self->_currentUtterance = nil;
   _speaking.store(false);
   [self emitEvent:@{ @"type": @"tts_finish", @"cancelled": @NO }];
 }
 
 - (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer
     didCancelSpeechUtterance:(AVSpeechUtterance *)utterance {
+  if (self->_currentUtterance && self->_currentUtterance != utterance) {
+    return;
+  }
+  self->_currentUtterance = nil;
   _speaking.store(false);
   [self emitEvent:@{ @"type": @"tts_finish", @"cancelled": @YES }];
 }
@@ -2852,8 +2905,9 @@ RCT_EXPORT_METHOD(getCapabilities:(RCTPromiseResolveBlock)resolve
 
 RCT_EXPORT_METHOD(speak:(NSString *)text options:(NSDictionary *)options) {
   float rate = options[@"rate"] ? [options[@"rate"] floatValue] : 0.48f;
-  float volume = options[@"volume"] ? [options[@"volume"] floatValue] : 0.85f;
-  [[EduDeskVoiceCoordinator shared] speakText:text rate:rate volume:volume];
+  float volume = options[@"volume"] ? [options[@"volume"] floatValue] : 0.9f;
+  NSString *lang = [options[@"lang"] isKindOfClass:[NSString class]] ? options[@"lang"] : nil;
+  [[EduDeskVoiceCoordinator shared] speakText:text rate:rate volume:volume lang:lang];
 }
 
 RCT_EXPORT_METHOD(stopSpeaking) {
