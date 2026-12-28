@@ -5,6 +5,7 @@ import {
   ApiError,
   FeynmanAssessment,
   FeynmanMessage,
+  FeynmanSourceContext,
   FeynmanSourceTable,
   FeynmanUnderstood,
 } from '../api'
@@ -36,6 +37,8 @@ export default function Feynman() {
   const [assessment, setAssessment] = useState<FeynmanAssessment | null>(null)
   const [sourceTable, setSourceTable] = useState<FeynmanSourceTable | null>(null)
   const [sourceId, setSourceId] = useState<number | null>(null)
+  const [sourceContext, setSourceContext] = useState<FeynmanSourceContext | null>(null)
+  const [sourceOpen, setSourceOpen] = useState(true)
   const [manualSubject, setManualSubject] = useState<string | null>(null)
   const [manualKp, setManualKp] = useState<string | null>(null)
 
@@ -67,6 +70,7 @@ export default function Feynman() {
           setTopicSeed(data.topic_seed || '')
           setSourceTable(data.source_table)
           setSourceId(data.source_id)
+          setSourceContext(data.source_context || null)
           setManualSubject(data.manual_subject || null)
           setManualKp(data.manual_knowledge_point || null)
         } else {
@@ -86,6 +90,7 @@ export default function Feynman() {
           setSessionId(r.session_id)
           setTopicSeed(r.topic_seed)
           setMaxTurns(r.max_turns || MAX_TURNS_FALLBACK)
+          setSourceContext(r.source_context || null)
           setMessages([{ role: 'ai', content: r.opening_question }])
           setTurnCount(0)
           setStatus('in_progress')
@@ -170,6 +175,9 @@ export default function Feynman() {
       setSessionId(r.session_id)
       setTopicSeed(r.topic_seed)
       setMaxTurns(r.max_turns || MAX_TURNS_FALLBACK)
+      if (r.source_context !== undefined) {
+        setSourceContext(r.source_context || null)
+      }
       setMessages([{ role: 'ai', content: r.opening_question }])
       setTurnCount(0)
       setStatus('in_progress')
@@ -211,6 +219,34 @@ export default function Feynman() {
 
       {/* 对话区 */}
       <div ref={scrollerRef} className="flex-1 space-y-3 overflow-y-auto py-4">
+        {sourceContext && (sourceContext.question || sourceContext.image_url) && (
+          <div className="rounded-xl border border-purple-200 bg-purple-50/70 p-3.5 text-sm">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-purple-900">
+                📄 要讲的原题{sourceContext.subject ? ` · ${sourceContext.subject}` : ''}
+              </span>
+              <button
+                type="button"
+                onClick={() => setSourceOpen((v) => !v)}
+                className="text-xs font-medium text-purple-700 hover:underline"
+              >
+                {sourceOpen ? '收起' : '展开原题'}
+              </button>
+            </div>
+            {sourceOpen && (
+              <div className="mt-2 space-y-2 text-slate-800 leading-relaxed">
+                {sourceContext.question && <MathText text={sourceContext.question} />}
+                {sourceContext.image_url && (
+                  <img
+                    src={sourceContext.image_url}
+                    alt="要讲的原题图片"
+                    className="max-h-52 rounded-lg border border-purple-200 bg-white object-contain"
+                  />
+                )}
+              </div>
+            )}
+          </div>
+        )}
         {loading ? (
           <div className="text-sm text-slate-400">加载中...</div>
         ) : (
@@ -238,6 +274,13 @@ export default function Feynman() {
             onRestart={restart}
             manualSubject={manualSubject}
             manualKp={manualKp}
+            deskRedoPath={
+              sourceTable === 'mistakes' &&
+              sourceId &&
+              (sourceContext?.subject === '数学' || sourceContext?.subject === '科学')
+                ? `/desk?redo_mistake=${sourceId}&redo_mode=fading_1`
+                : null
+            }
           />
         )}
       </div>
@@ -346,12 +389,14 @@ function AssessmentCard({
   onRestart,
   manualSubject,
   manualKp,
+  deskRedoPath,
 }: {
   assessment: FeynmanAssessment
   backPath: string
   onRestart: () => void
   manualSubject: string | null
   manualKp: string | null
+  deskRedoPath?: string | null
 }) {
   const style = UNDERSTOOD_STYLE[assessment.understood] || UNDERSTOOD_STYLE.confused
   const conf = Math.round((assessment.confidence || 0) * 100)
@@ -391,6 +436,14 @@ function AssessmentCard({
         </div>
       )}
       <div className="flex flex-wrap gap-2 pt-1">
+        {deskRedoPath && (
+          <Link
+            to={deskRedoPath}
+            className="rounded-full bg-emerald-700 px-4 py-1.5 text-sm font-medium text-white hover:bg-emerald-800"
+          >
+            🖋️ 去「下一笔」再做一遍
+          </Link>
+        )}
         <button
           onClick={onRestart}
           className="rounded-full border border-slate-300 bg-white px-4 py-1.5 text-sm text-slate-700 hover:bg-slate-50"

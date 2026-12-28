@@ -1605,6 +1605,8 @@ export default function DeskScreen({ navigation, route }: any) {
         const hasImg = Boolean(st.problem?.has_clean_frame)
         if (hasImg) {
           setRailTab('clean')
+        } else if (st.problem?.problem_extract?.problem_text) {
+          setRailTab('extract')
         }
         showToastNotice(
           opts.scaffoldMode === 'solo_0'

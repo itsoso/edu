@@ -1210,6 +1210,8 @@ export const api = {
       opening_question: string
       topic_seed: string
       max_turns: number
+      reused?: boolean
+      source_context?: FeynmanSourceContext | null
     }>('/api/feynman/start', { method: 'POST', body: JSON.stringify(data) }),
   feynmanTurn: (id: number, student_answer: string) =>
     request<{
@@ -2081,8 +2083,16 @@ export type FeynmanSessionSummary = {
 
 export type FeynmanTurn = { role: 'ai' | 'student'; content: string; ts: string }
 
+export type FeynmanSourceContext = {
+  subject: string
+  question: string
+  knowledge_point?: string
+  image_url?: string | null
+}
+
 export type FeynmanSessionFull = FeynmanSessionSummary & {
   conversation: FeynmanTurn[]
+  source_context?: FeynmanSourceContext | null
 }
 
 export type RecentFeynmanKp = {

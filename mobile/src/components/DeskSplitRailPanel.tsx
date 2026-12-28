@@ -312,6 +312,14 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
               />
             )}
           </Pressable>
+        ) : problem.problem_extract?.problem_text ? (
+          <View style={styles.extractDrawer}>
+            <Text style={styles.eyebrow}>📄 本次错题题干（无原图模式 · 直接在纸上写步骤）</Text>
+            <MathText
+              text={problem.problem_extract.problem_text}
+              style={{ fontSize: 15, color: '#ecf4ee', lineHeight: 22 }}
+            />
+          </View>
         ) : (
           <View style={styles.railEmptyBox}>
             <Text style={styles.mutedSmall}>

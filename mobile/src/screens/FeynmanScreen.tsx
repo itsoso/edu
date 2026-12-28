@@ -13,6 +13,7 @@ import {
   ScrollView,
   TextInput,
   ActivityIndicator,
+  Image,
   KeyboardAvoidingView,
   Platform,
   Alert,
@@ -21,8 +22,11 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 import { useNavigation, useRoute } from '@react-navigation/native'
 import {
   api,
+  authedImageSource,
   FeynmanAssessment,
+  FeynmanSourceContext,
   FeynmanTurn,
+  getCachedToken,
 } from '../lib/api'
 import { colors } from '../lib/theme'
 import { useResponsive } from '../lib/responsive'
@@ -58,8 +62,13 @@ export default function FeynmanScreen() {
   >('in_progress')
   const [assessment, setAssessment] = useState<FeynmanAssessment | null>(null)
   const [topic, setTopic] = useState<string>('')
+  const [sourceTable, setSourceTable] = useState<string | null>(params.source_table || null)
+  const [sourceId, setSourceId] = useState<number | null>(params.source_id ?? null)
+  const [sourceContext, setSourceContext] = useState<FeynmanSourceContext | null>(null)
+  const [sourceOpen, setSourceOpen] = useState(true)
   const [manualSubject, setManualSubject] = useState<string | null>(null)
   const [manualKp, setManualKp] = useState<string | null>(null)
+  const authToken = getCachedToken()
 
   const [answer, setAnswer] = useState('')
   const [bootstrapping, setBootstrapping] = useState(true)
@@ -131,6 +140,9 @@ export default function FeynmanScreen() {
           setStatus(s.status)
           setAssessment(s.assessment)
           setTopic(s.topic_seed || '')
+          setSourceTable(s.source_table || null)
+          setSourceId(s.source_id ?? null)
+          setSourceContext(s.source_context || null)
           setManualSubject(s.manual_subject || null)
           setManualKp(s.manual_knowledge_point || null)
           // max_turns 不在 detail 里 — 用合理默认
@@ -144,6 +156,9 @@ export default function FeynmanScreen() {
           setSessionId(r.session_id)
           setMaxTurns(r.max_turns || 4)
           setTopic(r.topic_seed || '')
+          setSourceTable(params.source_table || null)
+          setSourceId(params.source_id ?? null)
+          setSourceContext(r.source_context || null)
           setConversation([
             {
               role: 'ai',
@@ -253,6 +268,9 @@ export default function FeynmanScreen() {
       setSessionId(r.session_id)
       setMaxTurns(r.max_turns || 4)
       setTopic(r.topic_seed || '')
+      if (r.source_context !== undefined) {
+        setSourceContext(r.source_context || null)
+      }
       setConversation([
         {
           role: 'ai',
@@ -304,6 +322,36 @@ export default function FeynmanScreen() {
                   <Text style={styles.topicHint}>话题: {topic}</Text>
                 ) : null}
 
+                {sourceContext && (sourceContext.question || sourceContext.image_url) ? (
+                  <View style={styles.sourceCard}>
+                    <Pressable
+                      onPress={() => setSourceOpen((v) => !v)}
+                      style={styles.sourceHeader}
+                    >
+                      <Text style={styles.sourceHeaderText}>
+                        📄 要讲的原题{sourceContext.subject ? ` · ${sourceContext.subject}` : ''}
+                      </Text>
+                      <Text style={styles.sourceToggleText}>
+                        {sourceOpen ? '收起 ▴' : '展开原题 ▾'}
+                      </Text>
+                    </Pressable>
+                    {sourceOpen ? (
+                      <View style={styles.sourceBody}>
+                        {sourceContext.question ? (
+                          <MathText text={sourceContext.question} style={styles.sourceQuestionText} />
+                        ) : null}
+                        {sourceContext.image_url && authToken ? (
+                          <Image
+                            source={authedImageSource(sourceContext.image_url, authToken)}
+                            style={styles.sourceImg}
+                            resizeMode="contain"
+                          />
+                        ) : null}
+                      </View>
+                    ) : null}
+                  </View>
+                ) : null}
+
                 {!finished && !abandoned ? (
                   <Text style={styles.progressText}>
                     第 {Math.max(1, turnCount + (submitting ? 1 : 0))} 轮 / 最多{' '}
@@ -331,6 +379,18 @@ export default function FeynmanScreen() {
                     manualSubject={manualSubject}
                     manualKp={manualKp}
                     onGoToInsights={() => navigation.navigate('Insights')}
+                    onRedoOnDesk={
+                      sourceTable === 'mistakes' &&
+                      sourceId &&
+                      (sourceContext?.subject === '数学' || sourceContext?.subject === '科学')
+                        ? () =>
+                            navigation.navigate('Desk', {
+                              redoMistakeId: sourceId,
+                              redoMode: 'fading_1',
+                              redoNonce: Date.now(),
+                            })
+                        : undefined
+                    }
                   />
                 ) : null}
 
@@ -481,6 +541,7 @@ function AssessmentCard({
   manualSubject,
   manualKp,
   onGoToInsights,
+  onRedoOnDesk,
 }: {
   assessment: FeynmanAssessment
   onRestart: () => void
@@ -488,6 +549,7 @@ function AssessmentCard({
   manualSubject: string | null
   manualKp: string | null
   onGoToInsights: () => void
+  onRedoOnDesk?: () => void
 }) {
   const u = assessment.understood
   const pal =
@@ -556,6 +618,11 @@ function AssessmentCard({
       ) : null}
 
       <View style={styles.endBtnRow}>
+        {onRedoOnDesk ? (
+          <Pressable onPress={onRedoOnDesk} style={styles.endBtnDesk}>
+            <Text style={styles.endBtnPrimaryText}>🖋️ 去「下一笔」再做一遍</Text>
+          </Pressable>
+        ) : null}
         <Pressable onPress={onRestart} style={styles.endBtnPrimary}>
           <Text style={styles.endBtnPrimaryText}>再来一次</Text>
         </Pressable>
@@ -758,7 +825,52 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
     borderRadius: 6,
   },
+  endBtnDesk: {
+    backgroundColor: '#047857',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 6,
+  },
   endBtnPrimaryText: { color: '#fff', fontSize: 13, fontWeight: '600' },
+  sourceCard: {
+    marginBottom: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#ddd6fe',
+    backgroundColor: '#faf5ff',
+    padding: 12,
+    gap: 8,
+  },
+  sourceHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  sourceHeaderText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#5b21b6',
+  },
+  sourceToggleText: {
+    fontSize: 12,
+    color: '#7c3aed',
+    fontWeight: '600',
+  },
+  sourceBody: {
+    gap: 8,
+  },
+  sourceQuestionText: {
+    fontSize: 14,
+    color: colors.slate800,
+    lineHeight: 21,
+  },
+  sourceImg: {
+    width: '100%',
+    height: 170,
+    borderRadius: 8,
+    backgroundColor: '#fff',
+  },
   endBtn: {
     paddingHorizontal: 14,
     paddingVertical: 10,

@@ -445,3 +445,57 @@ def test_curator_today_includes_subject_and_desk_finish_auto_completes(client, h
 
     cur_after = client.get("/api/curator/today").get_json()["items"]
     assert cur_after[0]["status"] == "completed"
+
+
+def test_feynman_returns_source_context_and_auto_completes_curated_item(client, helpers, monkeypatch):
+    import datetime as dt
+    import agent_feynman
+    import db as db_mod
+
+    helpers.register_student(client, username="feynman_ctx_kid")
+    today_str = dt.date.today().isoformat()
+    with db_mod.db() as conn:
+        uid = conn.execute("SELECT id FROM users WHERE username = 'feynman_ctx_kid'").fetchone()["id"]
+        mid = conn.execute(
+            """INSERT INTO mistakes
+               (owner_user_id, subject, question_text, wrong_answer, correct_answer, reason, knowledge_point, mastered)
+               VALUES (?, '科学', '向100g混合溶液中滴加20%NaOH溶液，沉淀质量先不变后上升', '选A', '选C', '概念模糊', '反应顺序', 0)""",
+            (uid,),
+        ).lastrowid
+        conn.execute(
+            """INSERT INTO curated_items
+               (owner_user_id, date, kind, source_table, source_id, title, description, rationale, estimated_minutes, priority, profile_version)
+               VALUES (?, ?, 'review_mistake', 'mistakes', ?, '复习科学 · 反应顺序', '混合溶液滴加', '待巩固', 5, 1, 1)""",
+            (uid, today_str, mid),
+        )
+
+    monkeypatch.setattr(agent_feynman, "_generate_opening", lambda ctx: "为什么一开始滴加 NaOH 没有立刻出现沉淀呀？")
+    monkeypatch.setattr(agent_feynman, "_generate_next_question", lambda convo, subj: "那酸消耗完之后呢？")
+    monkeypatch.setattr(
+        agent_feynman,
+        "_evaluate",
+        lambda convo: {"understood": "understood", "weak_points": [], "confidence": 0.9, "topic": "反应顺序"},
+    )
+
+    # 1. start 返回无剧透原题上下文（不含 correct_answer）
+    r_start = client.post("/api/feynman/start", json={"source_table": "mistakes", "source_id": mid})
+    assert r_start.status_code == 200
+    sb = r_start.get_json()
+    assert sb["source_context"]["subject"] == "科学"
+    assert "沉淀质量先不变后上升" in sb["source_context"]["question"]
+    assert "correct_answer" not in sb["source_context"]
+    sid = sb["session_id"]
+
+    # 2. GET /api/feynman/<id> 也完整透传 source_context
+    r_get = client.get(f"/api/feynman/{sid}")
+    assert r_get.status_code == 200
+    assert "沉淀质量先不变后上升" in r_get.get_json()["source_context"]["question"]
+
+    # 3. 讲一轮并主动结束 -> 自动回写今日 curated_items 为 completed
+    assert client.post(f"/api/feynman/{sid}/turn", json={"student_answer": "因为酸碱中和优先于沉淀反应"}).status_code == 200
+    r_fin = client.post(f"/api/feynman/{sid}/finish")
+    assert r_fin.status_code == 200
+    assert r_fin.get_json()["finished"] is True
+
+    cur_after = client.get("/api/curator/today").get_json()["items"]
+    assert cur_after[0]["status"] == "completed"

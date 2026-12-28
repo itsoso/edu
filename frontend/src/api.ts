@@ -1587,11 +1587,20 @@ export type FeynmanMessage = {
   ts?: string
 }
 
+export type FeynmanSourceContext = {
+  subject: string
+  question: string
+  knowledge_point?: string
+  image_url?: string | null
+}
+
 export type FeynmanStartResponse = {
   session_id: number
   opening_question: string
   topic_seed: string
   max_turns: number
+  reused?: boolean
+  source_context?: FeynmanSourceContext | null
 }
 
 export type FeynmanTurnResponse = {
@@ -1624,6 +1633,7 @@ export type FeynmanSessionSummary = {
 
 export type FeynmanSessionDetail = FeynmanSessionSummary & {
   conversation: FeynmanMessage[]
+  source_context?: FeynmanSourceContext | null
 }
 
 export type RecentFeynmanKp = {

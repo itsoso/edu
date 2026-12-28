@@ -2,6 +2,7 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import Desk from '../Desk'
+import Feynman from '../Feynman'
 import CuratorBlock from '../../components/CuratorBlock'
 import DeskWebLiveView from '../../components/DeskWebLiveView'
 import DeskCamera from '../DeskCamera'
@@ -1787,5 +1788,48 @@ describe('Desk (下一笔 iPad 副屏)', () => {
     fireEvent.click(redoBtn)
     // 不提前标完成，留待「下一笔」真正完成收笔时自动同步
     expect(completeSpy).not.toHaveBeenCalled()
+  })
+
+  it('Build 51: Web 费曼讲题页展示关联原题回顾卡，并在评估后提供去「下一笔」再做一遍回流入口', async () => {
+    vi.spyOn(api, 'startFeynman').mockResolvedValue({
+      session_id: 77,
+      opening_question: '为什么一开始加 NaOH 没有立刻出现沉淀？',
+      topic_seed: '反应顺序',
+      max_turns: 4,
+      source_context: {
+        subject: '科学',
+        question: '向 100g 混合溶液中滴加 NaOH 溶液，为什么沉淀不是从原点开始？',
+        knowledge_point: '反应顺序',
+        image_url: null,
+      },
+    })
+    vi.spyOn(api, 'feynmanTurn').mockResolvedValue({
+      session_id: 77,
+      next_question: '我明白了！',
+      finished: true,
+      turn_count: 1,
+      assessment: {
+        understood: 'mechanical',
+        weak_points: ['可以再说明离子反应的先后顺序'],
+        confidence: 0.78,
+        topic: '反应顺序',
+      },
+    })
+
+    render(
+      <MemoryRouter initialEntries={['/feynman?source_table=mistakes&source_id=45']}>
+        <Feynman />
+      </MemoryRouter>
+    )
+
+    expect(await screen.findByText(/要讲的原题 · 科学/)).toBeInTheDocument()
+    expect(screen.getByText(/为什么沉淀不是从原点开始/)).toBeInTheDocument()
+
+    // 点击破冰起手句并提交，结束后展示去「下一笔」再做一遍入口
+    fireEvent.click(screen.getByText(/解题最关键的一步是/))
+    fireEvent.click(screen.getByText('继续讲'))
+
+    const deskRedoLink = await screen.findByText('🖋️ 去「下一笔」再做一遍')
+    expect(deskRedoLink.getAttribute('href')).toBe('/desk?redo_mistake=45&redo_mode=fading_1')
   })
 })

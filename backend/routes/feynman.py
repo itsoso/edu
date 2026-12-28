@@ -8,7 +8,7 @@ from auth import login_required
 from constants import SUBJECTS
 from db import db
 from http_utils import json_body
-from agent_feynman import start_session, add_turn, finish_session
+from agent_feynman import start_session, add_turn, finish_session, build_public_source_context
 
 bp = Blueprint("feynman", __name__)
 log = logging.getLogger(__name__)
@@ -220,8 +220,17 @@ def get_session(session_id: int):
             "SELECT * FROM feynman_sessions WHERE id = ? AND owner_user_id = ?",
             (session_id, g.owner_id),
         ).fetchone()
-    if not row:
-        return jsonify({"error": "not_found"}), 404
+        if not row:
+            return jsonify({"error": "not_found"}), 404
+        source_context = build_public_source_context(
+            conn,
+            g.owner_id,
+            row["source_table"],
+            row["source_id"],
+            manual_subject=row["manual_subject"],
+            manual_kp=row["manual_knowledge_point"],
+            manual_note=row["manual_source_note"],
+        )
     convo = []
     try:
         convo = json.loads(row["conversation_json"])
@@ -245,6 +254,7 @@ def get_session(session_id: int):
         "finished_at": row["finished_at"],
         "manual_subject": row["manual_subject"],
         "manual_knowledge_point": row["manual_knowledge_point"],
+        "source_context": source_context,
     })
 
 

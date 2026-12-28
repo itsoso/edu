@@ -99,8 +99,16 @@ def _load_source_context(
     manual_kp: str | None = None,
     manual_note: str | None = None,
 ) -> dict:
-    """根据 source 拿到出题上下文 (subject, question/kp). 失败时返回 manual."""
-    ctx = {"subject": "学习", "question": "", "kp": "", "kind": "manual", "learned_from": ""}
+    """根据 source 拿到出题上下文 (subject, question/kp, image_url). 失败时返回 manual."""
+    ctx = {
+        "subject": "学习",
+        "question": "",
+        "question_full": "",
+        "kp": "",
+        "image_url": None,
+        "kind": "manual",
+        "learned_from": "",
+    }
     # 主动发起: 学生自己声明 subject + kp + (可选) 来源note
     if source_table == "manual" and (manual_subject or manual_kp):
         ctx.update({
@@ -114,15 +122,19 @@ def _load_source_context(
         return ctx
     if source_table == "mistakes":
         row = conn.execute(
-            "SELECT subject, question_text, knowledge_point FROM mistakes "
+            "SELECT subject, question_text, knowledge_point, image_path FROM mistakes "
             "WHERE id = ? AND owner_user_id = ?",
             (source_id, owner_id),
         ).fetchone()
         if row:
+            q_full = (row["question_text"] or "").strip()[:2000]
+            img_p = (row["image_path"] or "").strip() if "image_path" in row.keys() else ""
             ctx.update({
                 "subject": row["subject"] or "学习",
-                "question": (row["question_text"] or "")[:300],
+                "question": q_full[:300],
+                "question_full": q_full,
                 "kp": row["knowledge_point"] or "",
+                "image_url": f"/api/mistakes/{source_id}/image" if img_p else None,
                 "kind": "mistake",
             })
     elif source_table == "practice_items":
@@ -133,13 +145,73 @@ def _load_source_context(
             WHERE pi.id = ? AND ps.owner_user_id = ?
         """, (source_id, owner_id)).fetchone()
         if row:
+            q_full = (row["question_text"] or "").strip()[:2000]
             ctx.update({
                 "subject": row["subject"] or "学习",
-                "question": (row["question_text"] or "")[:300],
+                "question": q_full[:300],
+                "question_full": q_full,
                 "kp": row["knowledge_point"] or "",
+                "image_url": None,
                 "kind": "practice",
             })
     return ctx
+
+
+def _to_public_source_context(ctx: dict) -> dict | None:
+    """转为前端展示用的无剧透原题卡片数据（绝不含参考答案/解析）."""
+    q_full = (ctx.get("question_full") or ctx.get("question") or "").strip()
+    kp = (ctx.get("kp") or "").strip()
+    img_url = ctx.get("image_url") or None
+    if not q_full and not img_url:
+        return None
+    return {
+        "subject": ctx.get("subject") or "学习",
+        "question": q_full,
+        "knowledge_point": kp,
+        "image_url": img_url,
+    }
+
+
+def build_public_source_context(
+    conn,
+    owner_id: int,
+    source_table: str | None,
+    source_id: int | None,
+    *,
+    manual_subject: str | None = None,
+    manual_kp: str | None = None,
+    manual_note: str | None = None,
+) -> dict | None:
+    """供路由层 GET /api/feynman/<id> 读取关联原题上下文（不含解答）."""
+    ctx = _load_source_context(
+        conn,
+        owner_id,
+        source_table,
+        source_id,
+        manual_subject=manual_subject,
+        manual_kp=manual_kp,
+        manual_note=manual_note,
+    )
+    return _to_public_source_context(ctx)
+
+
+def _complete_curated_mistake_today(
+    conn, owner_id: int, source_table: str | None, source_id: int | None
+) -> None:
+    """完成对今日推荐错题的费曼讲解后，自动把今日 curated_items 对应项标为已完成."""
+    if source_table != "mistakes" or not source_id:
+        return
+    today_str = dt.date.today().isoformat()
+    conn.execute(
+        """UPDATE curated_items
+           SET status = 'completed', completed_at = CURRENT_TIMESTAMP
+           WHERE owner_user_id = ?
+             AND date = ?
+             AND source_table = 'mistakes'
+             AND source_id = ?
+             AND status = 'pending'""",
+        (owner_id, today_str, int(source_id)),
+    )
 
 
 # ============================================================
@@ -185,12 +257,19 @@ def start_session(
                 except json.JSONDecodeError:
                     opening_cached = ""
                 if opening_cached:
+                    cached_ctx = _load_source_context(
+                        conn, owner_id, source_table, source_id,
+                        manual_subject=subject,
+                        manual_kp=knowledge_point,
+                        manual_note=learned_from,
+                    )
                     return {
                         "session_id": existing["id"],
                         "opening_question": opening_cached,
                         "topic_seed": existing["topic_seed"] or "学习",
                         "max_turns": MAX_STUDENT_TURNS,
                         "reused": True,
+                        "source_context": _to_public_source_context(cached_ctx),
                     }
         ctx = _load_source_context(
             conn, owner_id, source_table, source_id,
@@ -225,6 +304,7 @@ def start_session(
         "opening_question": opening,
         "topic_seed": topic_seed,
         "max_turns": MAX_STUDENT_TURNS,
+        "source_context": _to_public_source_context(ctx),
     }
 
 
@@ -296,6 +376,9 @@ def add_turn(owner_id: int, session_id: int, student_answer: str) -> dict:
             """, (json.dumps(convo, ensure_ascii=False), new_turn_count,
                   json.dumps(assessment, ensure_ascii=False) if assessment else None,
                   session_id))
+            _complete_curated_mistake_today(
+                conn, owner_id, row["source_table"], row["source_id"]
+            )
         else:
             conn.execute("""
                 UPDATE feynman_sessions
@@ -344,6 +427,9 @@ def finish_session(owner_id: int, session_id: int, manual: bool = True) -> dict:
             SET status = 'finished', ai_assessment_json = ?, finished_at = CURRENT_TIMESTAMP
             WHERE id = ?
         """, (json.dumps(assessment, ensure_ascii=False) if assessment else None, session_id))
+        _complete_curated_mistake_today(
+            conn, owner_id, row["source_table"], row["source_id"]
+        )
 
     return {"finished": True, "assessment": assessment}
 
