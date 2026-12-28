@@ -141,6 +141,7 @@ export default function Desk() {
   const [showExtractPreview, setShowExtractPreview] = useState(false)
   const [showHwGuide, setShowHwGuide] = useState(false)
   const [standaloneTranslateOpen, setStandaloneTranslateOpen] = useState(false)
+  const [standaloneInitialVocab, setStandaloneInitialVocab] = useState(false)
   const [copiedHwCmd, setCopiedHwCmd] = useState(false)
   const [sheetModalOpen, setSheetModalOpen] = useState(false)
   const [sheetBusy, setSheetBusy] = useState(false)
@@ -239,6 +240,16 @@ export default function Desk() {
           setEveningPacing(ep.pacing || null)
         }
         if (Array.isArray(tc)) setTrustedCameras(tc)
+
+        // 支持从首页一键深链 ?panel=vocab 或 ?panel=translate 直达伴读生词本/实时翻译（消费后清除 query 避免关掉再弹出）
+        const panelParam = searchParams.get('panel')
+        if (panelParam === 'vocab' || panelParam === 'translate') {
+          setStandaloneTranslateOpen(true)
+          if (panelParam === 'vocab') setStandaloneInitialVocab(true)
+          const nextParams = new URLSearchParams(searchParams)
+          nextParams.delete('panel')
+          setSearchParams(nextParams, { replace: true })
+        }
 
         // 支持从错题本一键深链 ?redo_mistake=<id>&redo_mode=fading_1|solo_0 自动上灯杆重做
         const redoParamRaw = searchParams.get('redo_mistake')
@@ -1629,12 +1640,16 @@ export default function Desk() {
             cameraConnected={Boolean(session && !session.ended && session.camera_connected)}
             paused={Boolean(session?.paused)}
             previewRevision={session?.preview_revision ?? 0}
+            initialVocabOpen={standaloneInitialVocab}
             onRequestHdPreview={
               session && !session.ended && session.camera_connected
                 ? () => handleRemoteCameraCapture('capture_preview')
                 : undefined
             }
-            onClose={() => setStandaloneTranslateOpen(false)}
+            onClose={() => {
+              setStandaloneTranslateOpen(false)
+              setStandaloneInitialVocab(false)
+            }}
           />
         )}
 

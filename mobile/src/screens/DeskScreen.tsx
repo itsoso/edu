@@ -189,6 +189,7 @@ export default function DeskScreen({ navigation, route }: any) {
   const [showMidCalibration, setShowMidCalibration] = useState(false)
   const [showSplitRail, setShowSplitRail] = useState(true)
   const [standaloneTranslateOpen, setStandaloneTranslateOpen] = useState(false)
+  const [standaloneInitialVocab, setStandaloneInitialVocab] = useState(false)
   const [railTab, setRailTab] = useState<'clean' | 'draft' | 'preview' | 'extract'>('clean')
   const [railFocusBox, setRailFocusBox] = useState<FocusBox | null>(null)
   const [subQuestionFocus, setSubQuestionFocus] = useState<SubQuestionTag>('')
@@ -1687,6 +1688,18 @@ export default function DeskScreen({ navigation, route }: any) {
     [runStartRedoProblem]
   )
 
+  // 支持从首页「⭐ 伴读生词待复习」一键直达生词本自测抽屉
+  const openPanelParam = route?.params?.openPanel as string | undefined
+  const openPanelNonce = route?.params?.panelNonce as number | undefined
+  useEffect(() => {
+    if (!openPanelParam) return
+    if (openPanelParam === 'vocab' || openPanelParam === 'translate') {
+      setStandaloneTranslateOpen(true)
+      if (openPanelParam === 'vocab') setStandaloneInitialVocab(true)
+      navigation?.setParams?.({ openPanel: undefined, panelNonce: undefined })
+    }
+  }, [openPanelParam, openPanelNonce, navigation])
+
   // 支持从错题本一键跳转「🔁 上灯杆重做」（幂等去重，防止 setParams 异步提交前重复触发）
   const redoParamMistakeId = route?.params?.redoMistakeId as number | undefined
   const redoParamLogId = route?.params?.redoLogId as number | undefined
@@ -2895,12 +2908,16 @@ export default function DeskScreen({ navigation, route }: any) {
             paused={Boolean(session?.paused)}
             lanPreviewUrl={session?.camera_telemetry?.lan_preview_url}
             previewRevision={session?.preview_revision ?? 0}
+            initialVocabOpen={standaloneInitialVocab}
             onRequestHdPreview={
               session && !session.ended && session.camera_connected
                 ? handleCapturePreviewFromPanel
                 : undefined
             }
-            onClose={() => setStandaloneTranslateOpen(false)}
+            onClose={() => {
+              setStandaloneTranslateOpen(false)
+              setStandaloneInitialVocab(false)
+            }}
           />
         )}
 

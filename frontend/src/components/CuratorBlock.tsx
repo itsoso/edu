@@ -46,17 +46,23 @@ export default function CuratorBlock() {
   const [open, setOpen] = useState(true)
   const [completedCount, setCompletedCount] = useState(0)
   const [dismissedCount, setDismissedCount] = useState(0)
+  const [vocabActiveCount, setVocabActiveCount] = useState(0)
 
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const r = await api.getCuratedToday()
+      const [r, vr] = await Promise.all([
+        api.getCuratedToday(),
+        api.listDeskVocab?.('active', 1).catch(() => null),
+      ])
       const all = r.items || []
       setItems(all)
       setCompletedCount(all.filter((i) => i.status === 'completed').length)
       setDismissedCount(all.filter((i) => i.status === 'dismissed').length)
+      setVocabActiveCount(Number(vr?.active_count || 0))
     } catch {
       setItems([])
+      setVocabActiveCount(0)
     } finally {
       setLoading(false)
     }
@@ -88,7 +94,7 @@ export default function CuratorBlock() {
       </div>
     )
   }
-  if (items === null || (items.length === 0 && !loading)) {
+  if (items === null || (items.length === 0 && vocabActiveCount === 0 && !loading)) {
     return null
   }
 
@@ -177,6 +183,20 @@ export default function CuratorBlock() {
         </button>
       </summary>
       <div className="px-4 pb-4 space-y-3">
+        {vocabActiveCount > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/90 px-3 py-2 text-sm">
+            <span className="font-medium text-amber-900">
+              ⭐ 伴读生词待复习（{vocabActiveCount} 词）· 支持遮挡释义自测与发音
+            </span>
+            <button
+              type="button"
+              onClick={() => navigate('/desk?panel=vocab')}
+              className="rounded bg-amber-600 px-3 py-1 text-xs font-semibold text-white hover:bg-amber-700"
+            >
+              去自测 →
+            </button>
+          </div>
+        )}
         {(completedCount > 0 || dismissedCount > 0) && (
           <div className="text-xs text-slate-500">
             今天已完成 {completedCount} · 跳过 {dismissedCount}

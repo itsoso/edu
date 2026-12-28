@@ -983,6 +983,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
           lanPreviewUrl={lanPreviewUrl}
           previewRevision={previewRevision}
           onRequestHdPreview={onRequestHdPreview}
+          onRotate90={() => stepRotation(90)}
           pendingCropRequest={translateCropReq}
           onClose={() => {
             setTranslateOpen(false)

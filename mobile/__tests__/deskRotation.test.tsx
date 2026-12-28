@@ -953,4 +953,102 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
     expect(extractText(tree.root)).toContain('强调动作对现在的影响')
     act(() => tree.unmount())
   })
+
+  it('Build 60: 移动端整卷批改统计/全收错题/模糊旋转自救与 CuratorBlock 生词待复习直达', async () => {
+    const DeskTranslatePanel = require('../src/components/DeskTranslatePanel').default
+    jest.spyOn(api, 'listDeskVocab').mockResolvedValue({ active_count: 5, mastered_count: 0, items: [] })
+    jest.spyOn(api, 'checkDeskWork').mockResolvedValue({
+      ok: true,
+      status: 'ok',
+      latency_ms: 990,
+      check: {
+        legible: false,
+        subject: '英语',
+        overall_summary: '2 题待改。',
+        items: [
+          {
+            question_ref: '第 1 题',
+            question_summary: 'Q1',
+            detected_answer: 'B',
+            verdict: 'incorrect',
+            feedback: '错一。',
+            hint: '提示一。',
+            correct_explanation: '解析一。',
+          },
+          {
+            question_ref: '第 2 题',
+            question_summary: 'Q2',
+            detected_answer: 'D',
+            verdict: 'partial',
+            feedback: '偏二。',
+            hint: '提示二。',
+            correct_explanation: '解析二。',
+          },
+        ],
+      },
+    })
+    const saveMistakeSpy = jest
+      .spyOn(api, 'saveDeskCheckMistake')
+      .mockResolvedValueOnce({ ok: true, mistake_id: 101, has_image: true })
+      .mockResolvedValueOnce({ ok: true, mistake_id: 102, has_image: true })
+    const onRotate90 = jest.fn()
+
+    let tree!: renderer.ReactTestRenderer
+    await act(async () => {
+      tree = renderer.create(
+        <DeskTranslatePanel
+          sessionId="sid_b60"
+          cameraConnected
+          paused={false}
+          onRotate90={onRotate90}
+        />
+      )
+      await Promise.resolve()
+    })
+
+    await act(async () => {
+      findPressableWithText(tree.root, '✅ 校验我的作答').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    const txt = extractText(tree.root)
+    expect(txt).toContain('错1')
+    expect(txt).toContain('偏1')
+    expect(txt).toContain('📌 全收错题 (2)')
+
+    act(() => {
+      findPressableWithText(tree.root, '🔄 旋转 90°').props.onPress()
+    })
+    expect(onRotate90).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      findPressableWithText(tree.root, '📌 全收错题 (2)').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(saveMistakeSpy).toHaveBeenCalledTimes(2)
+    expect(extractText(tree.root)).toContain('✓ 已收错题本 #101')
+    expect(extractText(tree.root)).toContain('✓ 已收错题本 #102')
+    act(() => tree.unmount())
+
+    // CuratorBlock: 有待复习生词时点击「去自测 →」导航至 Desk openPanel='vocab'
+    jest.spyOn(api, 'getCuratedToday').mockResolvedValueOnce({ date: '2026-12-28', items: [] })
+    jest.spyOn(api, 'listDeskVocab').mockResolvedValueOnce({ active_count: 5, mastered_count: 0, items: [] })
+    const onNavigate = jest.fn()
+    await act(async () => {
+      tree = renderer.create(<CuratorBlock onNavigate={onNavigate} />)
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(extractText(tree.root)).toContain('伴读生词待复习（5 词）')
+    act(() => {
+      findPressableWithText(tree.root, '去自测 →').props.onPress()
+    })
+    expect(onNavigate).toHaveBeenCalledWith(
+      'Desk',
+      expect.objectContaining({ openPanel: 'vocab' })
+    )
+    act(() => tree.unmount())
+  })
 })

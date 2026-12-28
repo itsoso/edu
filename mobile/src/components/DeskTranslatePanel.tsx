@@ -40,6 +40,8 @@ type Props = {
   lanPreviewUrl?: string | null
   previewRevision?: number
   onRequestHdPreview?: () => Promise<void> | void
+  onRotate90?: () => void
+  initialVocabOpen?: boolean
   pendingCropRequest?: MobileTranslateCropRequest | null
   onClose?: () => void
 }
@@ -110,6 +112,8 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   lanPreviewUrl = null,
   previewRevision = 0,
   onRequestHdPreview,
+  onRotate90,
+  initialVocabOpen = false,
   pendingCropRequest = null,
   onClose,
 }: Props) {
@@ -139,7 +143,9 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   const [dictatingFor, setDictatingFor] = useState<'check' | 'ask' | null>(null)
   const [history, setHistory] = useState<MobileHistoryItem[]>([])
   const [activeHistoryId, setActiveHistoryId] = useState<number | null>(null)
-  const [vocabOpen, setVocabOpen] = useState(false)
+  const [vocabOpen, setVocabOpen] = useState(Boolean(initialVocabOpen))
+  const [batchSavingMistakes, setBatchSavingMistakes] = useState(false)
+  const [batchSavingVocab, setBatchSavingVocab] = useState(false)
   const [vocabFilter, setVocabFilter] = useState<'active' | 'mastered'>('active')
   const [vocabItems, setVocabItems] = useState<DeskVocabItem[]>([])
   const [vocabActiveCount, setVocabActiveCount] = useState(0)
@@ -248,6 +254,13 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   useEffect(() => {
     if (paused) releaseDictation()
   }, [paused, releaseDictation])
+
+  useEffect(() => {
+    if (initialVocabOpen) {
+      setVocabOpen(true)
+      void refreshVocab('active')
+    }
+  }, [initialVocabOpen, refreshVocab])
 
   useEffect(() => {
     if (!deskVoiceNative.isSupported) return
@@ -785,6 +798,55 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
     }
   }
 
+  const handleSaveAllMistakes = async () => {
+    if (!checkResult || batchSavingMistakes) return
+    const batchGen = reqGenRef.current
+    const wrongIdxs = checkResult.items
+      .map((it, i) => ({ it, i }))
+      .filter(({ it, i }) => (it.verdict === 'incorrect' || it.verdict === 'partial') && !savedMistakes[i])
+      .map(({ i }) => i)
+    if (!wrongIdxs.length) return
+    setBatchSavingMistakes(true)
+    try {
+      for (const idx of wrongIdxs) {
+        if (!mountedRef.current || batchGen !== reqGenRef.current) break
+        try {
+          await handleSaveMistake(idx)
+        } catch {
+          /* 单条失败已在 handleSaveMistake 内提示，继续处理后续题目 */
+        }
+      }
+    } finally {
+      if (mountedRef.current) setBatchSavingMistakes(false)
+    }
+  }
+
+  const handleSaveAllVocab = async () => {
+    if (!result?.glossary?.length || batchSavingVocab) return
+    const batchGen = reqGenRef.current
+    const seen = new Set<string>()
+    const pending = result.glossary.filter((g) => {
+      const k = g.word.trim().toLowerCase()
+      if (!k || savedVocabKeys[k] || seen.has(k)) return false
+      seen.add(k)
+      return true
+    })
+    if (!pending.length) return
+    setBatchSavingVocab(true)
+    try {
+      for (const g of pending) {
+        if (!mountedRef.current || batchGen !== reqGenRef.current) break
+        try {
+          await handleSaveVocab(g)
+        } catch {
+          /* 单条失败继续收藏其余生词 */
+        }
+      }
+    } finally {
+      if (mountedRef.current) setBatchSavingVocab(false)
+    }
+  }
+
   const handleSaveVocab = async (g: {
     word: string
     phonetic?: string
@@ -1253,10 +1315,81 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
         </Text>
       )}
 
-      {checkResult && (
+      {checkResult && (() => {
+        const correctCnt = checkResult.items.filter((it) => it.verdict === 'correct').length
+        const incorrectCnt = checkResult.items.filter((it) => it.verdict === 'incorrect').length
+        const partialCnt = checkResult.items.filter((it) => it.verdict === 'partial').length
+        const unsavedWrongCnt = checkResult.items.filter(
+          (it, i) => (it.verdict === 'incorrect' || it.verdict === 'partial') && !savedMistakes[i]
+        ).length
+        const explainableIdxs = checkResult.items
+          .map((it, i) => (it.correct_explanation ? i : -1))
+          .filter((i) => i >= 0)
+        const allExpOpen =
+          explainableIdxs.length > 0 && explainableIdxs.every((i) => Boolean(revealedExp[i]))
+        return (
         <View style={{ gap: 10 }}>
           <View style={styles.summaryBox}>
-            <Text style={styles.summaryTitle}>✅ 实时作业核对 · {checkResult.subject}</Text>
+            <View style={styles.topRow}>
+              <Text style={styles.summaryTitle}>
+                ✅ 实时作业核对 · {checkResult.subject}
+                {correctCnt > 0 ? ` · 对${correctCnt}` : ''}
+                {incorrectCnt > 0 ? ` · 错${incorrectCnt}` : ''}
+                {partialCnt > 0 ? ` · 偏${partialCnt}` : ''}
+              </Text>
+            </View>
+            {(unsavedWrongCnt > 0 || explainableIdxs.length > 1) && (
+              <View style={styles.chipRow}>
+                {unsavedWrongCnt > 0 && (
+                  <Pressable
+                    disabled={batchSavingMistakes}
+                    onPress={() => void handleSaveAllMistakes()}
+                    style={[styles.chip, batchSavingMistakes && { opacity: 0.45 }]}
+                  >
+                    <Text style={[styles.chipText, { color: '#fde68a' }]}>
+                      {batchSavingMistakes ? '保存中…' : `📌 全收错题 (${unsavedWrongCnt})`}
+                    </Text>
+                  </Pressable>
+                )}
+                {explainableIdxs.length > 1 && (
+                  <Pressable
+                    onPress={() => {
+                      const next: Record<number, boolean> = {}
+                      if (!allExpOpen) {
+                        for (const i of explainableIdxs) next[i] = true
+                      }
+                      setRevealedExp(next)
+                    }}
+                    style={styles.chip}
+                  >
+                    <Text style={styles.chipText}>
+                      {allExpOpen ? '收起全部解析' : '👀 全展解析'}
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
+            )}
+            {!checkResult.legible && (
+              <View style={styles.warnBox}>
+                <Text style={styles.warnText}>⚠️ 画面略糊或角度偏斜，可一键切高清或旋转重核</Text>
+                <View style={styles.chipRow}>
+                  {onRequestHdPreview && (
+                    <Pressable
+                      disabled={loading || hdWaiting || paused}
+                      onPress={() => void handleHdCapture('check')}
+                      style={[styles.chip, styles.autoOnChip, (loading || hdWaiting || paused) && { opacity: 0.45 }]}
+                    >
+                      <Text style={[styles.chipText, styles.autoOnText]}>🔍 立即高清核对</Text>
+                    </Pressable>
+                  )}
+                  {onRotate90 && (
+                    <Pressable disabled={paused} onPress={onRotate90} style={styles.chip}>
+                      <Text style={styles.chipText}>🔄 旋转 90°</Text>
+                    </Pressable>
+                  )}
+                </View>
+              </View>
+            )}
             {!!checkResult.overall_summary && (
               <MathText text={checkResult.overall_summary} style={styles.summaryText} />
             )}
@@ -1407,7 +1540,8 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
             </View>
           )}
         </View>
-      )}
+        )
+      })()}
 
       {result && (
         <View style={{ gap: 10 }}>
@@ -1416,6 +1550,24 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
               <Text style={styles.warnText}>
                 ⚠️ {result.summary || '画面偏糊，建议点「🔍 高清拍译」或轻点单段翻译'}
               </Text>
+              {(onRequestHdPreview || onRotate90) && (
+                <View style={styles.chipRow}>
+                  {onRequestHdPreview && (
+                    <Pressable
+                      disabled={loading || hdWaiting || paused}
+                      onPress={() => void handleHdCapture('translate')}
+                      style={[styles.chip, styles.autoOnChip, (loading || hdWaiting || paused) && { opacity: 0.45 }]}
+                    >
+                      <Text style={[styles.chipText, styles.autoOnText]}>🔍 立即高清拍译</Text>
+                    </Pressable>
+                  )}
+                  {onRotate90 && (
+                    <Pressable disabled={paused} onPress={onRotate90} style={styles.chip}>
+                      <Text style={styles.chipText}>🔄 旋转 90°</Text>
+                    </Pressable>
+                  )}
+                </View>
+              )}
             </View>
           )}
 
@@ -1470,9 +1622,29 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
             </ScrollView>
           )}
 
-          {result.glossary.length > 0 && (
+          {result.glossary.length > 0 && (() => {
+            const unsavedSet = new Set<string>()
+            for (const g of result.glossary) {
+              const k = g.word.trim().toLowerCase()
+              if (k && !savedVocabKeys[k]) unsavedSet.add(k)
+            }
+            const unsavedGlossCnt = unsavedSet.size
+            return (
             <View style={{ gap: 6 }}>
-              <Text style={styles.secLabel}>🔤 重点术语 & 生词</Text>
+              <View style={styles.topRow}>
+                <Text style={styles.secLabel}>🔤 重点术语 & 生词</Text>
+                {unsavedGlossCnt > 0 && (
+                  <Pressable
+                    disabled={batchSavingVocab}
+                    onPress={() => void handleSaveAllVocab()}
+                    style={[styles.chip, batchSavingVocab && { opacity: 0.45 }]}
+                  >
+                    <Text style={[styles.chipText, { color: '#fde68a' }]}>
+                      {batchSavingVocab ? '收藏中…' : `+⭐ 全部收藏 (${unsavedGlossCnt})`}
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
               <View style={styles.glossaryWrap}>
                 {result.glossary.map((g, i) => {
                   const vKey = g.word.trim().toLowerCase()
@@ -1511,7 +1683,8 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                 })}
               </View>
             </View>
-          )}
+            )
+          })()}
 
           {result.key_sentence && (
             <View style={styles.keyBox}>

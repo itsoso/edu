@@ -32,6 +32,8 @@ type Props = {
   previewRevision?: number
   captureFrameBlob?: () => Promise<Blob | null>
   onRequestHdPreview?: () => Promise<void> | void
+  onRotate90?: () => void
+  initialVocabOpen?: boolean
   pendingCropRequest?: TranslateCropRequest | null
   onClose?: () => void
 }
@@ -76,6 +78,8 @@ export default function DeskWebTranslatePanel({
   previewRevision = 0,
   captureFrameBlob,
   onRequestHdPreview,
+  onRotate90,
+  initialVocabOpen = false,
   pendingCropRequest = null,
   onClose,
 }: Props) {
@@ -105,7 +109,9 @@ export default function DeskWebTranslatePanel({
   const [dictatingFor, setDictatingFor] = useState<'check' | 'ask' | null>(null)
   const [history, setHistory] = useState<PanelHistoryItem[]>([])
   const [activeHistoryId, setActiveHistoryId] = useState<number | null>(null)
-  const [vocabOpen, setVocabOpen] = useState(false)
+  const [vocabOpen, setVocabOpen] = useState(Boolean(initialVocabOpen))
+  const [batchSavingMistakes, setBatchSavingMistakes] = useState(false)
+  const [batchSavingVocab, setBatchSavingVocab] = useState(false)
   const [vocabFilter, setVocabFilter] = useState<'active' | 'mastered'>('active')
   const [vocabItems, setVocabItems] = useState<DeskVocabItem[]>([])
   const [vocabActiveCount, setVocabActiveCount] = useState(0)
@@ -187,6 +193,13 @@ export default function DeskWebTranslatePanel({
       }
     }
   }, [refreshVocab])
+
+  useEffect(() => {
+    if (initialVocabOpen) {
+      setVocabOpen(true)
+      void refreshVocab('active')
+    }
+  }, [initialVocabOpen, refreshVocab])
 
   useEffect(() => {
     reqGenRef.current += 1
@@ -718,6 +731,55 @@ export default function DeskWebTranslatePanel({
     }
   }
 
+  const handleSaveAllMistakes = async () => {
+    if (!checkResult || batchSavingMistakes) return
+    const batchGen = reqGenRef.current
+    const wrongIdxs = checkResult.items
+      .map((it, i) => ({ it, i }))
+      .filter(({ it, i }) => (it.verdict === 'incorrect' || it.verdict === 'partial') && !savedMistakes[i])
+      .map(({ i }) => i)
+    if (!wrongIdxs.length) return
+    setBatchSavingMistakes(true)
+    try {
+      for (const idx of wrongIdxs) {
+        if (!mountedRef.current || batchGen !== reqGenRef.current) break
+        try {
+          await handleSaveMistake(idx)
+        } catch {
+          /* 单条失败已在 handleSaveMistake 内提示，继续处理后续题目 */
+        }
+      }
+    } finally {
+      if (mountedRef.current) setBatchSavingMistakes(false)
+    }
+  }
+
+  const handleSaveAllVocab = async () => {
+    if (!result?.glossary?.length || batchSavingVocab) return
+    const batchGen = reqGenRef.current
+    const seen = new Set<string>()
+    const pending = result.glossary.filter((g) => {
+      const k = g.word.trim().toLowerCase()
+      if (!k || savedVocabKeys[k] || seen.has(k)) return false
+      seen.add(k)
+      return true
+    })
+    if (!pending.length) return
+    setBatchSavingVocab(true)
+    try {
+      for (const g of pending) {
+        if (!mountedRef.current || batchGen !== reqGenRef.current) break
+        try {
+          await handleSaveVocab(g)
+        } catch {
+          /* 单条失败继续收藏其余生词 */
+        }
+      }
+    } finally {
+      if (mountedRef.current) setBatchSavingVocab(false)
+    }
+  }
+
   const handleSaveVocab = async (g: {
     word: string
     phonetic?: string
@@ -1234,17 +1296,97 @@ export default function DeskWebTranslatePanel({
         </div>
       )}
 
-      {checkResult && (
+      {checkResult && (() => {
+        const correctCnt = checkResult.items.filter((it) => it.verdict === 'correct').length
+        const incorrectCnt = checkResult.items.filter((it) => it.verdict === 'incorrect').length
+        const partialCnt = checkResult.items.filter((it) => it.verdict === 'partial').length
+        const unsavedWrongCnt = checkResult.items.filter(
+          (it, i) => (it.verdict === 'incorrect' || it.verdict === 'partial') && !savedMistakes[i]
+        ).length
+        const explainableIdxs = checkResult.items
+          .map((it, i) => (it.correct_explanation ? i : -1))
+          .filter((i) => i >= 0)
+        const allExpOpen =
+          explainableIdxs.length > 0 && explainableIdxs.every((i) => Boolean(revealedExp[i]))
+        return (
         <div className="space-y-3">
-          <div className="rounded-xl border border-emerald-400/35 bg-[#102d25] px-3.5 py-2.5 space-y-1">
+          <div className="rounded-xl border border-emerald-400/35 bg-[#102d25] px-3.5 py-2.5 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-emerald-200">
-                ✅ 实时作业核对 · {checkResult.subject}
-              </span>
-              {!checkResult.legible && (
-                <span className="text-amber-300">⚠️ 略糊，可点「🔍 高清核对」</span>
-              )}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-semibold text-emerald-200">
+                  ✅ 实时作业核对 · {checkResult.subject}
+                </span>
+                {correctCnt > 0 && (
+                  <span className="rounded-full border border-emerald-400/40 bg-emerald-950/60 px-2 py-0.5 text-[11px] text-emerald-200">
+                    ✅ {correctCnt} 对
+                  </span>
+                )}
+                {incorrectCnt > 0 && (
+                  <span className="rounded-full border border-rose-400/40 bg-rose-950/60 px-2 py-0.5 text-[11px] text-rose-200">
+                    ❌ {incorrectCnt} 错
+                  </span>
+                )}
+                {partialCnt > 0 && (
+                  <span className="rounded-full border border-amber-400/40 bg-amber-950/60 px-2 py-0.5 text-[11px] text-amber-200">
+                    ⚠️ {partialCnt} 偏
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {unsavedWrongCnt > 0 && (
+                  <button
+                    type="button"
+                    disabled={batchSavingMistakes}
+                    onClick={() => void handleSaveAllMistakes()}
+                    className="rounded-lg border border-amber-400/50 bg-amber-950/50 px-2.5 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-950/75 disabled:opacity-50"
+                  >
+                    {batchSavingMistakes ? '保存中…' : `📌 全收错题 (${unsavedWrongCnt})`}
+                  </button>
+                )}
+                {explainableIdxs.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next: Record<number, boolean> = {}
+                      if (!allExpOpen) {
+                        for (const i of explainableIdxs) next[i] = true
+                      }
+                      setRevealedExp(next)
+                    }}
+                    className="rounded-lg border border-[#2d5d51] bg-[#12322a] px-2 py-0.5 text-[11px] text-[#cbe7da]"
+                  >
+                    {allExpOpen ? '收起全部解析' : '👀 全展解析'}
+                  </button>
+                )}
+              </div>
             </div>
+            {!checkResult.legible && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/35 bg-amber-950/45 px-2.5 py-1.5 text-[11px] text-amber-200">
+                <span>⚠️ 画面略模糊或角度偏斜，建议切高清或旋转后重核</span>
+                <div className="flex items-center gap-1.5">
+                  {onRequestHdPreview && (
+                    <button
+                      type="button"
+                      disabled={loading || hdWaiting || paused}
+                      onClick={() => void handleHdCapture('check')}
+                      className="rounded-md border border-amber-300/50 bg-amber-900/50 px-2 py-0.5 text-[11px] font-semibold text-amber-100 disabled:opacity-45"
+                    >
+                      🔍 立即高清核对
+                    </button>
+                  )}
+                  {onRotate90 && (
+                    <button
+                      type="button"
+                      disabled={paused}
+                      onClick={onRotate90}
+                      className="rounded-md border border-amber-300/40 bg-black/25 px-2 py-0.5 text-[11px] text-amber-100 disabled:opacity-45"
+                    >
+                      🔄 旋转 90°
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
             {checkResult.overall_summary && (
               <div className="text-xs leading-relaxed text-[#e6f8ee]">
                 <MathText text={checkResult.overall_summary} />
@@ -1407,13 +1549,38 @@ export default function DeskWebTranslatePanel({
             </div>
           )}
         </div>
-      )}
+        )
+      })()}
 
       {result && (
         <div className="space-y-3">
           {!result.legible && (
-            <div className="rounded-xl border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
-              ⚠️ {result.summary || '画面文字略模糊，建议点击「🔍 高清拍译」或点选单个段落翻译'}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
+              <span>
+                ⚠️ {result.summary || '画面文字略模糊，建议点击「🔍 高清拍译」或点选单个段落翻译'}
+              </span>
+              <div className="flex items-center gap-1.5">
+                {onRequestHdPreview && (
+                  <button
+                    type="button"
+                    disabled={loading || hdWaiting || paused}
+                    onClick={() => void handleHdCapture('translate')}
+                    className="rounded-md border border-amber-300/50 bg-amber-900/50 px-2 py-0.5 text-[11px] font-semibold text-amber-100 disabled:opacity-45"
+                  >
+                    🔍 立即高清拍译
+                  </button>
+                )}
+                {onRotate90 && (
+                  <button
+                    type="button"
+                    disabled={paused}
+                    onClick={onRotate90}
+                    className="rounded-md border border-amber-300/40 bg-black/25 px-2 py-0.5 text-[11px] text-amber-100 disabled:opacity-45"
+                  >
+                    🔄 旋转 90°
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -1493,10 +1660,29 @@ export default function DeskWebTranslatePanel({
           )}
 
           {/* 重点生词 & 学术术语 */}
-          {result.glossary.length > 0 && (
+          {result.glossary.length > 0 && (() => {
+            const unsavedSet = new Set<string>()
+            for (const g of result.glossary) {
+              const k = g.word.trim().toLowerCase()
+              if (k && !savedVocabKeys[k]) unsavedSet.add(k)
+            }
+            const unsavedGlossCnt = unsavedSet.size
+            return (
             <div className="space-y-1.5">
-              <div className="text-[11px] font-semibold text-[#8bb7a6]">
-                🔤 重点术语 & 生词{speechOk ? '（点词听发音）' : ''}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[11px] font-semibold text-[#8bb7a6]">
+                  🔤 重点术语 & 生词{speechOk ? '（点词听发音）' : ''}
+                </div>
+                {unsavedGlossCnt > 0 && (
+                  <button
+                    type="button"
+                    disabled={batchSavingVocab}
+                    onClick={() => void handleSaveAllVocab()}
+                    className="rounded-lg border border-amber-300/45 bg-amber-950/40 px-2 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-950/70 disabled:opacity-50"
+                  >
+                    {batchSavingVocab ? '收藏中…' : `+⭐ 全部收藏 (${unsavedGlossCnt})`}
+                  </button>
+                )}
               </div>
               <div className="flex flex-wrap gap-2">
                 {result.glossary.map((g, i) => {
@@ -1540,7 +1726,8 @@ export default function DeskWebTranslatePanel({
                 })}
               </div>
             </div>
-          )}
+            )
+          })()}
 
           {/* 长难句拆解 */}
           {result.key_sentence && (

@@ -2518,4 +2518,110 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       expect(screen.getByText(/不能只选正数/)).toBeInTheDocument()
     })
   })
+
+  it('Build 60: 整卷批改统计条、全收错题、全展解析、模糊自救旋转与 CuratorBlock 生词待复习直达', async () => {
+    vi.spyOn(api, 'listDeskVocab').mockResolvedValue({ active_count: 3, mastered_count: 1, items: [] })
+    vi.spyOn(api, 'checkDeskWork').mockResolvedValue({
+      ok: true,
+      status: 'ok',
+      latency_ms: 1120,
+      check: {
+        legible: false,
+        subject: '英语',
+        overall_summary: '共核对 3 题：1 对 2 错，画面略斜。',
+        items: [
+          {
+            question_ref: '第 1 题',
+            question_summary: 'Q1',
+            detected_answer: 'A',
+            verdict: 'correct',
+            feedback: '正确。',
+            hint: '',
+            correct_explanation: '解析一。',
+          },
+          {
+            question_ref: '第 2 题',
+            question_summary: 'Q2',
+            detected_answer: 'B',
+            verdict: 'incorrect',
+            feedback: 'B 有误。',
+            hint: '查时态。',
+            correct_explanation: '解析二。',
+          },
+          {
+            question_ref: '第 3 题',
+            question_summary: 'Q3',
+            detected_answer: 'D',
+            verdict: 'partial',
+            feedback: 'D 漏细节。',
+            hint: '查介词。',
+            correct_explanation: '解析三。',
+          },
+        ],
+      },
+    })
+    const saveMistakeSpy = vi
+      .spyOn(api, 'saveDeskCheckMistake')
+      .mockResolvedValueOnce({ ok: true, mistake_id: 91, has_image: true })
+      .mockResolvedValueOnce({ ok: true, mistake_id: 92, has_image: true })
+    const onRotate90 = vi.fn()
+    const onRequestHd = vi.fn()
+
+    const { unmount } = render(
+      <DeskWebTranslatePanel
+        sessionId="desk_b60"
+        cameraConnected
+        paused={false}
+        onRotate90={onRotate90}
+        onRequestHdPreview={onRequestHd}
+      />
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '✅ 校验我的作答' }))
+    await waitFor(() => {
+      expect(screen.getByText('✅ 1 对')).toBeInTheDocument()
+      expect(screen.getByText('❌ 1 错')).toBeInTheDocument()
+      expect(screen.getByText('⚠️ 1 偏')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '📌 全收错题 (2)' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '🔍 立即高清核对' })).toBeInTheDocument()
+    })
+
+    // 模糊自救旋转按钮生效
+    fireEvent.click(screen.getByRole('button', { name: '🔄 旋转 90°' }))
+    expect(onRotate90).toHaveBeenCalledTimes(1)
+
+    // 全展解析
+    fireEvent.click(screen.getByRole('button', { name: '👀 全展解析' }))
+    expect(screen.getByText('解析二。')).toBeInTheDocument()
+    expect(screen.getByText('解析三。')).toBeInTheDocument()
+
+    // 一键全收 2 道错题
+    fireEvent.click(screen.getByRole('button', { name: '📌 全收错题 (2)' }))
+    await waitFor(() => {
+      expect(saveMistakeSpy).toHaveBeenCalledTimes(2)
+      expect(screen.getByText('✓ 已收错题本 #91')).toBeInTheDocument()
+      expect(screen.getByText('✓ 已收错题本 #92')).toBeInTheDocument()
+    })
+    unmount()
+
+    // CuratorBlock: 有待复习生词时展示复习入口并跳转 /desk?panel=vocab
+    vi.spyOn(api, 'getCuratedToday').mockResolvedValueOnce({ date: '2026-12-28', items: [] })
+    vi.spyOn(api, 'listDeskVocab').mockResolvedValueOnce({ active_count: 4, mastered_count: 0, items: [] })
+
+    function LocProbe60() {
+      const loc = useLocation()
+      return <span data-testid="loc-probe-60">{loc.pathname + loc.search}</span>
+    }
+
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <CuratorBlock />
+        <LocProbe60 />
+      </MemoryRouter>
+    )
+
+    expect(await screen.findByText(/伴读生词待复习（4 词）/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '去自测 →' }))
+    expect(screen.getByTestId('loc-probe-60').textContent).toBe('/desk?panel=vocab')
+  })
 })

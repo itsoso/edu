@@ -1039,6 +1039,7 @@ export default function DeskWebLiveView({
           previewRevision={previewRevision}
           captureFrameBlob={captureCurrentFrameBlob}
           onRequestHdPreview={onRequestHdPreview}
+          onRotate90={() => stepRotation(90)}
           pendingCropRequest={translateCropReq}
           onClose={() => {
             setTranslateOpen(false)

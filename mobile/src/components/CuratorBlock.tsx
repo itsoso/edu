@@ -64,17 +64,23 @@ export default function CuratorBlock({ onNavigate }: Props) {
   const [open, setOpen] = useState(true)
   const [completedCount, setCompletedCount] = useState(0)
   const [dismissedCount, setDismissedCount] = useState(0)
+  const [vocabActiveCount, setVocabActiveCount] = useState(0)
 
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const r = await api.getCuratedToday()
+      const [r, vr] = await Promise.all([
+        api.getCuratedToday(),
+        api.listDeskVocab?.('active', 1).catch(() => null),
+      ])
       const all = r.items || []
       setItems(all)
       setCompletedCount(all.filter((i) => i.status === 'completed').length)
       setDismissedCount(all.filter((i) => i.status === 'dismissed').length)
+      setVocabActiveCount(Number(vr?.active_count || 0))
     } catch {
       setItems([])
+      setVocabActiveCount(0)
     } finally {
       setLoading(false)
     }
@@ -103,7 +109,7 @@ export default function CuratorBlock({ onNavigate }: Props) {
       </View>
     )
   }
-  if (items === null || (items.length === 0 && !loading)) {
+  if (items === null || (items.length === 0 && vocabActiveCount === 0 && !loading)) {
     return null
   }
 
@@ -217,6 +223,39 @@ export default function CuratorBlock({ onNavigate }: Props) {
 
       {open && (
         <>
+          {vocabActiveCount > 0 && (
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                backgroundColor: '#fef3c7',
+                borderColor: '#fde68a',
+                borderWidth: 1,
+                borderRadius: 10,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                gap: 8,
+              }}
+            >
+              <Text style={{ flex: 1, fontSize: 13, fontWeight: '600', color: '#78350f' }}>
+                ⭐ 伴读生词待复习（{vocabActiveCount} 词）
+              </Text>
+              <Pressable
+                onPress={() =>
+                  onNavigate?.('Desk', { openPanel: 'vocab', panelNonce: Date.now() })
+                }
+                style={{
+                  backgroundColor: '#d97706',
+                  borderRadius: 7,
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                }}
+              >
+                <Text style={{ color: '#fff', fontSize: 12, fontWeight: '700' }}>去自测 →</Text>
+              </Pressable>
+            </View>
+          )}
           {pending.length === 0 ? (
             <Text style={styles.emptyText}>
               {completedCount + dismissedCount > 0
