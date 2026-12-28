@@ -90,6 +90,7 @@ import DeskPhoneThumbBar from '../components/DeskPhoneThumbBar'
 import DeskSheetMapModal from '../components/DeskSheetMapModal'
 import DeskSplitRailPanel from '../components/DeskSplitRailPanel'
 import DeskStartCard from '../components/DeskStartCard'
+import DeskTranslatePanel from '../components/DeskTranslatePanel'
 import DeskVerifyBanner from '../components/DeskVerifyBanner'
 import DeskYesterdayReviewCard from '../components/DeskYesterdayReviewCard'
 import ImageLightboxModal from '../components/ImageLightboxModal'
@@ -186,6 +187,7 @@ export default function DeskScreen({ navigation, route }: any) {
   const [showExtractPreview, setShowExtractPreview] = useState(false)
   const [showMidCalibration, setShowMidCalibration] = useState(false)
   const [showSplitRail, setShowSplitRail] = useState(true)
+  const [standaloneTranslateOpen, setStandaloneTranslateOpen] = useState(false)
   const [railTab, setRailTab] = useState<'clean' | 'draft' | 'preview' | 'extract'>('clean')
   const [railFocusBox, setRailFocusBox] = useState<FocusBox | null>(null)
   const [subQuestionFocus, setSubQuestionFocus] = useState<SubQuestionTag>('')
@@ -2739,6 +2741,23 @@ export default function DeskScreen({ navigation, route }: any) {
         </View>
 
         <View style={styles.headerRight}>
+          <Pressable
+            onPress={() => setStandaloneTranslateOpen((v) => !v)}
+            style={({ pressed }) => [
+              styles.outlineChip,
+              standaloneTranslateOpen && { backgroundColor: '#daf1ce', borderColor: '#daf1ce' },
+              pressed && styles.btnPressed,
+            ]}
+          >
+            <Text
+              style={[
+                styles.outlineChipText,
+                standaloneTranslateOpen && { color: '#11392e', fontWeight: '700' },
+              ]}
+            >
+              📖 实时翻译
+            </Text>
+          </Pressable>
           {!problem && (
             <Pressable
               onPress={() => {
@@ -2840,6 +2859,21 @@ export default function DeskScreen({ navigation, route }: any) {
             <Text style={styles.noticeBannerText}>{statusNotice}</Text>
           </View>
         )}
+        {standaloneTranslateOpen && (
+          <DeskTranslatePanel
+            sessionId={session && !session.ended ? session.session_id : null}
+            cameraConnected={Boolean(session && !session.ended && session.camera_connected)}
+            paused={Boolean(session?.paused)}
+            lanPreviewUrl={session?.camera_telemetry?.lan_preview_url}
+            previewRevision={session?.preview_revision ?? 0}
+            onRequestHdPreview={
+              session && !session.ended && session.camera_connected
+                ? handleCapturePreviewFromPanel
+                : undefined
+            }
+            onClose={() => setStandaloneTranslateOpen(false)}
+          />
+        )}
 
         {/* 场景 A: 尚未开题 -> 实时画面窗（已连摄像头时）+ 收笔小结 + 昨晚微复盘 + 今晚编排 + 开题表单 */}
         {!problem && (
@@ -2852,12 +2886,14 @@ export default function DeskScreen({ navigation, route }: any) {
                 paused={session.paused}
                 cameraSettings={session.camera_settings}
                 lanPreviewUrl={session.camera_telemetry?.lan_preview_url}
+                previewRevision={session.preview_revision ?? 0}
                 remoteShutterBusy={remoteShutterBusy}
                 onToggleLiveView={handleToggleLiveView}
                 onUpdateCameraSettings={handleUpdateCameraSettingsVoid}
                 onCaptureClean={triggerCaptureCleanFromStrip}
                 onCaptureCleanCropped={handleCaptureCleanCropped}
                 onScanSheet={handleScanSheetVoid}
+                onRequestHdPreview={handleCapturePreviewFromPanel}
                 onOpenLightbox={openLightboxSource}
               />
             )}
@@ -3126,6 +3162,7 @@ export default function DeskScreen({ navigation, route }: any) {
                   paused={session.paused}
                   cameraSettings={session.camera_settings}
                   lanPreviewUrl={session.camera_telemetry?.lan_preview_url}
+                  previewRevision={session.preview_revision ?? 0}
                   remoteShutterBusy={remoteShutterBusy}
                   compact
                   onToggleLiveView={handleToggleLiveView}
@@ -3133,6 +3170,7 @@ export default function DeskScreen({ navigation, route }: any) {
                   onCaptureClean={triggerCaptureCleanFromStrip}
                   onCaptureCleanCropped={handleCaptureCleanCropped}
                   onCaptureDraft={triggerCaptureDraftFromStrip}
+                  onRequestHdPreview={handleCapturePreviewFromPanel}
                   onOpenLightbox={openLightboxSource}
                 />
               )}

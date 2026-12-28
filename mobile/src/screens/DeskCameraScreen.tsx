@@ -601,16 +601,16 @@ export default function DeskCameraScreen({ navigation }: any) {
       if (deskCameraNative.supportsFileCapture()) {
         const captured = await deskCameraNative.captureStillFile({
           deskew: false,
-          maxEdge: 960,
-          quality: 0.72,
+          maxEdge: 1440,
+          quality: 0.82,
         })
         tempUri = captured.uri
         await api.uploadDeskPreviewFrameFile(info.sessionId, captured.uri, info.cameraToken, capRot)
       } else {
         const b64 = await deskCameraNative.captureStillJpeg({
           deskew: false,
-          maxEdge: 960,
-          quality: 0.72,
+          maxEdge: 1440,
+          quality: 0.82,
         })
         await api.uploadDeskPreviewFrame(info.sessionId, b64, info.cameraToken, capRot)
       }

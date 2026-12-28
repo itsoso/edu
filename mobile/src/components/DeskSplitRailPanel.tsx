@@ -465,12 +465,14 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
             paused={session.paused}
             cameraSettings={session.camera_settings}
             lanPreviewUrl={session.camera_telemetry?.lan_preview_url}
+            previewRevision={session.preview_revision ?? 0}
             remoteShutterBusy={remoteShutterBusy}
             compact
             onToggleLiveView={(enabled) => onUpdateCameraSettings({ live_view: enabled }, false)}
             onUpdateCameraSettings={onUpdateCameraSettings}
             onCaptureClean={onCaptureClean}
             onCaptureCleanCropped={onCaptureCleanCropped}
+            onRequestHdPreview={onCapturePreview}
             onOpenLightbox={onOpenLightbox}
           />
         ) : null}

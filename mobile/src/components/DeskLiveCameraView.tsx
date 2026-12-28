@@ -28,6 +28,7 @@ import {
   DeskWebRtcViewerBridge,
   toMobileLanMjpegUrl,
 } from './DeskWebRtcBridge'
+import DeskTranslatePanel, { MobileTranslateCropRequest } from './DeskTranslatePanel'
 
 type Props = {
   sessionId: string
@@ -36,6 +37,7 @@ type Props = {
   paused: boolean
   cameraSettings?: DeskCameraSettings
   lanPreviewUrl?: string | null
+  previewRevision?: number
   remoteShutterBusy?: boolean
   compact?: boolean
   onToggleLiveView: (enabled: boolean) => void
@@ -47,6 +49,7 @@ type Props = {
   onCaptureCleanCropped?: (cropRegion: NormalizedBox) => void
   onCaptureDraft?: () => void
   onScanSheet?: () => void
+  onRequestHdPreview?: () => Promise<void> | void
   onOpenLightbox?: (source: ImageSourcePropType, title: string, subtitle?: string) => void
 }
 
@@ -85,6 +88,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   paused,
   cameraSettings,
   lanPreviewUrl = null,
+  previewRevision = 0,
   remoteShutterBusy = false,
   compact = false,
   onToggleLiveView,
@@ -93,6 +97,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   onCaptureCleanCropped,
   onCaptureDraft,
   onScanSheet,
+  onRequestHdPreview,
   onOpenLightbox,
 }: Props) {
   const liveViewOn = Boolean(cameraSettings?.live_view)
@@ -117,6 +122,9 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   const [vpSize, setVpSize] = useState({ width: 0, height: 0 })
   const [natSize, setNatSize] = useState({ width: 0, height: 0 })
   const [expandedView, setExpandedView] = useState(false)
+  const [translateOpen, setTranslateOpen] = useState(false)
+  const [translateCropReq, setTranslateCropReq] = useState<MobileTranslateCropRequest | null>(null)
+  const translateCropSeqRef = useRef(0)
 
   const lanMjpegUrl = useMemo(() => toMobileLanMjpegUrl(lanPreviewUrl), [lanPreviewUrl])
   const lanMjpegActive = Boolean(lanPreviewUrl && useLanDirect && useLanMjpeg && lanMjpegUrl)
@@ -437,14 +445,14 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
 
   const handleTapViewport = useCallback(
     (e: GestureResponderEvent) => {
-      if (!onCaptureCleanCropped || paused || !effectiveLiveReady) return
+      if (paused || !effectiveLiveReady) return
       const { offX, offY, renderW, renderH } = renderRect
       if (!renderW || !renderH) return
       const nx = Math.max(0, Math.min(1, (e.nativeEvent.locationX - offX) / renderW))
       const ny = Math.max(0, Math.min(1, (e.nativeEvent.locationY - offY) / renderH))
       setTapCenter({ cx: nx, cy: ny })
     },
-    [onCaptureCleanCropped, paused, effectiveLiveReady, renderRect]
+    [paused, effectiveLiveReady, renderRect]
   )
 
   const handleRetryLanDirect = useCallback(() => {
@@ -484,17 +492,33 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
           <Text style={styles.collapsedTitle}>🌿 专注隐屏中（摄像头后台静默守护）</Text>
           <Text style={styles.collapsedSub}>展开即可实时看图、点哪题定格哪题或调焦曝光</Text>
         </View>
-        <Pressable
-          disabled={paused}
-          onPress={() => onToggleLiveView(true)}
-          style={({ pressed }) => [
-            styles.expandBtn,
-            paused && { opacity: 0.45 },
-            pressed && styles.pressed,
-          ]}
-        >
-          <Text style={styles.expandBtnText}>📺 实时画面</Text>
-        </Pressable>
+        <View style={styles.collapsedBtns}>
+          <Pressable
+            disabled={paused}
+            onPress={() => {
+              setTranslateOpen(true)
+              onToggleLiveView(true)
+            }}
+            style={({ pressed }) => [
+              styles.hideBtn,
+              paused && { opacity: 0.45 },
+              pressed && styles.pressed,
+            ]}
+          >
+            <Text style={styles.hideBtnText}>📖 实时翻译</Text>
+          </Pressable>
+          <Pressable
+            disabled={paused}
+            onPress={() => onToggleLiveView(true)}
+            style={({ pressed }) => [
+              styles.expandBtn,
+              paused && { opacity: 0.45 },
+              pressed && styles.pressed,
+            ]}
+          >
+            <Text style={styles.expandBtnText}>📺 实时画面</Text>
+          </Pressable>
+        </View>
       </View>
     )
   }
@@ -541,6 +565,27 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
               style={({ pressed }) => [styles.miniChip, pressed && styles.pressed]}
             >
               <Text style={styles.miniChipText}>⚡ 试 WebRTC</Text>
+            </Pressable>
+          )}
+          {!paused && (
+            <Pressable
+              onPress={() =>
+                setTranslateOpen((v) => {
+                  if (v) setTranslateCropReq(null)
+                  return !v
+                })
+              }
+              style={({ pressed }) => [
+                styles.rotateHeaderBtn,
+                translateOpen && styles.translateBtnActive,
+                pressed && styles.pressed,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel="开启实时翻译"
+            >
+              <Text style={[styles.rotateHeaderText, translateOpen && styles.translateBtnTextActive]}>
+                📖 实时翻译
+              </Text>
             </Pressable>
           )}
           {!paused && (
@@ -731,22 +776,59 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
         )}
       </Pressable>
 
-      {tapBox && onCaptureCleanCropped ? (
+      {tapBox ? (
         <View style={styles.cropConfirmRow}>
+          {onCaptureCleanCropped && (
+            <Pressable
+              disabled={remoteShutterBusy || paused}
+              onPress={() => {
+                const chosen = tapBox
+                setTapCenter(null)
+                onCaptureCleanCropped(chosen)
+              }}
+              style={({ pressed }) => [
+                styles.captureBtn,
+                (remoteShutterBusy || paused) && { opacity: 0.45 },
+                pressed && styles.pressed,
+              ]}
+            >
+              <Text style={styles.captureBtnText}>✂️ 只定格框中这题</Text>
+            </Pressable>
+          )}
           <Pressable
-            disabled={remoteShutterBusy || paused}
+            disabled={paused}
             onPress={() => {
               const chosen = tapBox
               setTapCenter(null)
-              onCaptureCleanCropped(chosen)
+              setTranslateOpen(true)
+              translateCropSeqRef.current += 1
+              setTranslateCropReq({ id: translateCropSeqRef.current, kind: 'check', box: chosen })
             }}
             style={({ pressed }) => [
-              styles.captureBtn,
-              (remoteShutterBusy || paused) && { opacity: 0.45 },
+              styles.rotateHeaderBtn,
+              styles.rotateHeaderBtnActive,
+              paused && { opacity: 0.45 },
               pressed && styles.pressed,
             ]}
           >
-            <Text style={styles.captureBtnText}>✂️ 只定格框中这题</Text>
+            <Text style={styles.rotateHeaderText}>✅ 校验框中这题</Text>
+          </Pressable>
+          <Pressable
+            disabled={paused}
+            onPress={() => {
+              const chosen = tapBox
+              setTapCenter(null)
+              setTranslateOpen(true)
+              translateCropSeqRef.current += 1
+              setTranslateCropReq({ id: translateCropSeqRef.current, kind: 'translate', box: chosen })
+            }}
+            style={({ pressed }) => [
+              styles.rotateHeaderBtn,
+              paused && { opacity: 0.45 },
+              pressed && styles.pressed,
+            ]}
+          >
+            <Text style={styles.rotateHeaderText}>📖 翻译框中这段</Text>
           </Pressable>
           {CROP_PRESETS.map((p) => {
             const active = cropPreset === p.key
@@ -769,8 +851,8 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
             <Text style={styles.miniChipText}>✕ 取消</Text>
           </Pressable>
         </View>
-      ) : onCaptureCleanCropped && effectiveLiveReady ? (
-        <Text style={styles.tapHint}>💡 轻点画面中任意一道题，可高分直裁「只定格这一题」</Text>
+      ) : effectiveLiveReady ? (
+        <Text style={styles.tapHint}>💡 轻点画面任意题目或英文段落，可「只定格这题」或「📖 翻译框中这段」</Text>
       ) : null}
 
       <View style={styles.controlsRow}>
@@ -857,6 +939,22 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
           )}
         </View>
       </View>
+
+      {translateOpen && (
+        <DeskTranslatePanel
+          sessionId={sessionId}
+          cameraConnected={cameraConnected}
+          paused={paused}
+          lanPreviewUrl={lanPreviewUrl}
+          previewRevision={previewRevision}
+          onRequestHdPreview={onRequestHdPreview}
+          pendingCropRequest={translateCropReq}
+          onClose={() => {
+            setTranslateOpen(false)
+            setTranslateCropReq(null)
+          }}
+        />
+      )}
     </View>
   )
 })
@@ -877,6 +975,9 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   collapsedMeta: { flex: 1, gap: 2 },
+  collapsedBtns: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  translateBtnActive: { backgroundColor: '#daf1ce', borderColor: '#daf1ce' },
+  translateBtnTextActive: { color: '#11392e' },
   collapsedTitle: { color: '#cde8da', fontSize: 13, fontWeight: '700' },
   collapsedSub: { color: '#7fa798', fontSize: 11 },
   expandBtn: {

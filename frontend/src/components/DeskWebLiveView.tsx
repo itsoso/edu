@@ -6,6 +6,7 @@ import {
   isWebRtcSupported,
   toLanMjpegUrl,
 } from '../lib/deskWebRtc'
+import DeskWebTranslatePanel, { TranslateCropRequest } from './DeskWebTranslatePanel'
 
 export type WebCropBox = { x1: number; y1: number; x2: number; y2: number }
 
@@ -52,12 +53,14 @@ type Props = {
   paused: boolean
   cameraSettings?: DeskCameraSettings
   lanPreviewUrl?: string | null
+  previewRevision?: number
   remoteShutterBusy?: boolean
   onToggleLiveView: (enabled: boolean) => void
   onUpdateCameraSettings: (patch: Partial<DeskCameraSettings>, triggerPreview?: boolean) => void
   onCaptureClean?: () => void
   onCaptureCleanCropped?: (box: WebCropBox) => void
   onCaptureDraft?: () => void
+  onRequestHdPreview?: () => Promise<void> | void
 }
 
 /**
@@ -72,12 +75,14 @@ export default function DeskWebLiveView({
   paused,
   cameraSettings,
   lanPreviewUrl = null,
+  previewRevision = 0,
   remoteShutterBusy = false,
   onToggleLiveView,
   onUpdateCameraSettings,
   onCaptureClean,
   onCaptureCleanCropped,
   onCaptureDraft,
+  onRequestHdPreview,
 }: Props) {
   const liveViewOn = Boolean(cameraSettings?.live_view)
   const zoom = cameraSettings?.zoom ?? 1
@@ -114,6 +119,8 @@ export default function DeskWebLiveView({
   const [natSize, setNatSize] = useState({ width: 0, height: 0 })
   const [vpSize, setVpSize] = useState({ width: 0, height: 0 })
   const [expandedView, setExpandedView] = useState(false)
+  const [translateOpen, setTranslateOpen] = useState(false)
+  const [translateCropReq, setTranslateCropReq] = useState<TranslateCropRequest | null>(null)
 
   const latestRevRef = useRef(0)
   const slotsRef = useRef<[number, number]>([0, 0])
@@ -124,6 +131,8 @@ export default function DeskWebLiveView({
   const rtcVideoRef = useRef<HTMLVideoElement | null>(null)
   const rtcStreamRef = useRef<MediaStream | null>(null)
   const prevRtcBlobUrlRef = useRef<string | null>(null)
+  const latestRtcBlobRef = useRef<Blob | null>(null)
+  const translateCropSeqRef = useRef(0)
 
   const rtcLiveActive =
     rtcStatus === 'connected' &&
@@ -274,6 +283,7 @@ export default function DeskWebLiveView({
         if (st === 'fallback' || st === 'idle') {
           setRtcStreamReady(false)
           rtcStreamRef.current = null
+          latestRtcBlobRef.current = null
           if (rtcVideoRef.current) rtcVideoRef.current.srcObject = null
         }
       },
@@ -290,6 +300,7 @@ export default function DeskWebLiveView({
       },
       onFrameBlob: (blob) => {
         if (cancelled) return
+        latestRtcBlobRef.current = blob
         const nextUrl = URL.createObjectURL(blob)
         const old = prevRtcBlobUrlRef.current
         prevRtcBlobUrlRef.current = nextUrl
@@ -306,6 +317,7 @@ export default function DeskWebLiveView({
       cancelled = true
       viewer.stop()
       rtcStreamRef.current = null
+      latestRtcBlobRef.current = null
       if (rtcVideoRef.current) rtcVideoRef.current.srcObject = null
       if (prevRtcBlobUrlRef.current) {
         URL.revokeObjectURL(prevRtcBlobUrlRef.current)
@@ -463,8 +475,56 @@ export default function DeskWebLiveView({
     [sessionId, allowLanDirect, useLanDirect, lanPreviewUrl]
   )
 
+  const captureCurrentFrameBlob = useCallback(async (): Promise<Blob | null> => {
+    // 1. WebRTC DataChannel 最新 JPEG Blob（零编码开销、100% 当下鲜帧）
+    if (rtcLiveActive && rtcMode === 'datachannel' && latestRtcBlobRef.current) {
+      return latestRtcBlobRef.current
+    }
+    // 2. WebRTC Video 流当前帧 Canvas 截图（0ms 鲜帧）
+    const v = rtcVideoRef.current
+    if (rtcLiveActive && rtcMode === 'video' && v && v.videoWidth > 0 && v.videoHeight > 0) {
+      try {
+        const c = document.createElement('canvas')
+        const longEdge = Math.max(v.videoWidth, v.videoHeight)
+        const scale = longEdge > 1440 ? 1440 / longEdge : 1
+        c.width = Math.max(1, Math.round(v.videoWidth * scale))
+        c.height = Math.max(1, Math.round(v.videoHeight * scale))
+        const ctx = c.getContext('2d')
+        if (ctx) {
+          ctx.drawImage(v, 0, 0, c.width, c.height)
+          return await new Promise<Blob | null>((resolve) =>
+            c.toBlob((b) => resolve(b), 'image/jpeg', 0.85)
+          )
+        }
+      } catch {
+        /* fall back to server frame */
+      }
+    }
+    // 3. HTTP 局域网直连时直接拉取最新单帧（1.6s 超时防半开挂死，避免云端 5s 节流滞后）
+    if (allowLanDirect && useLanDirect && lanPreviewUrl) {
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null
+      const timer = ctrl ? window.setTimeout(() => ctrl.abort(), 1600) : null
+      try {
+        const sep = lanPreviewUrl.includes('?') ? '&' : '?'
+        const resp = await fetch(
+          `${lanPreviewUrl}${sep}t=${Date.now()}`,
+          ctrl ? { signal: ctrl.signal } : undefined
+        )
+        if (resp.ok) {
+          const b = await resp.blob()
+          if (b && b.size > 0) return b
+        }
+      } catch {
+        /* fall back to server frame */
+      } finally {
+        if (timer !== null) window.clearTimeout(timer)
+      }
+    }
+    return null
+  }, [rtcLiveActive, rtcMode, allowLanDirect, useLanDirect, lanPreviewUrl])
+
   const handleViewportClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!onCaptureCleanCropped || paused || !effectiveLiveReady) return
+    if (paused || !effectiveLiveReady) return
     const rect = e.currentTarget.getBoundingClientRect()
     if (!rect.width || !rect.height || !natSize.width || !natSize.height) return
     const nw = visualSwapped ? natSize.height : natSize.width
@@ -518,14 +578,27 @@ export default function DeskWebLiveView({
             展开即可实时看桌面纸面、点选单题直裁或调焦曝光
           </div>
         </div>
-        <button
-          type="button"
-          disabled={paused}
-          onClick={() => onToggleLiveView(true)}
-          className="rounded-xl bg-[#daf1ce] px-3.5 py-2 text-xs font-semibold text-[#11392e] disabled:opacity-45"
-        >
-          📺 实时画面
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={paused}
+            onClick={() => {
+              setTranslateOpen(true)
+              onToggleLiveView(true)
+            }}
+            className="rounded-xl border border-[#316a5a] bg-[#163930] px-3 py-2 text-xs font-semibold text-[#daf1ce] disabled:opacity-45"
+          >
+            📖 实时翻译
+          </button>
+          <button
+            type="button"
+            disabled={paused}
+            onClick={() => onToggleLiveView(true)}
+            className="rounded-xl bg-[#daf1ce] px-3.5 py-2 text-xs font-semibold text-[#11392e] disabled:opacity-45"
+          >
+            📺 实时画面
+          </button>
+        </div>
       </div>
     )
   }
@@ -588,6 +661,22 @@ export default function DeskWebLiveView({
           )}
           {!paused && (
             <>
+              <button
+                type="button"
+                onClick={() =>
+                  setTranslateOpen((v) => {
+                    if (v) setTranslateCropReq(null)
+                    return !v
+                  })
+                }
+                className={`rounded-xl border px-3 py-1 text-xs font-semibold ${
+                  translateOpen
+                    ? 'border-[#daf1ce] bg-[#daf1ce] text-[#11392e]'
+                    : 'border-emerald-300/60 bg-[#143c32] text-[#daf1ce]'
+                }`}
+              >
+                📖 翻译/核对
+              </button>
               <button
                 type="button"
                 onClick={() => stepRotation(90)}
@@ -778,19 +867,49 @@ export default function DeskWebLiveView({
         )}
       </div>
 
-      {tapBox && onCaptureCleanCropped ? (
+      {tapBox ? (
         <div className="flex flex-wrap items-center gap-2 text-xs">
+          {onCaptureCleanCropped && (
+            <button
+              type="button"
+              disabled={remoteShutterBusy || paused}
+              onClick={() => {
+                const chosen = tapBox
+                setTapCenter(null)
+                onCaptureCleanCropped(chosen)
+              }}
+              className="rounded-xl bg-[#daf1ce] px-3 py-1.5 font-semibold text-[#11392e] disabled:opacity-45"
+            >
+              ✂️ 只定格框中这题
+            </button>
+          )}
           <button
             type="button"
-            disabled={remoteShutterBusy || paused}
+            disabled={paused}
             onClick={() => {
               const chosen = tapBox
               setTapCenter(null)
-              onCaptureCleanCropped(chosen)
+              setTranslateOpen(true)
+              translateCropSeqRef.current += 1
+              setTranslateCropReq({ id: translateCropSeqRef.current, kind: 'check', box: chosen })
             }}
-            className="rounded-xl bg-[#daf1ce] px-3 py-1.5 font-semibold text-[#11392e] disabled:opacity-45"
+            className="rounded-xl border border-emerald-300/70 bg-[#1a5241] px-3 py-1.5 font-semibold text-[#e6faef] disabled:opacity-45"
           >
-            ✂️ 只定格框中这题
+            ✅ 校验框中这题
+          </button>
+          <button
+            type="button"
+            disabled={paused}
+            onClick={() => {
+              const chosen = tapBox
+              setTapCenter(null)
+              setTranslateOpen(true)
+              translateCropSeqRef.current += 1
+              setTranslateCropReq({ id: translateCropSeqRef.current, kind: 'translate', box: chosen })
+            }}
+            className="rounded-xl border border-emerald-300/70 bg-[#174437] px-3 py-1.5 font-semibold text-[#e2f8ec] disabled:opacity-45"
+          >
+            📖 翻译框中这段
           </button>
           {CROP_PRESETS.map((p) => (
             <button
@@ -814,9 +933,9 @@ export default function DeskWebLiveView({
             ✕ 取消
           </button>
         </div>
-      ) : onCaptureCleanCropped && effectiveLiveReady ? (
+      ) : effectiveLiveReady ? (
         <div className="text-[11px] text-[#7da898]">
-          💡 点击画面中任意一道题，可高分直裁「只定格这一题」
+          💡 点击画面任意题目或英文段落，可一键「只定格这题」或「📖 翻译框中这段」
         </div>
       ) : null}
 
@@ -888,6 +1007,21 @@ export default function DeskWebLiveView({
           )}
         </div>
       </div>
+      {translateOpen && (
+        <DeskWebTranslatePanel
+          sessionId={sessionId}
+          cameraConnected={cameraConnected}
+          paused={paused}
+          previewRevision={previewRevision}
+          captureFrameBlob={captureCurrentFrameBlob}
+          onRequestHdPreview={onRequestHdPreview}
+          pendingCropRequest={translateCropReq}
+          onClose={() => {
+            setTranslateOpen(false)
+            setTranslateCropReq(null)
+          }}
+        />
+      )}
     </div>
   )
 }

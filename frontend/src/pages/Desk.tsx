@@ -29,6 +29,7 @@ import DeskWebFinishSummaryCard from '../components/DeskWebFinishSummaryCard'
 import DeskWebLiveView, { WebCropBox } from '../components/DeskWebLiveView'
 import DeskWebMicroBoard from '../components/DeskWebMicroBoard'
 import DeskWebSheetMapModal from '../components/DeskWebSheetMapModal'
+import DeskWebTranslatePanel from '../components/DeskWebTranslatePanel'
 import MathText from '../components/MathText'
 import QrCodeSvg from '../components/QrCodeSvg'
 import { isWebSpeechSupported, speakDeskText, stopDeskSpeech } from '../lib/deskSpeech'
@@ -138,6 +139,7 @@ export default function Desk() {
   const [showSlipDraftOverlay, setShowSlipDraftOverlay] = useState(false)
   const [showExtractPreview, setShowExtractPreview] = useState(false)
   const [showHwGuide, setShowHwGuide] = useState(false)
+  const [standaloneTranslateOpen, setStandaloneTranslateOpen] = useState(false)
   const [copiedHwCmd, setCopiedHwCmd] = useState(false)
   const [sheetModalOpen, setSheetModalOpen] = useState(false)
   const [sheetBusy, setSheetBusy] = useState(false)
@@ -1527,6 +1529,17 @@ export default function Desk() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
+            <button
+              type="button"
+              onClick={() => setStandaloneTranslateOpen((v) => !v)}
+              className={`rounded-full border px-3 py-1 font-medium transition ${
+                standaloneTranslateOpen
+                  ? 'border-[#daf1ce] bg-[#daf1ce] text-[#11392e]'
+                  : 'border-[#336f5e] bg-[#14372e] text-[#daf1ce] hover:bg-[#194439]'
+              }`}
+            >
+              📖 实时翻译/论文
+            </button>
             {speechAvailable && (
               <button
                 type="button"
@@ -1606,6 +1619,20 @@ export default function Desk() {
             {statusNotice}
           </div>
         )}
+        {standaloneTranslateOpen && (
+          <DeskWebTranslatePanel
+            sessionId={session && !session.ended ? session.session_id : null}
+            cameraConnected={Boolean(session && !session.ended && session.camera_connected)}
+            paused={Boolean(session?.paused)}
+            previewRevision={session?.preview_revision ?? 0}
+            onRequestHdPreview={
+              session && !session.ended && session.camera_connected
+                ? () => handleRemoteCameraCapture('capture_preview')
+                : undefined
+            }
+            onClose={() => setStandaloneTranslateOpen(false)}
+          />
+        )}
 
         {/* 场景 A: 尚未开题 -> 收笔小结 + 实时摄像头窗 + 今晚防熬夜编排 + 极简开题与多端配对面板 */}
         {!problem && (
@@ -1641,6 +1668,7 @@ export default function Desk() {
                 paused={session.paused}
                 cameraSettings={session.camera_settings}
                 lanPreviewUrl={session.camera_telemetry?.lan_preview_url}
+                previewRevision={session.preview_revision ?? 0}
                 remoteShutterBusy={remoteShutterBusy}
                 onToggleLiveView={(enabled) =>
                   void handleUpdateCameraSettings({ live_view: enabled }, false)
@@ -1652,6 +1680,7 @@ export default function Desk() {
                 onCaptureCleanCropped={(box) =>
                   void handleRemoteCameraCapture('capture_clean', box)
                 }
+                onRequestHdPreview={() => handleRemoteCameraCapture('capture_preview')}
               />
             )}
             <div className="grid gap-5 lg:grid-cols-5">
@@ -2202,6 +2231,7 @@ export default function Desk() {
                   paused={session.paused}
                   cameraSettings={session.camera_settings}
                   lanPreviewUrl={session.camera_telemetry?.lan_preview_url}
+                  previewRevision={session.preview_revision ?? 0}
                   remoteShutterBusy={remoteShutterBusy}
                   onToggleLiveView={(enabled) =>
                     void handleUpdateCameraSettings({ live_view: enabled }, false)
@@ -2214,6 +2244,7 @@ export default function Desk() {
                     void handleRemoteCameraCapture('capture_clean', box)
                   }
                   onCaptureDraft={() => void handleRemoteCameraCapture('capture_draft')}
+                  onRequestHdPreview={() => handleRemoteCameraCapture('capture_preview')}
                 />
               </div>
             )}

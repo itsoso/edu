@@ -390,4 +390,154 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
     expect(extractText(tree.root)).toContain('⚡ 试直连')
     act(() => tree.unmount())
   })
+
+  it('Build 55: DeskLiveCameraView 内置实时翻译面板支持一键译当前画面与本页追问', async () => {
+    jest.spyOn(api, 'getDeskLiveFrameMeta').mockResolvedValue({
+      has_live_frame: true,
+      live_revision: 3,
+      live_view: true,
+      camera_connected: true,
+      paused: false,
+      ended: false,
+      rotation: 0,
+    })
+    const trSpy = jest.spyOn(api, 'translateDeskSession').mockResolvedValue({
+      status: 'ok',
+      mode: 'exam',
+      latency_ms: 1620,
+      translation: {
+        legible: true,
+        detected_kind: 'exam',
+        title: '阅读理解 B 篇',
+        summary: '介绍了城市绿化对降温的积极作用。',
+        paragraphs: [
+          { en: 'Urban trees significantly reduce heat islands.', zh: '城市树木能显著缓解热岛效应。' },
+        ],
+        glossary: [
+          { word: 'significantly', meaning: '显著地', note: '阅读高频副词' },
+        ],
+        key_sentence: null,
+        exam_tip: '注意 significantly 对应的程度副词替换考点。',
+      },
+    })
+
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskLiveCameraView
+          sessionId="sid_tr_55"
+          authToken="tok"
+          cameraConnected
+          paused={false}
+          cameraSettings={{ zoom: 1, rotation: 0, dim_screen: false, exposure: 'standard', live_view: true }}
+          onToggleLiveView={jest.fn()}
+          onUpdateCameraSettings={jest.fn()}
+        />
+      )
+    })
+
+    act(() => {
+      findPressableWithText(tree.root, '📖 实时翻译').props.onPress()
+    })
+    expect(extractText(tree.root)).toContain('📖 译当前画面')
+
+    act(() => {
+      findPressableWithText(tree.root, '📝 英语做题').props.onPress()
+    })
+    await act(async () => {
+      findPressableWithText(tree.root, '📖 译当前画面').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(trSpy).toHaveBeenCalledWith(
+      'sid_tr_55',
+      expect.objectContaining({ mode: 'exam', auto: false })
+    )
+    expect(extractText(tree.root)).toContain('城市树木能显著缓解热岛效应。')
+    expect(extractText(tree.root)).toContain('significantly')
+    expect(extractText(tree.root)).toContain('做题线索')
+    act(() => tree.unmount())
+  })
+
+  it('Build 55: DeskLiveCameraView 内置作业实时核对支持补充作答、一键校验与折叠解析', async () => {
+    jest.spyOn(api, 'getDeskLiveFrameMeta').mockResolvedValue({
+      has_live_frame: true,
+      live_revision: 4,
+      live_view: true,
+      camera_connected: true,
+      paused: false,
+      ended: false,
+      rotation: 0,
+    })
+    const checkSpy = jest.spyOn(api, 'checkDeskWork').mockResolvedValue({
+      ok: true,
+      cropped: false,
+      latency_ms: 1380,
+      check: {
+        legible: true,
+        subject: '英语',
+        overall_summary: '第 1 题选 B 有误，建议再看时态线索。',
+        items: [
+          {
+            question_ref: '第 1 题',
+            question_summary: 'Where is Tom? He ___ to the library.',
+            detected_answer: '手写 B',
+            verdict: 'incorrect',
+            feedback: 'B 表示去过已回来，与题干语境不符。',
+            hint: '区分 has been to 与 has gone to。',
+            correct_explanation: '正确选项是 C（has gone）。',
+          },
+        ],
+      },
+    })
+
+    let tree!: renderer.ReactTestRenderer
+    act(() => {
+      tree = renderer.create(
+        <DeskLiveCameraView
+          sessionId="sid_chk_55"
+          authToken="tok"
+          cameraConnected
+          paused={false}
+          cameraSettings={{ zoom: 1, rotation: 0, dim_screen: false, exposure: 'standard', live_view: true }}
+          onToggleLiveView={jest.fn()}
+          onUpdateCameraSettings={jest.fn()}
+        />
+      )
+    })
+
+    act(() => {
+      findPressableWithText(tree.root, '📖 实时翻译').props.onPress()
+    })
+
+    const noteInput = tree.root
+      .findAllByType(require('react-native').TextInput)
+      .find((el) => String(el.props.placeholder || '').includes('第一题我写了B'))
+    expect(noteInput).toBeDefined()
+    act(() => {
+      noteInput!.props.onChangeText('第一题我写了B')
+    })
+
+    await act(async () => {
+      findPressableWithText(tree.root, '✅ 校验我的作答').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(checkSpy).toHaveBeenCalledWith(
+      'sid_chk_55',
+      expect.objectContaining({ studentNote: '第一题我写了B', source: 'live' })
+    )
+    const beforeReveal = extractText(tree.root)
+    expect(beforeReveal).toContain('❌ 有误')
+    expect(beforeReveal).toContain('作答：手写 B')
+    expect(beforeReveal).not.toContain('正确选项是 C')
+
+    act(() => {
+      findPressableWithText(tree.root, '👀 展开核对答案与解析').props.onPress()
+    })
+    expect(extractText(tree.root)).toContain('正确选项是 C')
+    act(() => tree.unmount())
+  })
 })

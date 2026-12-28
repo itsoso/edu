@@ -207,3 +207,22 @@ export function speakDeskText(raw: string): void {
     /* ignore */
   }
 }
+
+export function speakEnglishText(raw: string): void {
+  if (!isWebSpeechSupported()) return
+  const clean = String(raw || '')
+    .replace(/\$[^$]*\$/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!clean) return
+  try {
+    window.speechSynthesis.cancel()
+    const utter = new window.SpeechSynthesisUtterance(clean)
+    utter.lang = 'en-US'
+    utter.rate = 0.92
+    utter.volume = 0.9
+    window.speechSynthesis.speak(utter)
+  } catch {
+    /* ignore */
+  }
+}

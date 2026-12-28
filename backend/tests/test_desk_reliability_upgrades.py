@@ -652,3 +652,292 @@ def test_desk_cam_bridge_mjpeg_stream_endpoint():
     finally:
         srv.stop()
 
+
+def test_desk_live_translate_auto_page_turn_and_followup(client, helpers, monkeypatch):
+    """Build 55: 桌面实时翻译、翻页自动防抖门控（移动中/未翻页零模型调用）、局部裁段与追问."""
+    import routes.desk as desk_routes
+
+    helpers.register_student(client, username="translate_kid")
+    sess = client.post("/api/desk/sessions", json={}).get_json()
+    sid = sess["session_id"]
+
+    calls: list[dict] = []
+
+    class FakeVision:
+        def configured(self):
+            return True
+
+        def translate_image(self, image_bytes, *, mode="auto", cropped=False):
+            calls.append({"fn": "image", "mode": mode, "cropped": cropped, "len": len(image_bytes)})
+            return {
+                "legible": True,
+                "detected_kind": "paper" if mode != "exam" else "exam",
+                "title": "Attention Is All You Need",
+                "summary": "本文提出完全基于注意力机制的 Transformer 架构。",
+                "paragraphs": [
+                    {
+                        "en": "We propose a new simple network architecture, the Transformer.",
+                        "zh": "我们提出了一种全新的简洁网络架构 Transformer。",
+                    }
+                ],
+                "glossary": [
+                    {
+                        "word": "architecture",
+                        "phonetic": "/ˈɑːrkɪtektʃər/",
+                        "meaning": "架构；体系结构",
+                        "note": "论文高频术语",
+                    }
+                ],
+                "key_sentence": {
+                    "en": "We propose a new simple network architecture, the Transformer.",
+                    "structure": "主干 We propose a new architecture，the Transformer 作同位语",
+                    "zh": "我们提出了一种全新的简洁网络架构 Transformer。",
+                },
+                "exam_tip": "注意同位语解释核心名词" if mode == "exam" else "",
+            }
+
+        def translate_text(self, text, *, mode="auto"):
+            calls.append({"fn": "text", "mode": mode, "text": text})
+            return {
+                "legible": True,
+                "detected_kind": "general",
+                "title": "段落精译",
+                "summary": "概括这段英文",
+                "paragraphs": [{"en": text, "zh": "对应中文译文"}],
+                "glossary": [],
+                "key_sentence": None,
+                "exam_tip": "",
+            }
+
+        def answer_translation_followup(self, question, prev_translation, *, image_bytes=None, mode="auto"):
+            calls.append({"fn": "ask", "q": question, "has_img": bool(image_bytes)})
+            return {
+                "answer": "the Transformer 在句中作 architecture 的同位语，用来直接命名该架构。",
+                "highlight_quote": "a new simple network architecture, the Transformer",
+            }
+
+    monkeypatch.setattr(desk_routes, "get_desk_vision", lambda: FakeVision())
+
+    def _solid_jpeg(rgb: tuple[int, int, int]) -> bytes:
+        img = Image.new("RGB", (640, 480), color=rgb)
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+
+    page1 = _solid_jpeg((230, 230, 230))
+    page2 = _solid_jpeg((60, 60, 60))
+
+    # 1. 手动翻译第 1 页（带局部裁段）
+    r1 = client.post(
+        f"/api/desk/sessions/{sid}/translate",
+        data={"mode": "paper", "crop_region": '{"x1":0.1,"y1":0.1,"x2":0.8,"y2":0.6}', "file": (BytesIO(page1), "p1.jpg")},
+        content_type="multipart/form-data",
+    )
+    assert r1.status_code == 200
+    b1 = r1.get_json()
+    assert b1["status"] == "ok"
+    assert b1["cropped"] is True
+    assert b1["translation"]["title"] == "Attention Is All You Need"
+    assert len(calls) == 1 and calls[0]["cropped"] is True
+
+    # 2. 自动翻页探测同一页 -> 零模型调用直接返回 unchanged
+    r_same = client.post(
+        f"/api/desk/sessions/{sid}/translate",
+        data={"mode": "paper", "auto": "1", "file": (BytesIO(page1), "p1.jpg")},
+        content_type="multipart/form-data",
+    )
+    assert r_same.status_code == 200
+    assert r_same.get_json()["status"] == "unchanged"
+    assert len(calls) == 1
+
+    # 3. 翻到第 2 页：首帧视为移动中 (moving，零模型调用)，静止后第 2 帧自动翻译！
+    r_mov = client.post(
+        f"/api/desk/sessions/{sid}/translate",
+        data={"mode": "paper", "auto": "1", "file": (BytesIO(page2), "p2.jpg")},
+        content_type="multipart/form-data",
+    )
+    assert r_mov.status_code == 200
+    assert r_mov.get_json()["status"] == "moving"
+    assert len(calls) == 1
+
+    r_settled = client.post(
+        f"/api/desk/sessions/{sid}/translate",
+        data={"mode": "paper", "auto": "1", "file": (BytesIO(page2), "p2.jpg")},
+        content_type="multipart/form-data",
+    )
+    assert r_settled.status_code == 200
+    assert r_settled.get_json()["status"] == "ok"
+    assert len(calls) == 2
+
+    # 4. 追问当前页：自动带入内存图片与上次翻译上下文
+    r_ask = client.post(
+        f"/api/desk/sessions/{sid}/translate/ask",
+        json={"question": "the Transformer 在句中做什么成分？", "mode": "paper"},
+    )
+    assert r_ask.status_code == 200
+    assert "同位语" in r_ask.get_json()["answer"]
+    assert calls[-1]["fn"] == "ask" and calls[-1]["has_img"] is True
+
+    # 5. 免会话文本直译端点可用
+    r_standalone = client.post("/api/desk/translate", json={"text": "Knowledge is power.", "mode": "exam"})
+    assert r_standalone.status_code == 200
+    assert r_standalone.get_json()["translation"]["paragraphs"][0]["zh"] == "对应中文译文"
+
+    # 6. 暂停会话后自动清空内存翻译帧与上下文
+    assert client.post(f"/api/desk/sessions/{sid}/pause", json={"paused": True}).status_code == 200
+    assert client.post(f"/api/desk/sessions/{sid}/pause", json={"paused": False}).status_code == 200
+    r_ask_after = client.post(
+        f"/api/desk/sessions/{sid}/translate/ask",
+        json={"question": "再问一句", "mode": "paper"},
+    )
+    assert r_ask_after.status_code == 409
+
+
+def test_desk_check_work_and_verify_solution_live_frame_and_student_note(client, helpers, monkeypatch):
+    """Build 55: 免开题实时作业核对(全科/手写选项如 B /局部裁题/追问联动) + verify-solution 实时帧兜底与 student_note 透传."""
+    from io import BytesIO
+    from PIL import Image
+    import routes.desk as desk_routes
+
+    helpers.register_student(client, username="check_work_kid")
+    res = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision", "subject": "英语"})
+    assert res.status_code == 201
+    sid = res.get_json()["session_id"]
+
+    vision_calls: list[dict] = []
+    solver_calls: list[dict] = []
+
+    class FakeVision:
+        def configured(self):
+            return True
+
+        def check_homework_image(self, image_bytes, *, student_note="", cropped=False):
+            vision_calls.append({"fn": "check", "note": student_note, "cropped": cropped, "nbytes": len(image_bytes)})
+            return {
+                "legible": True,
+                "subject": "英语",
+                "overall_summary": "第 1 题你选了 B，有 1 处动词时态线索需要再核对。",
+                "items": [
+                    {
+                        "question_ref": "第 1 题",
+                        "question_summary": "— Where is Tom? — He ___ to the library.",
+                        "detected_answer": "手写 B (has been)",
+                        "verdict": "incorrect",
+                        "feedback": "你写了 B（has been 表示去过已回来），但题干问 Tom 现在人在哪，还没回来。",
+                        "hint": "对比 has been to 与 has gone to 的区别。",
+                        "correct_explanation": "正确答案选 C（has gone）。因为人此时不在现场，应用 has gone to。",
+                    }
+                ],
+            }
+
+        def answer_translation_followup(self, question, prev_translation, *, image_bytes=None, mode="auto"):
+            vision_calls.append(
+                {
+                    "fn": "ask",
+                    "q": question,
+                    "title": (prev_translation or {}).get("title"),
+                    "has_img": bool(image_bytes),
+                }
+            )
+            return {
+                "answer": "has been to 表示去过已经回来了；has gone to 表示去了还没回来，所以这里不能选 B。",
+                "highlight_quote": "Where is Tom?",
+            }
+
+        def analyze_draft(self, clean_image_bytes, draft_images, problem_summary):
+            vision_calls.append({"fn": "analyze_draft", "n_drafts": len(draft_images)})
+            return {
+                "legible": True,
+                "occluded": False,
+                "confidence": 0.92,
+                "written_steps": ["第1题手写 B"],
+                "chosen_answers": [{"question": "第1题", "answer": "B"}],
+                "last_written_line": "第1题手写 B",
+                "suspected_misread": False,
+                "misread_detail": "",
+                "stuck_region": None,
+            }
+
+    class FakeSolver:
+        def configured(self):
+            return True
+
+        def verify_solution(self, *, problem_extract, blueprint, draft_analysis, student_note=""):
+            solver_calls.append({"note": student_note, "steps": draft_analysis.get("written_steps")})
+            return {
+                "verdict": "needs_rethink",
+                "feedback": "第一题选 B 偏了，注意区分 has been to 和 has gone to。",
+                "first_issue_line": "第1题手写 B",
+                "draft_region": None,
+            }
+
+    monkeypatch.setattr(desk_routes, "get_desk_vision", lambda: FakeVision())
+    monkeypatch.setattr(desk_routes, "get_desk_solver", lambda: FakeSolver())
+
+    img = Image.new("RGB", (640, 480), color=(240, 240, 240))
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    frame_bytes = buf.getvalue()
+
+    # 1. 免开题会话实时核对（带手写/口述备注 + 框选单题）
+    r_chk = client.post(
+        f"/api/desk/sessions/{sid}/check-work",
+        data={
+            "student_note": "第一题我写了B",
+            "crop_region": '{"x1":0.05,"y1":0.05,"x2":0.9,"y2":0.5}',
+            "file": (BytesIO(frame_bytes), "hw.jpg"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert r_chk.status_code == 200
+    body = r_chk.get_json()
+    assert body["ok"] is True
+    assert body["cropped"] is True
+    assert body["check"]["items"][0]["verdict"] == "incorrect"
+    assert body["check"]["items"][0]["detected_answer"] == "手写 B (has been)"
+    assert vision_calls[0]["note"] == "第一题我写了B"
+    assert vision_calls[0]["cropped"] is True
+
+    # 2. 紧接着追问“为什么 B 不对？”自动复用刚核对的上下文与画面
+    r_ask = client.post(
+        f"/api/desk/sessions/{sid}/translate/ask",
+        json={"question": "为什么 B 不对？", "mode": "exam"},
+    )
+    assert r_ask.status_code == 200
+    assert "has gone to" in r_ask.get_json()["answer"]
+    assert vision_calls[-1]["fn"] == "ask"
+    assert vision_calls[-1]["has_img"] is True
+    assert "作业核对" in (vision_calls[-1]["title"] or "")
+
+    # 3. 免会话单机核对端点同样可用
+    r_solo = client.post(
+        "/api/desk/check-work",
+        data={"student_note": "第一题选B", "file": (BytesIO(frame_bytes), "solo.jpg")},
+        content_type="multipart/form-data",
+    )
+    assert r_solo.status_code == 200
+    assert r_solo.get_json()["check"]["subject"] == "英语"
+
+    # 4. 已有旧流程 verify-solution：即使没有 draft_frames，也能用 live_frame + student_note 兜底核对（不再误报“还没看到草稿图”）
+    from desk_store import desk_store
+
+    assert desk_store.set_live_frame(sid, frame_bytes) is not None
+    r_prob = client.post(
+        f"/api/desk/sessions/{sid}/problem",
+        json={"label": "英语单选第1题", "preset": "standard", "subject": "英语"},
+    )
+    assert r_prob.status_code == 200
+
+    r_verify = client.post(
+        f"/api/desk/sessions/{sid}/verify-solution",
+        json={"student_note": "第一题我写了B"},
+    )
+    assert r_verify.status_code == 200
+    vb = r_verify.get_json()
+    assert vb["verdict"] == "needs_rethink"
+    assert "has gone to" in vb["feedback"]
+    assert solver_calls[-1]["note"] == "第一题我写了B"
+    assert any(c["fn"] == "analyze_draft" and c["n_drafts"] == 1 for c in vision_calls)
+
+
+

@@ -241,6 +241,7 @@ class DeskSession:
     pending_camera_cmd: dict[str, Any] | None = None
     pending_clean_crop: dict[str, Any] | None = None
     rtc_signal: dict[str, Any] = field(default_factory=dict)
+    translate_state: dict[str, Any] = field(default_factory=dict)
 
     paused: bool = False
     occluded: bool = False
@@ -280,6 +281,7 @@ class DeskSession:
             "pending_camera_cmd": self.pending_camera_cmd,
             "pending_clean_crop": self.pending_clean_crop,
             "rtc_signal": dict(self.rtc_signal) if self.rtc_signal else {},
+            "translate_state": dict(self.translate_state) if self.translate_state else {},
             "paused": self.paused,
             "occluded": self.occluded,
             "ended": self.ended,
@@ -904,6 +906,97 @@ class DeskSessionStore:
                 "paused": s.paused,
                 "ended": s.ended,
             }
+
+    def probe_translate_motion(
+        self,
+        session_id: str,
+        owner_user_id: int,
+        fp: list[int] | None,
+        *,
+        force: bool = False,
+    ) -> str | None:
+        """翻页自动实时翻译门控：2ms 指纹判定画面是在移动('moving')、未翻页('unchanged')还是已静止翻到新页('translate')."""
+        from desk_models import fingerprint_mean_diff
+
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended or s.paused:
+                return None
+            ts = dict(s.translate_state or {})
+            if force or not fp:
+                if fp:
+                    ts["probe_fp"] = fp
+                    ts["probe_at"] = now_ts
+                    s.translate_state = ts
+                    self._save(conn, s)
+                return "translate"
+
+            prev_probe = ts.get("probe_fp")
+            last_fp = ts.get("last_fp")
+            if isinstance(prev_probe, list) and fingerprint_mean_diff(fp, prev_probe) > 9.5:
+                ts["probe_fp"] = fp
+                ts["probe_at"] = now_ts
+                s.translate_state = ts
+                self._save(conn, s)
+                return "moving"
+
+            ts["probe_fp"] = fp
+            ts["probe_at"] = now_ts
+            s.translate_state = ts
+            self._save(conn, s)
+
+            if isinstance(last_fp, list) and fingerprint_mean_diff(fp, last_fp) <= 10.5:
+                return "unchanged"
+            return "translate"
+
+    def save_translation_snapshot(
+        self,
+        session_id: str,
+        owner_user_id: int,
+        fp: list[int] | None,
+        result: dict[str, Any],
+        frame_bytes: bytes | None = None,
+    ) -> bool:
+        """纯内存记录最近一次实时翻译结果与页面指纹，供自动翻页去重与追问上下文使用（暂停/结束即清）."""
+        now_ts = _now()
+        with self._tx(write=True) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended or s.paused:
+                return False
+            ts = dict(s.translate_state or {})
+            if fp:
+                ts["last_fp"] = fp
+                ts["probe_fp"] = fp
+            ts["last_result"] = result
+            ts["updated_at"] = now_ts
+            s.translate_state = ts
+            if frame_bytes and len(frame_bytes) <= 2 * 1024 * 1024:
+                conn.execute(
+                    "DELETE FROM desk_frames WHERE session_id = ? AND kind = 'translate'",
+                    (session_id,),
+                )
+                conn.execute(
+                    "INSERT INTO desk_frames (session_id, problem_id, kind, seq, data) VALUES (?, '__translate__', 'translate', 1, ?)",
+                    (session_id, sqlite3.Binary(frame_bytes)),
+                )
+            self._save(conn, s)
+            return True
+
+    def get_translation_context(
+        self, session_id: str, owner_user_id: int
+    ) -> tuple[dict[str, Any] | None, bytes | None]:
+        with self._tx(write=False) as conn:
+            s = self._load(conn, session_id)
+            if not s or s.owner_user_id != owner_user_id or s.ended or s.paused:
+                return None, None
+            ts = s.translate_state or {}
+            last_res = ts.get("last_result") if isinstance(ts.get("last_result"), dict) else None
+            row = conn.execute(
+                "SELECT data FROM desk_frames WHERE session_id = ? AND kind = 'translate' ORDER BY seq DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            return last_res, (bytes(row["data"]) if row else None)
 
     def update_camera_telemetry(
         self,
@@ -1559,6 +1652,7 @@ class DeskSessionStore:
         s.pair_code = ""
         s.pair_code_expires_at = 0.0
         self._reset_rtc_state(s)
+        s.translate_state = {}
         if s.problem:
             s.problem.wipe_ephemeral()
         conn.execute("DELETE FROM desk_frames WHERE session_id = ?", (s.session_id,))
@@ -1663,7 +1757,7 @@ class DeskSessionStore:
             s.paused = bool(paused)
             if s.paused:
                 conn.execute(
-                    "DELETE FROM desk_frames WHERE session_id = ? AND kind IN ('draft', 'preview', 'live')",
+                    "DELETE FROM desk_frames WHERE session_id = ? AND kind IN ('draft', 'preview', 'live', 'translate')",
                     (session_id,),
                 )
                 s.has_preview_frame = False
@@ -1673,6 +1767,7 @@ class DeskSessionStore:
                 cfg["live_view"] = False
                 s.camera_settings = cfg
                 self._reset_rtc_state(s)
+                s.translate_state = {}
             if s.problem:
                 if s.paused:
                     s.problem.draft_frame_count = 0

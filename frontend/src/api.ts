@@ -1171,6 +1171,134 @@ export const api = {
         headers: cameraToken ? { 'X-Desk-Camera-Token': cameraToken } : undefined,
       }
     ),
+  translateDeskSession: (
+    sessionId: string,
+    opts?: {
+      mode?: DeskTranslateMode
+      source?: 'live' | 'preview' | 'clean'
+      cropRegion?: { x1: number; y1: number; x2: number; y2: number } | null
+      auto?: boolean
+      text?: string
+      imageBlob?: Blob | null
+      imageB64?: string
+    }
+  ) => {
+    if (opts?.imageBlob) {
+      const fd = new FormData()
+      fd.append('file', opts.imageBlob, 'frame.jpg')
+      if (opts.mode) fd.append('mode', opts.mode)
+      if (opts.auto) fd.append('auto', '1')
+      if (opts.cropRegion) fd.append('crop_region', JSON.stringify(opts.cropRegion))
+      return requestForm<DeskTranslateResponse>(`/desk/sessions/${sessionId}/translate`, fd)
+    }
+    return request<DeskTranslateResponse>(`/desk/sessions/${sessionId}/translate`, {
+      method: 'POST',
+      body: JSON.stringify({
+        mode: opts?.mode ?? 'auto',
+        source: opts?.source ?? 'live',
+        ...(opts?.cropRegion ? { crop_region: opts.cropRegion } : {}),
+        ...(opts?.auto ? { auto: true } : {}),
+        ...(opts?.text ? { text: opts.text } : {}),
+        ...(opts?.imageB64 ? { image_b64: opts.imageB64 } : {}),
+      }),
+    })
+  },
+  askDeskTranslation: (
+    sessionId: string,
+    question: string,
+    mode: DeskTranslateMode = 'auto',
+    context?: DeskTranslationResult | null
+  ) =>
+    request<DeskTranslateAskResponse>(`/desk/sessions/${sessionId}/translate/ask`, {
+      method: 'POST',
+      body: JSON.stringify({
+        question,
+        mode,
+        ...(context ? { context } : {}),
+      }),
+    }),
+  translateDeskStandalone: (opts: {
+    mode?: DeskTranslateMode
+    text?: string
+    imageBlob?: Blob | null
+    imageB64?: string
+    cropRegion?: { x1: number; y1: number; x2: number; y2: number } | null
+  }) => {
+    if (opts.imageBlob) {
+      const fd = new FormData()
+      fd.append('file', opts.imageBlob, 'page.jpg')
+      if (opts.mode) fd.append('mode', opts.mode)
+      if (opts.cropRegion) fd.append('crop_region', JSON.stringify(opts.cropRegion))
+      return requestForm<DeskTranslateResponse>('/desk/translate', fd)
+    }
+    return request<DeskTranslateResponse>('/desk/translate', {
+      method: 'POST',
+      body: JSON.stringify({
+        mode: opts.mode ?? 'auto',
+        ...(opts.text ? { text: opts.text } : {}),
+        ...(opts.imageB64 ? { image_b64: opts.imageB64 } : {}),
+        ...(opts.cropRegion ? { crop_region: opts.cropRegion } : {}),
+      }),
+    })
+  },
+  askDeskTranslationStandalone: (
+    question: string,
+    context: DeskTranslationResult,
+    mode: DeskTranslateMode = 'auto'
+  ) =>
+    request<DeskTranslateAskResponse>('/desk/translate/ask', {
+      method: 'POST',
+      body: JSON.stringify({ question, context, mode }),
+    }),
+  checkDeskWork: (
+    sessionId: string,
+    opts?: {
+      source?: 'live' | 'preview' | 'clean' | 'draft'
+      cropRegion?: { x1: number; y1: number; x2: number; y2: number } | null
+      studentNote?: string
+      imageBlob?: Blob | null
+      imageB64?: string
+    }
+  ) => {
+    if (opts?.imageBlob) {
+      const fd = new FormData()
+      fd.append('file', opts.imageBlob, 'work.jpg')
+      if (opts.studentNote) fd.append('student_note', opts.studentNote)
+      if (opts.cropRegion) fd.append('crop_region', JSON.stringify(opts.cropRegion))
+      return requestForm<DeskCheckWorkResponse>(`/desk/sessions/${sessionId}/check-work`, fd)
+    }
+    return request<DeskCheckWorkResponse>(`/desk/sessions/${sessionId}/check-work`, {
+      method: 'POST',
+      body: JSON.stringify({
+        source: opts?.source ?? 'live',
+        ...(opts?.studentNote ? { student_note: opts.studentNote } : {}),
+        ...(opts?.cropRegion ? { crop_region: opts.cropRegion } : {}),
+        ...(opts?.imageB64 ? { image_b64: opts.imageB64 } : {}),
+      }),
+    })
+  },
+  checkDeskWorkStandalone: (opts: {
+    studentNote?: string
+    imageBlob?: Blob | null
+    imageB64?: string
+    cropRegion?: { x1: number; y1: number; x2: number; y2: number } | null
+  }) => {
+    if (opts.imageBlob) {
+      const fd = new FormData()
+      fd.append('file', opts.imageBlob, 'work.jpg')
+      if (opts.studentNote) fd.append('student_note', opts.studentNote)
+      if (opts.cropRegion) fd.append('crop_region', JSON.stringify(opts.cropRegion))
+      return requestForm<DeskCheckWorkResponse>('/desk/check-work', fd)
+    }
+    return request<DeskCheckWorkResponse>('/desk/check-work', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(opts.studentNote ? { student_note: opts.studentNote } : {}),
+        ...(opts.imageB64 ? { image_b64: opts.imageB64 } : {}),
+        ...(opts.cropRegion ? { crop_region: opts.cropRegion } : {}),
+      }),
+    })
+  },
   sendDeskCameraCommand: (
     sessionId: string,
     action: 'capture_clean' | 'capture_draft' | 'capture_preview' | 'capture_sheet',
@@ -2103,6 +2231,75 @@ export type DeskRtcSignalState = {
   live_view: boolean
   paused: boolean
   ended: boolean
+}
+
+export type DeskTranslateMode = 'auto' | 'paper' | 'exam'
+
+export type DeskTranslationParagraph = {
+  en: string
+  zh: string
+}
+
+export type DeskTranslationGlossaryItem = {
+  word: string
+  phonetic?: string
+  meaning: string
+  note?: string
+}
+
+export type DeskTranslationResult = {
+  legible: boolean
+  detected_kind: 'paper' | 'exam' | 'book' | 'general'
+  title: string
+  summary: string
+  paragraphs: DeskTranslationParagraph[]
+  glossary: DeskTranslationGlossaryItem[]
+  key_sentence: {
+    en: string
+    structure: string
+    zh: string
+  } | null
+  exam_tip: string
+}
+
+export type DeskTranslateResponse = {
+  status: 'ok' | 'moving' | 'unchanged'
+  skipped?: boolean
+  mode?: DeskTranslateMode
+  cropped?: boolean
+  latency_ms?: number
+  translation?: DeskTranslationResult
+}
+
+export type DeskTranslateAskResponse = {
+  ok: boolean
+  answer: string
+  highlight_quote?: string
+  latency_ms?: number
+}
+
+export type DeskCheckWorkItem = {
+  question_ref: string
+  question_summary: string
+  detected_answer: string
+  verdict: 'correct' | 'incorrect' | 'partial' | 'unanswered'
+  feedback: string
+  hint: string
+  correct_explanation: string
+}
+
+export type DeskCheckWorkResult = {
+  legible: boolean
+  subject: string
+  overall_summary: string
+  items: DeskCheckWorkItem[]
+}
+
+export type DeskCheckWorkResponse = {
+  ok: boolean
+  cropped?: boolean
+  latency_ms?: number
+  check: DeskCheckWorkResult
 }
 
 export type DeskCameraSettings = {

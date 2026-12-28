@@ -5,6 +5,7 @@ import Desk from '../Desk'
 import Feynman from '../Feynman'
 import CuratorBlock from '../../components/CuratorBlock'
 import DeskWebLiveView from '../../components/DeskWebLiveView'
+import DeskWebTranslatePanel from '../../components/DeskWebTranslatePanel'
 import TutorCard from '../../components/TutorCard'
 import DeskCamera from '../DeskCamera'
 import { api } from '../../api'
@@ -2016,5 +2017,145 @@ describe('Desk (下一笔 iPad 副屏)', () => {
     expect(assembled![payload.length - 1]).toBe(payload[payload.length - 1])
 
     expect(reassembler.push(staleChunks[1])).toBeNull()
+  })
+
+  it('Build 55: DeskWebTranslatePanel 支持实时画面翻译、中英/纯中文切换与本页追问', async () => {
+    const trSpy = vi.spyOn(api, 'translateDeskSession').mockResolvedValue({
+      status: 'ok',
+      mode: 'paper',
+      latency_ms: 1850,
+      translation: {
+        legible: true,
+        detected_kind: 'paper',
+        title: 'Scaling Laws',
+        summary: '模型损失随计算量呈幂律下降。',
+        paragraphs: [
+          { en: 'Performance depends strongly on scale.', zh: '模型性能高度依赖规模。' },
+        ],
+        glossary: [
+          { word: 'scale', phonetic: '/skeɪl/', meaning: '规模', note: '学术常用' },
+        ],
+        key_sentence: {
+          en: 'Performance depends strongly on scale.',
+          structure: '主谓宾简洁结构',
+          zh: '该句意为性能强烈取决于规模。',
+        },
+        exam_tip: '',
+      },
+    })
+    const askSpy = vi.spyOn(api, 'askDeskTranslation').mockResolvedValue({
+      ok: true,
+      answer: '这里的 scale 指参数量、数据量与算力的整体规模。',
+      highlight_quote: 'depends strongly on scale',
+      latency_ms: 920,
+    })
+
+    render(
+      <DeskWebTranslatePanel
+        sessionId="desk_tr_55"
+        cameraConnected
+        paused={false}
+      />
+    )
+
+    fireEvent.click(screen.getByText('📄 论文精读'))
+    fireEvent.click(screen.getByRole('button', { name: '📖 译当前画面' }))
+
+    await waitFor(() => {
+      expect(trSpy).toHaveBeenCalledWith(
+        'desk_tr_55',
+        expect.objectContaining({ mode: 'paper', auto: false })
+      )
+      expect(screen.getByText('模型性能高度依赖规模。')).toBeInTheDocument()
+      expect(screen.getByText('scale')).toBeInTheDocument()
+    })
+
+    // 切纯中文模式隐藏段落英文原文（长难句区仍保留）
+    fireEvent.click(screen.getByText('中英对照'))
+    expect(screen.getByText('纯中文')).toBeInTheDocument()
+
+    // 点击快捷追问芯片
+    fireEvent.click(screen.getByText('提炼核心论点'))
+    await waitFor(() => {
+      expect(askSpy).toHaveBeenCalledWith(
+        'desk_tr_55',
+        '提炼核心论点',
+        'paper',
+        expect.objectContaining({ title: 'Scaling Laws' })
+      )
+      expect(screen.getByText(/参数量、数据量与算力/)).toBeInTheDocument()
+    })
+  })
+
+  it('Build 55: DeskWebTranslatePanel 支持作业实时核对（手写选项/补充说明/展开答案与追问）', async () => {
+    const checkSpy = vi.spyOn(api, 'checkDeskWork').mockResolvedValue({
+      ok: true,
+      cropped: false,
+      latency_ms: 1420,
+      check: {
+        legible: true,
+        subject: '英语',
+        overall_summary: '已核对第 1 题，你选的 B 有 1 处时态偏差。',
+        items: [
+          {
+            question_ref: '第 1 题',
+            question_summary: 'Where is Tom? He ___ to the library.',
+            detected_answer: '手写 B',
+            verdict: 'incorrect',
+            feedback: 'B 表示去过已回来，但题干问他现在人在哪。',
+            hint: '对比 has been to 和 has gone to 的含义。',
+            correct_explanation: '正确答案选 C（has gone），表示去了还没回来。',
+          },
+        ],
+      },
+    })
+    const askSpy = vi.spyOn(api, 'askDeskTranslation').mockResolvedValue({
+      ok: true,
+      answer: '因为题干问 Where is Tom，说明人不在现场，所以不能选 B。',
+      latency_ms: 880,
+    })
+
+    render(
+      <DeskWebTranslatePanel
+        sessionId="desk_chk_55"
+        cameraConnected
+        paused={false}
+      />
+    )
+
+    fireEvent.change(screen.getByPlaceholderText(/第一题我写了B/), {
+      target: { value: '第一题我写了B' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '✅ 校验我的作答' }))
+
+    await waitFor(() => {
+      expect(checkSpy).toHaveBeenCalledWith(
+        'desk_chk_55',
+        expect.objectContaining({ studentNote: '第一题我写了B', source: 'live' })
+      )
+      expect(screen.getByText('❌ 有误')).toBeInTheDocument()
+      expect(screen.getByText(/识别作答：手写 B/)).toBeInTheDocument()
+      expect(screen.getByText(/对比 has been to 和 has gone to/)).toBeInTheDocument()
+    })
+
+    // 答案默认折叠，点击后展开完整解析
+    expect(screen.queryByText(/正确答案选 C/)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '👀 展开核对答案与解析' }))
+    expect(screen.getByText(/正确答案选 C/)).toBeInTheDocument()
+
+    // 紧接着追问这题
+    fireEvent.change(screen.getByPlaceholderText(/为什么 B 不对/), {
+      target: { value: '为什么 B 不对？' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '追问' }))
+    await waitFor(() => {
+      expect(askSpy).toHaveBeenCalledWith(
+        'desk_chk_55',
+        '为什么 B 不对？',
+        'auto',
+        expect.objectContaining({ title: '作业核对 · 英语' })
+      )
+      expect(screen.getByText(/说明人不在现场/)).toBeInTheDocument()
+    })
   })
 })

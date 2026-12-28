@@ -828,6 +828,7 @@ def test_v42_prompts_have_latex_guidance_and_valid_format_placeholders():
         problem_json="{}",
         blueprint_json="{}",
         draft_json="{}",
+        student_note="",
     )
     assert "$\\ce{...}$" in verify
 

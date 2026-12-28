@@ -36,6 +36,7 @@ from desk_knowledge_graph import (
 )
 from desk_models import (
     build_micro_check,
+    compute_frame_fingerprint,
     crop_clean_problem_region,
     deterministic_spoiler_check,
     get_desk_solver,
@@ -906,6 +907,395 @@ def get_rtc_signal(session_id: str):
     resp = jsonify(res)
     resp.headers["Cache-Control"] = "private, no-store"
     return resp
+
+
+def _parse_translate_request_params() -> tuple[str, dict[str, float] | None, bool, str, str]:
+    """解析实时翻译端点参数（兼容 JSON body 与 multipart/form-data）。"""
+    if request.is_json:
+        body = json_body()
+        mode = str(body.get("mode") or "auto").strip().lower()
+        crop_raw = body.get("crop_region")
+        auto_mode = bool(body.get("auto", False))
+        source = str(body.get("source") or "live").strip().lower()
+        text = str(body.get("text") or "").strip()
+    else:
+        mode = str(request.form.get("mode") or request.args.get("mode") or "auto").strip().lower()
+        crop_str = request.form.get("crop_region") or request.args.get("crop_region") or ""
+        crop_raw = None
+        if crop_str:
+            try:
+                crop_raw = json.loads(crop_str)
+            except ValueError:
+                crop_raw = None
+        auto_val = str(request.form.get("auto") or request.args.get("auto") or "").strip().lower()
+        auto_mode = auto_val in ("1", "true", "yes")
+        source = str(request.form.get("source") or request.args.get("source") or "live").strip().lower()
+        text = str(request.form.get("text") or "").strip()
+
+    if mode not in ("auto", "paper", "exam"):
+        mode = "auto"
+    if source not in ("live", "preview", "clean"):
+        source = "live"
+    crop_region = desk_store._sanitize_crop_region(crop_raw)
+    return mode, crop_region, auto_mode, source, text
+
+
+@bp.post("/api/desk/sessions/<session_id>/translate")
+@student_only
+def translate_desk_session(session_id: str):
+    """桌面实时翻译（英文论文精读 / 英语阅读与题目伴读）：支持直传当前帧、点图局部裁段、高清预览帧、翻页自动防抖与贴文本."""
+    s = desk_store.get_session_for_student(session_id, g.owner_id)
+    if not s or s.ended:
+        return jsonify({"error": "session_not_found"}), 404
+    if s.paused:
+        return jsonify({"error": "session_paused"}), 409
+
+    vision = get_desk_vision()
+    if not vision.configured():
+        return jsonify({"error": "desk_vision_not_configured"}), 503
+
+    mode, crop_region, auto_mode, source, text = _parse_translate_request_params()
+    started = time.monotonic()
+
+    # 1. 纯文本直译路径
+    if text:
+        try:
+            translation = vision.translate_text(text, mode=mode)
+        except LLMError as e:
+            return jsonify({"error": str(e) or "translate_failed"}), 502
+        desk_store.save_translation_snapshot(session_id, g.owner_id, None, translation, None)
+        return jsonify(
+            {
+                "status": "ok",
+                "mode": mode,
+                "latency_ms": int((time.monotonic() - started) * 1000),
+                "translation": translation,
+            }
+        )
+
+    # 2. 图像实时翻译路径：优先使用客户端直传的最新帧（LAN MJPEG / WebRTC 零陈旧），否则回退内存 live/preview/clean 帧
+    raw = _read_uploaded_image_bytes(max_bytes=MAX_FRAME_BYTES)
+    if raw is None:
+        if source == "preview":
+            raw = desk_store.get_preview_frame_bytes(session_id, g.owner_id)
+        elif source == "clean" and s.problem and s.problem.has_clean_frame:
+            raw = desk_store.get_clean_frame_bytes(session_id, s.problem.problem_id)
+        if raw is None:
+            _rev, live_raw, _live_on = desk_store.get_live_frame_with_revision(session_id, g.owner_id)
+            raw = live_raw or desk_store.get_preview_frame_bytes(session_id, g.owner_id)
+            if raw is None and s.problem and s.problem.has_clean_frame:
+                raw = desk_store.get_clean_frame_bytes(session_id, s.problem.problem_id)
+
+    if not raw:
+        return jsonify({"error": "no_frame_available"}), 404
+
+    cropped = False
+    target_bytes = raw
+    if crop_region:
+        cut = crop_clean_problem_region(raw, crop_region, pad=0.03, max_edge=1600)
+        if cut:
+            target_bytes = cut
+            cropped = True
+
+    fp = compute_frame_fingerprint(target_bytes)
+    motion_state = desk_store.probe_translate_motion(
+        session_id,
+        g.owner_id,
+        fp,
+        force=(not auto_mode or cropped),
+    )
+    if motion_state is None:
+        return jsonify({"error": "session_not_active"}), 409
+    if auto_mode and motion_state in ("moving", "unchanged"):
+        return jsonify({"status": motion_state, "skipped": True})
+
+    try:
+        translation = vision.translate_image(target_bytes, mode=mode, cropped=cropped)
+    except LLMError as e:
+        return jsonify({"error": str(e) or "translate_failed"}), 502
+
+    desk_store.save_translation_snapshot(session_id, g.owner_id, fp, translation, target_bytes)
+    return jsonify(
+        {
+            "status": "ok",
+            "mode": mode,
+            "cropped": cropped,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "translation": translation,
+        }
+    )
+
+
+@bp.post("/api/desk/sessions/<session_id>/translate/ask")
+@student_only
+def ask_desk_translation(session_id: str):
+    """针对当前翻译页/段落的低延迟追问（指代、语法、长难句、公式含义等）."""
+    s = desk_store.get_session_for_student(session_id, g.owner_id)
+    if not s or s.ended:
+        return jsonify({"error": "session_not_found"}), 404
+    if s.paused:
+        return jsonify({"error": "session_paused"}), 409
+
+    vision = get_desk_vision()
+    if not vision.configured():
+        return jsonify({"error": "desk_vision_not_configured"}), 503
+
+    payload = json_body()
+    question = str(payload.get("question") or "").strip()
+    if not question:
+        return jsonify({"error": "question_required"}), 400
+    mode = str(payload.get("mode") or "auto").strip().lower()
+    if mode not in ("auto", "paper", "exam"):
+        mode = "auto"
+
+    prev_ctx, frame_bytes = desk_store.get_translation_context(session_id, g.owner_id)
+    if not prev_ctx and isinstance(payload.get("context"), dict):
+        prev_ctx = payload["context"]
+    if not prev_ctx:
+        return jsonify({"error": "no_translation_context"}), 409
+
+    started = time.monotonic()
+    try:
+        ans = vision.answer_translation_followup(
+            question,
+            prev_ctx,
+            image_bytes=frame_bytes,
+            mode=mode,
+        )
+    except LLMError as e:
+        return jsonify({"error": str(e) or "translate_ask_failed"}), 502
+
+    return jsonify(
+        {
+            "ok": True,
+            "answer": ans.get("answer", ""),
+            "highlight_quote": ans.get("highlight_quote", ""),
+            "latency_ms": int((time.monotonic() - started) * 1000),
+        }
+    )
+
+
+@bp.post("/api/desk/translate")
+@login_required
+def translate_desk_standalone():
+    """免会话实时翻译（未配对相机或家长/学生单机查论文/拍英文题也立即可用，纯内存不落盘）."""
+    vision = get_desk_vision()
+    if not vision.configured():
+        return jsonify({"error": "desk_vision_not_configured"}), 503
+
+    mode, crop_region, _auto_mode, _source, text = _parse_translate_request_params()
+    started = time.monotonic()
+    if text:
+        try:
+            translation = vision.translate_text(text, mode=mode)
+        except LLMError as e:
+            return jsonify({"error": str(e) or "translate_failed"}), 502
+        return jsonify(
+            {
+                "status": "ok",
+                "mode": mode,
+                "latency_ms": int((time.monotonic() - started) * 1000),
+                "translation": translation,
+            }
+        )
+
+    raw = _read_uploaded_image_bytes(max_bytes=MAX_FRAME_BYTES)
+    if not raw:
+        return jsonify({"error": "image_or_text_required"}), 400
+
+    cropped = False
+    target_bytes = raw
+    if crop_region:
+        cut = crop_clean_problem_region(raw, crop_region, pad=0.03, max_edge=1600)
+        if cut:
+            target_bytes = cut
+            cropped = True
+
+    try:
+        translation = vision.translate_image(target_bytes, mode=mode, cropped=cropped)
+    except LLMError as e:
+        return jsonify({"error": str(e) or "translate_failed"}), 502
+
+    return jsonify(
+        {
+            "status": "ok",
+            "mode": mode,
+            "cropped": cropped,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "translation": translation,
+        }
+    )
+
+
+@bp.post("/api/desk/translate/ask")
+@login_required
+def ask_desk_translation_standalone():
+    """免会话翻译结果追问."""
+    vision = get_desk_vision()
+    if not vision.configured():
+        return jsonify({"error": "desk_vision_not_configured"}), 503
+    payload = json_body()
+    question = str(payload.get("question") or "").strip()
+    ctx = payload.get("context")
+    if not question:
+        return jsonify({"error": "question_required"}), 400
+    if not isinstance(ctx, dict):
+        return jsonify({"error": "no_translation_context"}), 400
+    mode = str(payload.get("mode") or "auto").strip().lower()
+    if mode not in ("auto", "paper", "exam"):
+        mode = "auto"
+    started = time.monotonic()
+    try:
+        ans = vision.answer_translation_followup(question, ctx, image_bytes=None, mode=mode)
+    except LLMError as e:
+        return jsonify({"error": str(e) or "translate_ask_failed"}), 502
+    return jsonify(
+        {
+            "ok": True,
+            "answer": ans.get("answer", ""),
+            "highlight_quote": ans.get("highlight_quote", ""),
+            "latency_ms": int((time.monotonic() - started) * 1000),
+        }
+    )
+
+
+def _parse_check_work_params() -> tuple[dict[str, float] | None, str, str]:
+    if request.is_json:
+        body = json_body()
+        crop_raw = body.get("crop_region")
+        student_note = str(body.get("student_note") or "").strip()[:300]
+        source = str(body.get("source") or "live").strip().lower()
+    else:
+        crop_str = request.form.get("crop_region") or request.args.get("crop_region") or ""
+        crop_raw = None
+        if crop_str:
+            try:
+                crop_raw = json.loads(crop_str)
+            except ValueError:
+                crop_raw = None
+        student_note = str(request.form.get("student_note") or "").strip()[:300]
+        source = str(request.form.get("source") or request.args.get("source") or "live").strip().lower()
+    if source not in ("live", "preview", "clean", "draft"):
+        source = "live"
+    return desk_store._sanitize_crop_region(crop_raw), student_note, source
+
+
+@bp.post("/api/desk/sessions/<session_id>/check-work")
+@student_only
+def check_desk_work(session_id: str):
+    """桌面实时作业核对（全科支持，免开题即可一键校验手写选项如 B / 填空 / 推导步骤，并支持折叠解析）."""
+    s = desk_store.get_session_for_student(session_id, g.owner_id)
+    if not s or s.ended:
+        return jsonify({"error": "session_not_found"}), 404
+    if s.paused:
+        return jsonify({"error": "session_paused"}), 409
+
+    vision = get_desk_vision()
+    if not vision.configured():
+        return jsonify({"error": "desk_vision_not_configured"}), 503
+
+    crop_region, student_note, source = _parse_check_work_params()
+    started = time.monotonic()
+
+    raw = _read_uploaded_image_bytes(max_bytes=MAX_FRAME_BYTES)
+    if raw is None:
+        if source == "preview":
+            raw = desk_store.get_preview_frame_bytes(session_id, g.owner_id)
+        elif source == "draft":
+            raw = desk_store.get_latest_draft_frame_bytes(session_id, g.owner_id)
+        elif source == "clean":
+            raw = desk_store.get_clean_frame_bytes(session_id, g.owner_id)
+        if raw is None:
+            _rev, live_raw, _live_on = desk_store.get_live_frame_with_revision(session_id, g.owner_id)
+            raw = (
+                live_raw
+                or desk_store.get_latest_draft_frame_bytes(session_id, g.owner_id)
+                or desk_store.get_preview_frame_bytes(session_id, g.owner_id)
+                or desk_store.get_clean_frame_bytes(session_id, g.owner_id)
+            )
+    if not raw:
+        return jsonify({"error": "no_frame_available"}), 404
+
+    cropped = False
+    target_bytes = raw
+    if crop_region:
+        cut = crop_clean_problem_region(raw, crop_region, pad=0.03, max_edge=1600)
+        if cut:
+            target_bytes = cut
+            cropped = True
+
+    try:
+        check_res = vision.check_homework_image(
+            target_bytes,
+            student_note=student_note,
+            cropped=cropped,
+        )
+    except LLMError as e:
+        return jsonify({"error": str(e) or "check_work_failed"}), 502
+
+    # 同步保存一份紧凑上下文，方便学生紧接着在下方「💬 追问本页」继续提问
+    compact_ctx = {
+        "title": f"作业核对 · {check_res.get('subject') or '综合'}",
+        "summary": check_res.get("overall_summary") or "",
+        "paragraphs": [
+            {
+                "en": f"{it.get('question_ref', '')}: {it.get('question_summary', '')} (作答: {it.get('detected_answer', '')})",
+                "zh": f"{it.get('feedback', '')} {it.get('hint', '')}".strip(),
+            }
+            for it in (check_res.get("items") or [])
+        ],
+        "key_sentence": None,
+    }
+    desk_store.save_translation_snapshot(session_id, g.owner_id, None, compact_ctx, target_bytes)
+    return jsonify(
+        {
+            "ok": True,
+            "cropped": cropped,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "check": check_res,
+        }
+    )
+
+
+@bp.post("/api/desk/check-work")
+@login_required
+def check_desk_work_standalone():
+    """免会话实时作业核对（单机拍照/传图即可批改核对）."""
+    vision = get_desk_vision()
+    if not vision.configured():
+        return jsonify({"error": "desk_vision_not_configured"}), 503
+
+    crop_region, student_note, _source = _parse_check_work_params()
+    raw = _read_uploaded_image_bytes(max_bytes=MAX_FRAME_BYTES)
+    if not raw:
+        return jsonify({"error": "image_required"}), 400
+
+    cropped = False
+    target_bytes = raw
+    if crop_region:
+        cut = crop_clean_problem_region(raw, crop_region, pad=0.03, max_edge=1600)
+        if cut:
+            target_bytes = cut
+            cropped = True
+
+    started = time.monotonic()
+    try:
+        check_res = vision.check_homework_image(
+            target_bytes,
+            student_note=student_note,
+            cropped=cropped,
+        )
+    except LLMError as e:
+        return jsonify({"error": str(e) or "check_work_failed"}), 502
+
+    return jsonify(
+        {
+            "ok": True,
+            "cropped": cropped,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+            "check": check_res,
+        }
+    )
 
 
 @bp.post("/api/desk/sessions/<session_id>/pair-code")
@@ -2017,6 +2407,7 @@ def verify_desk_solution(session_id: str):
     """写完后秒核对解答（绝不消耗提示次数，错时只指第一个偏差点、严禁剧透答案）."""
     t_verify_start = time.perf_counter()
     payload = json_body()
+    student_note = str(payload.get("student_note") or "").strip()[:300]
     inline_draft_b64 = payload.get("draft_image_b64")
     inline_draft_bytes: bytes | None = None
     if isinstance(inline_draft_b64, str) and inline_draft_b64.strip():
@@ -2049,12 +2440,18 @@ def verify_desk_solution(session_id: str):
         draft_frames.append(latest_draft)
     if inline_draft_bytes:
         draft_frames.append(inline_draft_bytes)
+    if not draft_frames:
+        # 实时相机开启但尚未触发自动草稿抓拍时，自动兜底读取最新实时帧或高清预览帧，避免“还没看到草稿图”误拒
+        _rev, live_raw, _live_on = desk_store.get_live_frame_with_revision(session_id, g.owner_id)
+        fallback_frame = live_raw or desk_store.get_preview_frame_bytes(session_id, g.owner_id)
+        if fallback_frame:
+            draft_frames.append(fallback_frame)
 
-    if not draft_frames and not p.last_draft_analysis:
+    if not draft_frames and not p.last_draft_analysis and not student_note:
         return jsonify(
             {
                 "verdict": "incomplete",
-                "feedback": "还没看到你写完的草稿图，先拍一下草稿再点核对吧。",
+                "feedback": "还没看到你写完的草稿图，先拍一下草稿或展开实时画面再核对吧。",
                 "first_issue_line": "",
                 "draft_region": None,
                 "ts": int(time.time() * 1000),
@@ -2085,26 +2482,39 @@ def verify_desk_solution(session_id: str):
 
     draft_analysis = (
         dict(p.last_draft_analysis)
-        if (p.last_draft_analysis and p.cached_draft_revision == p.draft_revision and not inline_draft_bytes)
+        if (p.last_draft_analysis and p.cached_draft_revision == p.draft_revision and not inline_draft_bytes and latest_draft is not None)
         else None
     )
     if draft_analysis is None:
-        if not vision.configured():
-            return jsonify({"error": "vision_not_configured"}), 503
-        try:
-            draft_analysis = vision.analyze_draft(
-                clean_image_bytes=clean_bytes,
-                draft_images=draft_frames,
-                problem_summary=cur_extract,
-            )
-        except LLMError as e:
-            logger.warning("verify_solution vision failed: %s", e)
-            return jsonify({"error": "vision_analyze_failed"}), 502
+        if draft_frames:
+            if not vision.configured():
+                return jsonify({"error": "vision_not_configured"}), 503
+            try:
+                draft_analysis = vision.analyze_draft(
+                    clean_image_bytes=clean_bytes,
+                    draft_images=draft_frames,
+                    problem_summary=cur_extract,
+                )
+            except LLMError as e:
+                logger.warning("verify_solution vision failed: %s", e)
+                return jsonify({"error": "vision_analyze_failed"}), 502
+        else:
+            draft_analysis = {
+                "legible": True,
+                "occluded": False,
+                "confidence": 0.9,
+                "written_steps": [student_note],
+                "latest_step": student_note,
+                "progress_state": "near_done",
+            }
 
     if (
-        draft_analysis.get("occluded")
-        or not draft_analysis.get("legible", True)
-        or float(draft_analysis.get("confidence", 1.0)) < 0.45
+        not student_note
+        and (
+            draft_analysis.get("occluded")
+            or not draft_analysis.get("legible", True)
+            or float(draft_analysis.get("confidence", 1.0)) < 0.45
+        )
     ):
         res = {
             "verdict": "unclear",
@@ -2121,6 +2531,7 @@ def verify_desk_solution(session_id: str):
             problem_extract=cur_extract,
             blueprint=cur_blueprint,
             draft_analysis=draft_analysis,
+            student_note=student_note,
         )
     except LLMError as e:
         logger.warning("verify_solution solver failed: %s", e)
@@ -2129,13 +2540,13 @@ def verify_desk_solution(session_id: str):
     verdict = str(raw_v.get("verdict") or "incomplete").strip()
     if verdict not in ("correct", "minor_slip", "needs_rethink", "incomplete"):
         verdict = "incomplete"
-    feedback = str(raw_v.get("feedback") or "").strip()[:72]
-    first_issue_line = str(raw_v.get("first_issue_line") or "").strip()[:20]
+    feedback = str(raw_v.get("feedback") or "").strip()[:120]
+    first_issue_line = str(raw_v.get("first_issue_line") or "").strip()[:24]
 
     # 严格防泄题守卫：非 correct 时对整段 feedback 与 first_issue_line 全文校验，绝不泄露答案或构造
     if verdict != "correct":
         ok_fb, _ = deterministic_spoiler_check(
-            feedback, [], cur_blueprint, action="ask_question", max_len=80
+            feedback, [], cur_blueprint, action="ask_question", max_len=125
         )
         if not ok_fb or not feedback:
             feedback = (

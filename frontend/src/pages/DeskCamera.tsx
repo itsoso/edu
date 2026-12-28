@@ -547,7 +547,7 @@ export default function DeskCamera() {
   const handleSendPreviewFrame = useCallback(async () => {
     if (!paired || !cameraReady || remotePaused || remoteEnded || previewInFlightRef.current) return
     const capRot = rotationRef.current
-    const dataUrl = captureFrameDataUrl(1200, 0.78)
+    const dataUrl = captureFrameDataUrl(1600, 0.84)
     if (!dataUrl) return
     previewInFlightRef.current = true
     try {
