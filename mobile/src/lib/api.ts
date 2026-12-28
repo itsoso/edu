@@ -1659,6 +1659,7 @@ export const api = {
       hint?: string
       correct_explanation?: string
       include_image?: boolean
+      image_b64?: string
     }
   ) =>
     request<{ ok: boolean; mistake_id: number; has_image: boolean }>(
@@ -1667,14 +1668,16 @@ export const api = {
         : '/api/desk/check-work/save-mistake',
       {
         method: 'POST',
-        timeoutMs: 15000,
+        timeoutMs: 20000,
         body: JSON.stringify(payload),
       }
     ),
-  listDeskVocab: (status: 'active' | 'mastered' | 'all' = 'active', limit = 60) =>
-    request<DeskVocabListResponse>(`/api/desk/vocab?status=${status}&limit=${limit}`, {
+  listDeskVocab: (status: 'active' | 'mastered' | 'all' = 'active', limit = 60, q?: string) => {
+    const qPart = q && q.trim() ? `&q=${encodeURIComponent(q.trim())}` : ''
+    return request<DeskVocabListResponse>(`/api/desk/vocab?status=${status}&limit=${limit}${qPart}`, {
       timeoutMs: 12000,
-    }),
+    })
+  },
   saveDeskVocab: (payload: {
     word: string
     meaning: string

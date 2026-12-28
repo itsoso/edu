@@ -38,6 +38,7 @@ type Props = {
   cameraConnected?: boolean
   paused?: boolean
   lanPreviewUrl?: string | null
+  captureRtcFrameB64?: () => Promise<string | null>
   previewRevision?: number
   onRequestHdPreview?: () => Promise<void> | void
   onRotate90?: () => void
@@ -71,6 +72,7 @@ type MobileHistoryItem = {
   checkResult: DeskCheckWorkResult | null
   wasCropped: boolean
   qaList: Array<{ q: string; a: string; quote?: string }>
+  standaloneImageB64?: string | null
 }
 
 async function fetchLanFrameDataUrl(lanUrl: string): Promise<string | null> {
@@ -110,6 +112,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   cameraConnected = false,
   paused = false,
   lanPreviewUrl = null,
+  captureRtcFrameB64,
   previewRevision = 0,
   onRequestHdPreview,
   onRotate90,
@@ -155,12 +158,19 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   const [savingVocabKeys, setSavingVocabKeys] = useState<Record<string, boolean>>({})
   const [vocabQuizHide, setVocabQuizHide] = useState(false)
   const [vocabRevealed, setVocabRevealed] = useState<Record<number, boolean>>({})
+  const [vocabQuery, setVocabQuery] = useState('')
 
   const inFlightRef = useRef(false)
   const reqGenRef = useRef(0)
   const historySeqRef = useRef(0)
   const activeHistoryIdRef = useRef<number | null>(null)
   activeHistoryIdRef.current = activeHistoryId
+  const vocabQueryRef = useRef('')
+  vocabQueryRef.current = vocabQuery
+  const vocabFilterRef = useRef<'active' | 'mastered'>('active')
+  vocabFilterRef.current = vocabFilter
+  const vocabSearchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const activeStandaloneImageRef = useRef<string | null>(null)
   const mountedRef = useRef(true)
   const appActiveRef = useRef(AppState.currentState !== 'background')
   const lastCropIdRef = useRef(0)
@@ -197,30 +207,34 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
     if (mountedRef.current) setDictatingFor(null)
   }, [])
 
-  const refreshVocab = useCallback(async (status: 'active' | 'mastered' = 'active') => {
-    const vGen = ++vocabReqGenRef.current
-    setVocabLoading(true)
-    try {
-      const res = await api.listDeskVocab(status, 60)
-      if (!mountedRef.current || vGen !== vocabReqGenRef.current) return
-      setVocabItems(res.items || [])
-      setVocabActiveCount(res.active_count || 0)
-      setVocabMasteredCount(res.mastered_count || 0)
-      if (status === 'active') {
-        const keyMap: Record<string, boolean> = {}
-        for (const it of res.items || []) {
-          keyMap[it.word.toLowerCase()] = true
+  const refreshVocab = useCallback(
+    async (status: 'active' | 'mastered' = 'active', query?: string) => {
+      const vGen = ++vocabReqGenRef.current
+      const q = (query !== undefined ? query : vocabQueryRef.current).trim()
+      setVocabLoading(true)
+      try {
+        const res = await api.listDeskVocab(status, 60, q || undefined)
+        if (!mountedRef.current || vGen !== vocabReqGenRef.current) return
+        setVocabItems(res.items || [])
+        setVocabActiveCount(res.active_count || 0)
+        setVocabMasteredCount(res.mastered_count || 0)
+        if (status === 'active') {
+          const keyMap: Record<string, boolean> = {}
+          for (const it of res.items || []) {
+            keyMap[it.word.toLowerCase()] = true
+          }
+          setSavedVocabKeys((prev) => ({ ...prev, ...keyMap }))
         }
-        setSavedVocabKeys((prev) => ({ ...prev, ...keyMap }))
+      } catch {
+        /* 生词本加载失败不阻断核心翻译/核对 */
+      } finally {
+        if (mountedRef.current && vGen === vocabReqGenRef.current) {
+          setVocabLoading(false)
+        }
       }
-    } catch {
-      /* 生词本加载失败不阻断核心翻译/核对 */
-    } finally {
-      if (mountedRef.current && vGen === vocabReqGenRef.current) {
-        setVocabLoading(false)
-      }
-    }
-  }, [])
+    },
+    []
+  )
 
   useEffect(() => {
     mountedRef.current = true
@@ -248,6 +262,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
       releaseDictation()
       sub.remove()
       if (hdTimeoutRef.current) clearTimeout(hdTimeoutRef.current)
+      if (vocabSearchTimerRef.current) clearTimeout(vocabSearchTimerRef.current)
     }
   }, [releaseDictation, refreshVocab])
 
@@ -320,6 +335,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
     setQaList([])
     setHistory([])
     setActiveHistoryId(null)
+    activeStandaloneImageRef.current = null
     setError(null)
   }, [sessionId, releaseDictation])
 
@@ -343,6 +359,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
     setRevealedExp({})
     setSavedMistakes({})
     setActiveHistoryId(item.id)
+    activeStandaloneImageRef.current = item.standaloneImageB64 ?? null
     setError(null)
   }
 
@@ -364,8 +381,13 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
       }
       try {
         let imgB64 = opts?.imageB64
-        if (!imgB64 && !opts?.text && opts?.source !== 'preview' && lanPreviewUrl) {
-          imgB64 = (await fetchLanFrameDataUrl(lanPreviewUrl)) ?? undefined
+        if (!imgB64 && !opts?.text && opts?.source !== 'preview') {
+          if (captureRtcFrameB64) {
+            imgB64 = (await captureRtcFrameB64().catch(() => null)) ?? undefined
+          }
+          if (!imgB64 && lanPreviewUrl) {
+            imgB64 = (await fetchLanFrameDataUrl(lanPreviewUrl)) ?? undefined
+          }
         }
         if (!mountedRef.current || gen !== reqGenRef.current) return
 
@@ -403,6 +425,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
           setLatencyMs(res.latency_ms ?? null)
           setWasCropped(croppedFlag)
           setQaList([])
+          activeStandaloneImageRef.current = null
           setError(null)
           pushHistory({
             kind: 'translate',
@@ -444,7 +467,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
         }
       }
     },
-    [sessionId, lanPreviewUrl]
+    [sessionId, lanPreviewUrl, captureRtcFrameB64]
   )
 
   const speakCheckSummary = useCallback((chk: DeskCheckWorkResult) => {
@@ -474,8 +497,13 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
       }
       try {
         let imgB64 = opts?.imageB64
-        if (!imgB64 && opts?.source !== 'preview' && lanPreviewUrl) {
-          imgB64 = (await fetchLanFrameDataUrl(lanPreviewUrl)) ?? undefined
+        if (!imgB64 && opts?.source !== 'preview') {
+          if (captureRtcFrameB64) {
+            imgB64 = (await captureRtcFrameB64().catch(() => null)) ?? undefined
+          }
+          if (!imgB64 && lanPreviewUrl) {
+            imgB64 = (await fetchLanFrameDataUrl(lanPreviewUrl)) ?? undefined
+          }
         }
         if (!mountedRef.current || gen !== reqGenRef.current) return
 
@@ -515,6 +543,8 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
           const wrongCnt = res.check.items.filter(
             (it) => it.verdict === 'incorrect' || it.verdict === 'partial'
           ).length
+          const standaloneImg = !sessionId && imgB64 ? imgB64 : null
+          activeStandaloneImageRef.current = standaloneImg
           pushHistory({
             kind: 'check',
             label: `${res.check.subject || '作业'}${wrongCnt > 0 ? ` ${wrongCnt}处待改` : ' ✓'}`,
@@ -522,6 +552,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
             checkResult: res.check,
             wasCropped: croppedFlag,
             qaList: [],
+            standaloneImageB64: standaloneImg,
           })
           if (isAuto) {
             setAutoHint(`已自动核对新笔迹 · ${new Date().toLocaleTimeString()}`)
@@ -547,7 +578,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
         }
       }
     },
-    [sessionId, lanPreviewUrl, speakCheckSummary]
+    [sessionId, lanPreviewUrl, captureRtcFrameB64, speakCheckSummary]
   )
   runCheckWorkRef.current = runCheckWork
 
@@ -778,6 +809,9 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
         hint: item.hint,
         correct_explanation: item.correct_explanation,
         include_image: true,
+        ...(!sessionId && activeStandaloneImageRef.current
+          ? { image_b64: activeStandaloneImageRef.current }
+          : {}),
       })
       if (mountedRef.current && saveGen === reqGenRef.current && res?.ok) {
         setSavedMistakes((prev) => ({ ...prev, [idx]: res.mistake_id }))
@@ -1124,6 +1158,32 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                   <Text style={styles.chipText}>📤 分享词卡</Text>
                 </Pressable>
               )}
+              {vocabQuizHide && vocabItems.length > 0 && (
+                <>
+                  <View style={styles.chip}>
+                    <Text style={styles.chipText}>
+                      已自测 {vocabItems.filter((it) => vocabRevealed[it.id]).length}/{vocabItems.length}
+                    </Text>
+                  </View>
+                  <Pressable
+                    onPress={() => {
+                      const allShown = vocabItems.every((it) => vocabRevealed[it.id])
+                      if (allShown) {
+                        setVocabRevealed({})
+                      } else {
+                        const next: Record<number, boolean> = {}
+                        for (const it of vocabItems) next[it.id] = true
+                        setVocabRevealed(next)
+                      }
+                    }}
+                    style={styles.chip}
+                  >
+                    <Text style={styles.chipText}>
+                      {vocabItems.every((it) => vocabRevealed[it.id]) ? '🙈 全遮' : '👁️ 全显'}
+                    </Text>
+                  </Pressable>
+                </>
+              )}
               <Pressable
                 onPress={() => {
                   setVocabQuizHide((v) => !v)
@@ -1140,6 +1200,10 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
           <View style={styles.chipRow}>
             <Pressable
               onPress={() => {
+                if (vocabSearchTimerRef.current) {
+                  clearTimeout(vocabSearchTimerRef.current)
+                  vocabSearchTimerRef.current = null
+                }
                 setVocabFilter('active')
                 void refreshVocab('active')
               }}
@@ -1151,6 +1215,10 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
             </Pressable>
             <Pressable
               onPress={() => {
+                if (vocabSearchTimerRef.current) {
+                  clearTimeout(vocabSearchTimerRef.current)
+                  vocabSearchTimerRef.current = null
+                }
                 setVocabFilter('mastered')
                 void refreshVocab('mastered')
               }}
@@ -1161,13 +1229,57 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
               </Text>
             </Pressable>
           </View>
+          <View style={styles.askRow}>
+            <TextInput
+              value={vocabQuery}
+              onChangeText={(next) => {
+                vocabQueryRef.current = next
+                setVocabQuery(next)
+                if (vocabSearchTimerRef.current) clearTimeout(vocabSearchTimerRef.current)
+                vocabSearchTimerRef.current = setTimeout(() => {
+                  vocabSearchTimerRef.current = null
+                  void refreshVocab(vocabFilterRef.current, next)
+                }, 220)
+              }}
+              placeholder="🔍 搜索生词或释义…"
+              placeholderTextColor="#698f81"
+              style={styles.askInput}
+              returnKeyType="search"
+              onSubmitEditing={() => {
+                if (vocabSearchTimerRef.current) {
+                  clearTimeout(vocabSearchTimerRef.current)
+                  vocabSearchTimerRef.current = null
+                }
+                void refreshVocab(vocabFilterRef.current, vocabQueryRef.current)
+              }}
+            />
+            {!!vocabQuery.trim() && (
+              <Pressable
+                onPress={() => {
+                  setVocabQuery('')
+                  if (vocabSearchTimerRef.current) {
+                    clearTimeout(vocabSearchTimerRef.current)
+                    vocabSearchTimerRef.current = null
+                  }
+                  void refreshVocab(vocabFilter, '')
+                }}
+                style={styles.chip}
+              >
+                <Text style={styles.chipText}>清空</Text>
+              </Pressable>
+            )}
+          </View>
           {vocabLoading ? (
             <Text style={styles.latencyText}>加载生词本中…</Text>
           ) : vocabItems.length === 0 ? (
             <Text style={styles.latencyText}>
-              {vocabFilter === 'active'
-                ? '暂无待复习生词，翻译后点词汇卡旁的「+⭐」即可一键收藏。'
-                : '暂无已掌握生词。'}
+              {vocabQuery.trim()
+                ? `未找到包含“${vocabQuery.trim()}”的词条。`
+                : vocabFilter === 'active'
+                  ? vocabMasteredCount > 0
+                    ? `🎉 待复习生词已全部掌握（已掌握 ${vocabMasteredCount} 词）！`
+                    : '暂无待复习生词，翻译后点词汇卡旁的「+⭐」即可一键收藏。'
+                  : '暂无已掌握生词。'}
             </Text>
           ) : (
             <ScrollView style={{ maxHeight: 220 }} nestedScrollEnabled contentContainerStyle={{ gap: 6 }}>
@@ -1179,7 +1291,9 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                       <Pressable
                         style={{ flex: 1 }}
                         onPress={() => {
-                          if (hidden) setVocabRevealed((p) => ({ ...p, [v.id]: true }))
+                          if (vocabQuizHide) {
+                            setVocabRevealed((p) => ({ ...p, [v.id]: !p[v.id] }))
+                          }
                         }}
                       >
                         <Text style={styles.glossWord}>

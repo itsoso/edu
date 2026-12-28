@@ -12,7 +12,7 @@ import ScanSolveModal from '../components/ScanSolveModal'
 import { buildPrintablePayload, openPrintWindow } from '../print/printable'
 import signals from '../lib/signals'
 
-const SUBJECTS = ['数学', '科学', '英语', '语文', '社会']
+const SUBJECTS = ['数学', '科学', '英语', '语文', '社会', '物理', '化学', '生物', '综合']
 const REASONS = ['计算错', '审题漏', '不会做', '步骤乱', '知识遗忘', '其他']
 
 type Form = {
@@ -370,7 +370,12 @@ export default function ErrorBook() {
           onChange={(e) => setFilterSubject(e.target.value)}
         >
           <option value="">全部科目</option>
-          {SUBJECTS.map((s) => (
+          {Array.from(
+            new Set([
+              ...SUBJECTS,
+              ...(stats.by_subject || []).map((s) => String(s?.subject || '')).filter(Boolean),
+            ])
+          ).map((s) => (
             <option key={s}>{s}</option>
           ))}
         </select>

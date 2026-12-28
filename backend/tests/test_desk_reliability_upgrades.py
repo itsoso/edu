@@ -1160,6 +1160,128 @@ def test_camera_status_exposes_rtc_viewer_wanted_and_updates_etag(client, helper
     assert r2.headers.get("ETag") != etag1
 
 
+def test_build61_clean_frame_translate_standalone_mistake_photo_and_vocab_search(client, helpers, monkeypatch):
+    """Build 61: clean 帧翻译 owner_id 修复、单机核对存错题带原图、生词检索与全科打印筛选."""
+    import base64
+    from io import BytesIO
+    from PIL import Image
+    import routes.desk as desk_routes
+
+    helpers.register_student(client, username="b61_kid")
+
+    # 构造一张 64x64 真实 JPEG
+    img = Image.new("RGB", (64, 64), (245, 245, 240))
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    jpeg_bytes = buf.getvalue()
+    jpeg_b64 = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")
+
+    # 1. 会话 clean 帧翻译（此前错传 s.problem.problem_id 导致永远返回 404 no_frame_available）
+    class _FakeVision:
+        def configured(self):
+            return True
+
+        def translate_image(self, image_bytes, *, mode="auto", cropped=False):
+            assert len(image_bytes) > 50
+            return {
+                "legible": True,
+                "detected_kind": "exam",
+                "title": "Clean Frame Translation",
+                "summary": "干净原题帧翻译成功",
+                "paragraphs": [{"en": "Find F.", "zh": "求力 F。"}],
+                "glossary": [],
+                "key_sentence": None,
+                "exam_tip": "",
+            }
+
+    monkeypatch.setattr(desk_routes, "get_desk_vision", lambda: _FakeVision())
+
+    sess = client.post("/api/desk/sessions", json={"experiment_mode": "B_vision"}).get_json()
+    sid = sess["session_id"]
+    pair = client.post("/api/desk/pair", json={"code": sess["pair_code"], "client": "ios"}).get_json()
+    cam_tok = pair["camera_token"]
+    assert client.post(f"/api/desk/sessions/{sid}/problem", json={"label": "力学第18题"}).status_code == 200
+    r_clean = client.post(
+        f"/api/desk/sessions/{sid}/clean-frame",
+        headers={"X-Desk-Camera-Token": cam_tok},
+        data={"file": (BytesIO(jpeg_bytes), "clean.jpg")},
+        content_type="multipart/form-data",
+    )
+    assert r_clean.status_code in (200, 202)
+    r_tr = client.post(f"/api/desk/sessions/{sid}/translate", json={"source": "clean", "mode": "exam"})
+    assert r_tr.status_code == 200, r_tr.get_json()
+    assert r_tr.get_json()["translation"]["title"] == "Clean Frame Translation"
+
+    # 2. 单机核对存错题：JSON image_b64 与 multipart file 均可保存原图，且 include_image="0" 正确禁用图片
+    r_json_m = client.post(
+        "/api/desk/check-work/save-mistake",
+        json={
+            "subject": "物理",
+            "question_ref": "第18题",
+            "question_summary": "求滑轮组机械效率",
+            "detected_answer": "B",
+            "feedback": "应选C",
+            "include_image": True,
+            "image_b64": jpeg_b64,
+        },
+    )
+    assert r_json_m.status_code == 201
+    assert r_json_m.get_json()["has_image"] is True
+
+    r_form_m = client.post(
+        "/api/desk/check-work/save-mistake",
+        data={
+            "subject": "物理",
+            "question_ref": "第19题",
+            "question_summary": "杠杆平衡条件",
+            "detected_answer": "A",
+            "feedback": "力臂画错了",
+            "include_image": "1",
+            "file": (BytesIO(jpeg_bytes), "mistake.jpg"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert r_form_m.status_code == 201
+    assert r_form_m.get_json()["has_image"] is True
+
+    r_no_img = client.post(
+        "/api/desk/check-work/save-mistake",
+        data={
+            "subject": "物理",
+            "question_ref": "第20题",
+            "question_summary": "功率计算",
+            "detected_answer": "D",
+            "feedback": "单位未换算",
+            "include_image": "0",
+            "file": (BytesIO(jpeg_bytes), "skip.jpg"),
+        },
+        content_type="multipart/form-data",
+    )
+    assert r_no_img.status_code == 201
+    assert r_no_img.get_json()["has_image"] is False
+
+    # 3. 周末重做卷元数据支持物理等全科筛选
+    r_meta = client.get("/api/desk/printable-worksheet/meta?subject=物理")
+    assert r_meta.status_code == 200
+    assert r_meta.get_json()["count"] >= 3
+
+    # 4. 生词本关键词搜索（忽略大小写、安全转义 % 通配符，总计数不变）
+    assert client.post("/api/desk/vocab", json={"word": "Momentum", "meaning": "动量"}).status_code == 201
+    assert client.post("/api/desk/vocab", json={"word": "Torque", "meaning": "力矩；转矩"}).status_code == 201
+    assert client.post("/api/desk/vocab", json={"word": "100%_pure", "meaning": "百分百纯度"}).status_code == 201
+
+    r_q1 = client.get("/api/desk/vocab?status=active&q=mom").get_json()
+    assert r_q1["active_count"] == 3
+    assert [it["word"] for it in r_q1["items"]] == ["Momentum"]
+
+    r_q2 = client.get("/api/desk/vocab?status=active&q=力矩").get_json()
+    assert [it["word"] for it in r_q2["items"]] == ["Torque"]
+
+    r_q_esc = client.get("/api/desk/vocab?status=active&q=%25_").get_json()
+    assert [it["word"] for it in r_q_esc["items"]] == ["100%_pure"]
+
+
+
 
 
 

@@ -63,6 +63,7 @@ type PanelHistoryItem = {
   checkResult: DeskCheckWorkResult | null
   wasCropped: boolean
   qaList: Array<{ q: string; a: string; quote?: string }>
+  standaloneImage?: Blob | null
 }
 
 /**
@@ -121,8 +122,15 @@ export default function DeskWebTranslatePanel({
   const [savingVocabKeys, setSavingVocabKeys] = useState<Record<string, boolean>>({})
   const [vocabQuizHide, setVocabQuizHide] = useState(false)
   const [vocabRevealed, setVocabRevealed] = useState<Record<number, boolean>>({})
+  const [vocabQuery, setVocabQuery] = useState('')
   const [vocabCopied, setVocabCopied] = useState(false)
   const copyTimerRef = useRef<number | null>(null)
+  const vocabSearchTimerRef = useRef<number | null>(null)
+  const vocabQueryRef = useRef('')
+  vocabQueryRef.current = vocabQuery
+  const vocabFilterRef = useRef<'active' | 'mastered'>('active')
+  vocabFilterRef.current = vocabFilter
+  const activeStandaloneImageRef = useRef<Blob | null>(null)
 
   const inFlightRef = useRef(false)
   const reqGenRef = useRef(0)
@@ -147,30 +155,34 @@ export default function DeskWebTranslatePanel({
   const speechOk = isWebSpeechSupported()
   const dictationOk = isWebDictationSupported()
 
-  const refreshVocab = useCallback(async (status: 'active' | 'mastered' = 'active') => {
-    const vGen = ++vocabReqGenRef.current
-    setVocabLoading(true)
-    try {
-      const res = await api.listDeskVocab(status, 60)
-      if (!mountedRef.current || vGen !== vocabReqGenRef.current) return
-      setVocabItems(res.items || [])
-      setVocabActiveCount(res.active_count || 0)
-      setVocabMasteredCount(res.mastered_count || 0)
-      if (status === 'active') {
-        const keyMap: Record<string, boolean> = {}
-        for (const it of res.items || []) {
-          keyMap[it.word.toLowerCase()] = true
+  const refreshVocab = useCallback(
+    async (status: 'active' | 'mastered' = 'active', query?: string) => {
+      const vGen = ++vocabReqGenRef.current
+      const q = (query !== undefined ? query : vocabQueryRef.current).trim()
+      setVocabLoading(true)
+      try {
+        const res = await api.listDeskVocab(status, 60, q || undefined)
+        if (!mountedRef.current || vGen !== vocabReqGenRef.current) return
+        setVocabItems(res.items || [])
+        setVocabActiveCount(res.active_count || 0)
+        setVocabMasteredCount(res.mastered_count || 0)
+        if (status === 'active') {
+          const keyMap: Record<string, boolean> = {}
+          for (const it of res.items || []) {
+            keyMap[it.word.toLowerCase()] = true
+          }
+          setSavedVocabKeys((prev) => ({ ...prev, ...keyMap }))
         }
-        setSavedVocabKeys((prev) => ({ ...prev, ...keyMap }))
+      } catch {
+        /* 生词本加载失败不阻断核心翻译/核对 */
+      } finally {
+        if (mountedRef.current && vGen === vocabReqGenRef.current) {
+          setVocabLoading(false)
+        }
       }
-    } catch {
-      /* 生词本加载失败不阻断核心翻译/核对 */
-    } finally {
-      if (mountedRef.current && vGen === vocabReqGenRef.current) {
-        setVocabLoading(false)
-      }
-    }
-  }, [])
+    },
+    []
+  )
 
   useEffect(() => {
     mountedRef.current = true
@@ -190,6 +202,10 @@ export default function DeskWebTranslatePanel({
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current)
         copyTimerRef.current = null
+      }
+      if (vocabSearchTimerRef.current !== null) {
+        window.clearTimeout(vocabSearchTimerRef.current)
+        vocabSearchTimerRef.current = null
       }
     }
   }, [refreshVocab])
@@ -223,6 +239,7 @@ export default function DeskWebTranslatePanel({
     setQaList([])
     setHistory([])
     setActiveHistoryId(null)
+    activeStandaloneImageRef.current = null
     setError(null)
   }, [sessionId])
 
@@ -246,6 +263,7 @@ export default function DeskWebTranslatePanel({
     setRevealedExp({})
     setSavedMistakes({})
     setActiveHistoryId(item.id)
+    activeStandaloneImageRef.current = item.standaloneImage ?? null
     setError(null)
   }
 
@@ -306,6 +324,7 @@ export default function DeskWebTranslatePanel({
           setLatencyMs(res.latency_ms ?? null)
           setWasCropped(croppedFlag)
           setQaList([])
+          activeStandaloneImageRef.current = null
           setError(null)
           pushHistory({
             kind: 'translate',
@@ -418,6 +437,8 @@ export default function DeskWebTranslatePanel({
           const wrongCnt = res.check.items.filter(
             (it) => it.verdict === 'incorrect' || it.verdict === 'partial'
           ).length
+          const standaloneImg = !sessionId && blob ? blob : null
+          activeStandaloneImageRef.current = standaloneImg
           pushHistory({
             kind: 'check',
             label: `${res.check.subject || '作业'}${wrongCnt > 0 ? ` ${wrongCnt}处待改` : ' ✓'}`,
@@ -425,6 +446,7 @@ export default function DeskWebTranslatePanel({
             checkResult: res.check,
             wasCropped: croppedFlag,
             qaList: [],
+            standaloneImage: standaloneImg,
           })
           if (isAuto) {
             setAutoHint(`已自动核对新笔迹 · ${new Date().toLocaleTimeString()}`)
@@ -711,6 +733,9 @@ export default function DeskWebTranslatePanel({
         hint: item.hint,
         correct_explanation: item.correct_explanation,
         include_image: true,
+        ...(!sessionId && activeStandaloneImageRef.current
+          ? { imageBlob: activeStandaloneImageRef.current }
+          : {}),
       })
       if (mountedRef.current && saveGen === reqGenRef.current && res?.ok) {
         setSavedMistakes((prev) => ({ ...prev, [idx]: res.mistake_id }))
@@ -1084,6 +1109,10 @@ export default function DeskWebTranslatePanel({
               <button
                 type="button"
                 onClick={() => {
+                  if (vocabSearchTimerRef.current !== null) {
+                    window.clearTimeout(vocabSearchTimerRef.current)
+                    vocabSearchTimerRef.current = null
+                  }
                   setVocabFilter('active')
                   void refreshVocab('active')
                 }}
@@ -1098,6 +1127,10 @@ export default function DeskWebTranslatePanel({
               <button
                 type="button"
                 onClick={() => {
+                  if (vocabSearchTimerRef.current !== null) {
+                    window.clearTimeout(vocabSearchTimerRef.current)
+                    vocabSearchTimerRef.current = null
+                  }
                   setVocabFilter('mastered')
                   void refreshVocab('mastered')
                 }}
@@ -1120,6 +1153,29 @@ export default function DeskWebTranslatePanel({
                   {vocabCopied ? '✓ 已复制' : '📋 复制词卡'}
                 </button>
               )}
+              {vocabQuizHide && vocabItems.length > 0 && (
+                <>
+                  <span className="rounded-md border border-amber-300/40 bg-amber-950/35 px-1.5 py-0.5 text-[10px] text-amber-200">
+                    已自测 {vocabItems.filter((it) => vocabRevealed[it.id]).length}/{vocabItems.length}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const allShown = vocabItems.every((it) => vocabRevealed[it.id])
+                      if (allShown) {
+                        setVocabRevealed({})
+                      } else {
+                        const next: Record<number, boolean> = {}
+                        for (const it of vocabItems) next[it.id] = true
+                        setVocabRevealed(next)
+                      }
+                    }}
+                    className="rounded-md border border-[#275147] px-2 py-0.5 text-[11px] text-[#b4d6c7]"
+                  >
+                    {vocabItems.every((it) => vocabRevealed[it.id]) ? '🙈 全遮' : '👁️ 全显'}
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -1136,13 +1192,62 @@ export default function DeskWebTranslatePanel({
               </button>
             </div>
           </div>
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={vocabQuery}
+              onChange={(e) => {
+                const next = e.target.value
+                vocabQueryRef.current = next
+                setVocabQuery(next)
+                if (vocabSearchTimerRef.current !== null) {
+                  window.clearTimeout(vocabSearchTimerRef.current)
+                }
+                vocabSearchTimerRef.current = window.setTimeout(() => {
+                  vocabSearchTimerRef.current = null
+                  void refreshVocab(vocabFilterRef.current, next)
+                }, 220)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  if (vocabSearchTimerRef.current !== null) {
+                    window.clearTimeout(vocabSearchTimerRef.current)
+                    vocabSearchTimerRef.current = null
+                  }
+                  void refreshVocab(vocabFilterRef.current, vocabQueryRef.current)
+                }
+              }}
+              placeholder="🔍 搜索生词或释义…"
+              className="flex-1 rounded-lg border border-[#244e44] bg-[#091915] px-2.5 py-1 text-[11px] text-[#e7f4ec] placeholder:text-[#668c7e] focus:border-emerald-300/60 focus:outline-none"
+            />
+            {vocabQuery.trim() && (
+              <button
+                type="button"
+                onClick={() => {
+                  setVocabQuery('')
+                  if (vocabSearchTimerRef.current !== null) {
+                    window.clearTimeout(vocabSearchTimerRef.current)
+                    vocabSearchTimerRef.current = null
+                  }
+                  void refreshVocab(vocabFilter, '')
+                }}
+                className="rounded-lg border border-[#275147] px-2 py-1 text-[11px] text-[#9fc3b4]"
+              >
+                清空
+              </button>
+            )}
+          </div>
           {vocabLoading ? (
             <div className="text-[11px] text-[#83ad9d]">加载生词本中…</div>
           ) : vocabItems.length === 0 ? (
             <div className="text-[11px] text-[#83ad9d]">
-              {vocabFilter === 'active'
-                ? '暂无待复习生词，翻译论文或英语题后点词汇卡旁的「+⭐」即可一键收藏。'
-                : '暂无已掌握生词。'}
+              {vocabQuery.trim()
+                ? `未找到包含“${vocabQuery.trim()}”的词条。`
+                : vocabFilter === 'active'
+                  ? vocabMasteredCount > 0
+                    ? `🎉 待复习生词已全部掌握（已掌握 ${vocabMasteredCount} 词）！`
+                    : '暂无待复习生词，翻译论文或英语题后点词汇卡旁的「+⭐」即可一键收藏。'
+                  : '暂无已掌握生词。'}
             </div>
           ) : (
             <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
@@ -1156,7 +1261,9 @@ export default function DeskWebTranslatePanel({
                     <div
                       className="min-w-0 flex-1 cursor-pointer"
                       onClick={() => {
-                        if (hidden) setVocabRevealed((p) => ({ ...p, [v.id]: true }))
+                        if (vocabQuizHide) {
+                          setVocabRevealed((p) => ({ ...p, [v.id]: !p[v.id] }))
+                        }
                       }}
                     >
                       <div className="flex flex-wrap items-center gap-1.5">

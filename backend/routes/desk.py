@@ -979,12 +979,12 @@ def translate_desk_session(session_id: str):
         if source == "preview":
             raw = desk_store.get_preview_frame_bytes(session_id, g.owner_id)
         elif source == "clean" and s.problem and s.problem.has_clean_frame:
-            raw = desk_store.get_clean_frame_bytes(session_id, s.problem.problem_id)
+            raw = desk_store.get_clean_frame_bytes(session_id, g.owner_id)
         if raw is None:
             _rev, live_raw, _live_on = desk_store.get_live_frame_with_revision(session_id, g.owner_id)
             raw = live_raw or desk_store.get_preview_frame_bytes(session_id, g.owner_id)
             if raw is None and s.problem and s.problem.has_clean_frame:
-                raw = desk_store.get_clean_frame_bytes(session_id, s.problem.problem_id)
+                raw = desk_store.get_clean_frame_bytes(session_id, g.owner_id)
 
     if not raw:
         return jsonify({"error": "no_frame_available"}), 404
@@ -1294,7 +1294,11 @@ def _insert_check_work_mistake(
     feedback = str(payload.get("feedback") or "").strip()[:1200]
     hint = str(payload.get("hint") or "").strip()[:600]
     explanation = str(payload.get("correct_explanation") or "").strip()[:2400]
-    include_image = bool(payload.get("include_image", True))
+    raw_inc = payload.get("include_image", True)
+    if isinstance(raw_inc, str):
+        include_image = raw_inc.strip().lower() in ("1", "true", "yes", "on")
+    else:
+        include_image = bool(raw_inc)
 
     if not q_summary and not feedback:
         return None, "mistake_content_required"
@@ -1359,9 +1363,10 @@ def save_desk_check_mistake(session_id: str):
 @bp.post("/api/desk/check-work/save-mistake")
 @login_required
 def save_desk_check_mistake_standalone():
-    """免会话实时作业核对一键收入错题本."""
-    payload = json_body()
-    result, err = _insert_check_work_mistake(g.owner_id, payload, None)
+    """免会话实时作业核对一键收入错题本（可选附带单机拍照/粘贴的题目图片，进入完整图文错题本闭环）."""
+    payload = json_body() if request.is_json else dict(request.form)
+    frame_bytes = _read_uploaded_image_bytes(max_bytes=MAX_FRAME_BYTES)
+    result, err = _insert_check_work_mistake(g.owner_id, payload, frame_bytes)
     if err:
         return jsonify({"error": err}), 400
     return jsonify(result), 201
@@ -1387,14 +1392,38 @@ def _serialize_vocab_row(row) -> dict[str, Any]:
 @bp.get("/api/desk/vocab")
 @login_required
 def list_desk_vocab():
-    """获取当前用户的桌面伴读生词本/学术术语本（支持 active/mastered/all 筛选与计数）."""
+    """获取当前用户的桌面伴读生词本/学术术语本（支持 active/mastered/all 筛选、关键词检索与计数）."""
     status = str(request.args.get("status") or "active").strip().lower()
     if status not in ("active", "mastered", "all"):
         status = "active"
+    q_raw = str(request.args.get("q") or "").strip()[:80]
     try:
         limit = max(1, min(120, int(request.args.get("limit", 60))))
     except (TypeError, ValueError):
         limit = 60
+
+    where_clauses = ["owner_user_id = ?"]
+    params: list[Any] = [g.owner_id]
+    if status == "active":
+        where_clauses.append("mastered = 0")
+    elif status == "mastered":
+        where_clauses.append("mastered = 1")
+    if q_raw:
+        escaped = q_raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like_pat = f"%{escaped}%"
+        where_clauses.append(
+            "(LOWER(word) LIKE LOWER(?) ESCAPE '\\' OR LOWER(meaning) LIKE LOWER(?) ESCAPE '\\' "
+            "OR LOWER(note) LIKE LOWER(?) ESCAPE '\\' OR LOWER(source_title) LIKE LOWER(?) ESCAPE '\\')"
+        )
+        params.extend([like_pat, like_pat, like_pat, like_pat])
+
+    order_sql = (
+        "mastered ASC, updated_at DESC, id DESC"
+        if status == "all"
+        else "updated_at DESC, id DESC"
+    )
+    where_sql = " AND ".join(where_clauses)
+    params.append(limit)
 
     with db() as conn:
         counts = conn.execute(
@@ -1405,27 +1434,12 @@ def list_desk_vocab():
                WHERE owner_user_id = ?""",
             (g.owner_id,),
         ).fetchone()
-        if status == "active":
-            rows = conn.execute(
-                """SELECT * FROM desk_vocab
-                   WHERE owner_user_id = ? AND mastered = 0
-                   ORDER BY updated_at DESC, id DESC LIMIT ?""",
-                (g.owner_id, limit),
-            ).fetchall()
-        elif status == "mastered":
-            rows = conn.execute(
-                """SELECT * FROM desk_vocab
-                   WHERE owner_user_id = ? AND mastered = 1
-                   ORDER BY updated_at DESC, id DESC LIMIT ?""",
-                (g.owner_id, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """SELECT * FROM desk_vocab
-                   WHERE owner_user_id = ?
-                   ORDER BY mastered ASC, updated_at DESC, id DESC LIMIT ?""",
-                (g.owner_id, limit),
-            ).fetchall()
+        rows = conn.execute(
+            f"""SELECT * FROM desk_vocab
+                WHERE {where_sql}
+                ORDER BY {order_sql} LIMIT ?""",
+            tuple(params),
+        ).fetchall()
 
     return jsonify(
         {
@@ -4082,7 +4096,11 @@ def _select_printable_mistakes(
     from constants import UPLOAD_DIR
 
     cutoff = (dt.date.today() - dt.timedelta(days=max(1, min(60, days)) - 1)).isoformat()
-    subj_filter = subject if subject in ("数学", "科学") else "all"
+    subj_filter = (
+        subject
+        if subject in ("数学", "科学", "英语", "语文", "社会", "物理", "化学", "生物", "综合")
+        else "all"
+    )
     with db() as conn:
         if subj_filter != "all":
             rows = conn.execute(

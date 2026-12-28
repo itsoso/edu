@@ -2624,4 +2624,104 @@ describe('Desk (下一笔 iPad 副屏)', () => {
     fireEvent.click(screen.getByRole('button', { name: '去自测 →' }))
     expect(screen.getByTestId('loc-probe-60').textContent).toBe('/desk?panel=vocab')
   })
+
+  it('Build 61: 单机传图核对存错题附带原图、生词检索与遮挡自测进度全显全遮', async () => {
+    const sampleVocab = [
+      {
+        id: 701,
+        word: 'Momentum',
+        phonetic: '/moʊˈmentəm/',
+        meaning: '动量',
+        note: '物理',
+        context_en: '',
+        source_title: 'Physics',
+        mode: 'paper' as const,
+        seen_count: 2,
+        mastered: false,
+        created_at: '2026-12-28',
+        updated_at: '2026-12-28',
+      },
+      {
+        id: 702,
+        word: 'Torque',
+        phonetic: '',
+        meaning: '力矩',
+        note: '物理',
+        context_en: '',
+        source_title: 'Physics',
+        mode: 'paper' as const,
+        seen_count: 1,
+        mastered: false,
+        created_at: '2026-12-28',
+        updated_at: '2026-12-28',
+      },
+    ]
+    const listVocabSpy = vi.spyOn(api, 'listDeskVocab').mockImplementation(async (_st, _lim, q) => ({
+      active_count: 2,
+      mastered_count: 0,
+      items: q ? sampleVocab.filter((v) => v.word.toLowerCase().includes(q.toLowerCase())) : sampleVocab,
+    }))
+    vi.spyOn(api, 'checkDeskWorkStandalone').mockResolvedValue({
+      ok: true,
+      status: 'ok',
+      latency_ms: 880,
+      check: {
+        legible: true,
+        subject: '物理',
+        overall_summary: '第18题有误。',
+        items: [
+          {
+            question_ref: '第 18 题',
+            question_summary: '求机械效率',
+            detected_answer: 'B',
+            verdict: 'incorrect',
+            feedback: '应选 C。',
+            hint: '注意有用功。',
+            correct_explanation: 'η = W有/W总。',
+          },
+        ],
+      },
+    })
+    const saveMistakeSpy = vi
+      .spyOn(api, 'saveDeskCheckMistake')
+      .mockResolvedValue({ ok: true, mistake_id: 611, has_image: true })
+
+    render(<DeskWebTranslatePanel sessionId={null} cameraConnected={false} initialVocabOpen />)
+
+    // 1. 遮挡自测进度 + 全显/全遮
+    expect(await screen.findByText('Momentum')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '🙈 遮挡自测' }))
+    expect(screen.getByText('已自测 0/2')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '👁️ 全显' }))
+    expect(screen.getByText('已自测 2/2')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '🙈 全遮' }))
+    expect(screen.getByText('已自测 0/2')).toBeInTheDocument()
+
+    // 2. 生词关键词检索（回车立即触发）
+    const searchInput = screen.getByPlaceholderText('🔍 搜索生词或释义…')
+    fireEvent.change(searchInput, { target: { value: 'mom' } })
+    fireEvent.keyDown(searchInput, { key: 'Enter' })
+    await waitFor(() => {
+      expect(listVocabSpy).toHaveBeenCalledWith('active', 60, 'mom')
+      expect(screen.queryByText('Torque')).not.toBeInTheDocument()
+      expect(screen.getByText('Momentum')).toBeInTheDocument()
+    })
+
+    // 3. 单机传图核对 -> 收入错题本时携带原图 Blob
+    const fileInput = document.querySelectorAll('input[type="file"]')[1] as HTMLInputElement
+    const fakePhoto = new File(['fake-jpeg'], 'physics.jpg', { type: 'image/jpeg' })
+    fireEvent.change(fileInput, { target: { files: [fakePhoto] } })
+    expect(await screen.findByText('应选 C。')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '📌 收进错题本' }))
+    await waitFor(() => {
+      expect(saveMistakeSpy).toHaveBeenCalledWith(
+        null,
+        expect.objectContaining({
+          subject: '物理',
+          imageBlob: fakePhoto,
+        })
+      )
+    })
+  })
 })

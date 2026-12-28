@@ -39,6 +39,7 @@ STUDENT_ONLY_TABLES = [
     "desk_problem_logs",
     "desk_evening_plans",
     "desk_fire_mastery",
+    "desk_vocab",
 ]
 
 

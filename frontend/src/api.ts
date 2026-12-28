@@ -1291,19 +1291,40 @@ export const api = {
       hint?: string
       correct_explanation?: string
       include_image?: boolean
+      imageBlob?: Blob | null
+      imageB64?: string
     }
-  ) =>
-    request<{ ok: boolean; mistake_id: number; has_image: boolean }>(
-      sessionId
-        ? `/desk/sessions/${sessionId}/check-work/save-mistake`
-        : '/desk/check-work/save-mistake',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
-  listDeskVocab: (status: 'active' | 'mastered' | 'all' = 'active', limit = 60) =>
-    request<DeskVocabListResponse>(`/desk/vocab?status=${status}&limit=${limit}`),
+  ) => {
+    const endpoint = sessionId
+      ? `/desk/sessions/${sessionId}/check-work/save-mistake`
+      : '/desk/check-work/save-mistake'
+    if (!sessionId && payload.imageBlob && payload.include_image !== false) {
+      const fd = new FormData()
+      fd.append('file', payload.imageBlob, 'mistake.jpg')
+      fd.append('subject', payload.subject)
+      fd.append('question_ref', payload.question_ref)
+      fd.append('question_summary', payload.question_summary)
+      fd.append('detected_answer', payload.detected_answer)
+      fd.append('feedback', payload.feedback)
+      if (payload.hint) fd.append('hint', payload.hint)
+      if (payload.correct_explanation) fd.append('correct_explanation', payload.correct_explanation)
+      fd.append('include_image', '1')
+      return requestForm<{ ok: boolean; mistake_id: number; has_image: boolean }>(endpoint, fd)
+    }
+    const { imageBlob: _omitBlob, imageB64, ...rest } = payload
+    return request<{ ok: boolean; mistake_id: number; has_image: boolean }>(endpoint, {
+      method: 'POST',
+      body: JSON.stringify({
+        ...rest,
+        ...(!sessionId && imageB64 && payload.include_image !== false ? { image_b64: imageB64 } : {}),
+      }),
+    })
+  },
+  listDeskVocab: (status: 'active' | 'mastered' | 'all' = 'active', limit = 60, q?: string) => {
+    const qs = new URLSearchParams({ status, limit: String(limit) })
+    if (q && q.trim()) qs.set('q', q.trim())
+    return request<DeskVocabListResponse>(`/desk/vocab?${qs.toString()}`)
+  },
   saveDeskVocab: (payload: {
     word: string
     meaning: string

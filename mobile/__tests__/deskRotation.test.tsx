@@ -1051,4 +1051,118 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
     )
     act(() => tree.unmount())
   })
+
+  it('Build 61: 移动端 WebRTC 鲜帧直采、生词检索与遮挡自测进度全显全遮', async () => {
+    const DeskTranslatePanel = require('../src/components/DeskTranslatePanel').default
+    const sampleVocab = [
+      {
+        id: 801,
+        word: 'Momentum',
+        phonetic: '',
+        meaning: '动量',
+        note: '物理',
+        context_en: '',
+        source_title: 'Physics',
+        mode: 'paper' as const,
+        seen_count: 1,
+        mastered: false,
+        created_at: '2026-12-28',
+        updated_at: '2026-12-28',
+      },
+      {
+        id: 802,
+        word: 'Torque',
+        phonetic: '',
+        meaning: '力矩',
+        note: '物理',
+        context_en: '',
+        source_title: 'Physics',
+        mode: 'paper' as const,
+        seen_count: 1,
+        mastered: false,
+        created_at: '2026-12-28',
+        updated_at: '2026-12-28',
+      },
+    ]
+    const listVocabSpy = jest.spyOn(api, 'listDeskVocab').mockImplementation(async (_st, _lim, q) => ({
+      active_count: 2,
+      mastered_count: 0,
+      items: q ? sampleVocab.filter((v) => v.word.toLowerCase().includes(q.toLowerCase())) : sampleVocab,
+    }))
+    const captureRtcFrameB64 = jest.fn(async () => 'data:image/jpeg;base64,RTC_FRESH_FRAME')
+    const checkSpy = jest.spyOn(api, 'checkDeskWork').mockResolvedValue({
+      ok: true,
+      status: 'ok',
+      latency_ms: 620,
+      check: {
+        legible: true,
+        subject: '物理',
+        overall_summary: '核对完成。',
+        items: [
+          {
+            question_ref: '第 18 题',
+            question_summary: '滑轮组',
+            detected_answer: 'C',
+            verdict: 'correct',
+            feedback: '正确。',
+            hint: '',
+            correct_explanation: '',
+          },
+        ],
+      },
+    })
+
+    let tree!: renderer.ReactTestRenderer
+    await act(async () => {
+      tree = renderer.create(
+        <DeskTranslatePanel
+          sessionId="sid_b61"
+          cameraConnected
+          paused={false}
+          initialVocabOpen
+          captureRtcFrameB64={captureRtcFrameB64}
+        />
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    // 1. WebRTC 鲜帧直采优先于云帧
+    await act(async () => {
+      findPressableWithText(tree.root, '✅ 校验我的作答').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(captureRtcFrameB64).toHaveBeenCalledTimes(1)
+    expect(checkSpy).toHaveBeenCalledWith(
+      'sid_b61',
+      expect.objectContaining({ imageB64: 'data:image/jpeg;base64,RTC_FRESH_FRAME' })
+    )
+
+    // 2. 生词遮挡自测进度 + 全显/全遮
+    act(() => {
+      findPressableWithText(tree.root, '🙈 遮挡自测').props.onPress()
+    })
+    expect(extractText(tree.root)).toContain('已自测 0/2')
+    act(() => {
+      findPressableWithText(tree.root, '👁️ 全显').props.onPress()
+    })
+    expect(extractText(tree.root)).toContain('已自测 2/2')
+
+    // 3. 生词关键词搜索
+    const inputs = tree.root.findAll((n) => n.props && n.props.placeholder === '🔍 搜索生词或释义…')
+    expect(inputs.length).toBeGreaterThan(0)
+    act(() => {
+      inputs[0].props.onChangeText('mom')
+    })
+    await act(async () => {
+      tree.root
+        .findAll((n) => n.props && n.props.placeholder === '🔍 搜索生词或释义…')[0]
+        .props.onSubmitEditing()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listVocabSpy).toHaveBeenCalledWith('active', 60, 'mom')
+    act(() => tree.unmount())
+  })
 })

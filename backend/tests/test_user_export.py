@@ -47,6 +47,12 @@ def test_export_student_includes_desk_tables_but_parent_cannot_see_them(client, 
                VALUES (?, 'math_quad', 1.5, 3.0, '2026-12-29')""",
             (student["id"],),
         )
+        conn.execute(
+            """INSERT INTO desk_vocab
+               (owner_user_id, word, word_key, meaning)
+               VALUES (?, 'Momentum', 'momentum', '动量')""",
+            (student["id"],),
+        )
 
     student_resp = client.get("/api/user/export")
     assert student_resp.status_code == 200
@@ -55,6 +61,8 @@ def test_export_student_includes_desk_tables_but_parent_cannot_see_them(client, 
     assert student_tables["desk_problem_logs"][0]["problem_label"] == "压轴题1"
     assert len(student_tables["desk_evening_plans"]) == 1
     assert len(student_tables["desk_fire_mastery"]) == 1
+    assert len(student_tables["desk_vocab"]) == 1
+    assert student_tables["desk_vocab"][0]["word"] == "Momentum"
 
     # 切到绑定家长，不应导出学生私密「下一笔」表
     helpers.logout(client)
@@ -68,6 +76,7 @@ def test_export_student_includes_desk_tables_but_parent_cannot_see_them(client, 
     assert "desk_problem_logs" not in parent_tables
     assert "desk_evening_plans" not in parent_tables
     assert "desk_fire_mastery" not in parent_tables
+    assert "desk_vocab" not in parent_tables
 
 
 def test_export_surfaces_schema_errors(client, helpers, monkeypatch):

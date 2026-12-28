@@ -26,7 +26,7 @@ import MathText from '../components/MathText'
 import SplitView from '../components/SplitView'
 import ReflectionPrompt from '../components/ReflectionPrompt'
 
-const SUBJECTS = ['数学', '科学', '英语', '语文', '社会']
+const SUBJECTS = ['数学', '科学', '英语', '语文', '社会', '物理', '化学', '生物', '综合']
 const REASONS = ['粗心', '概念不清', '思路错误', '知识盲区', '其他']
 
 type Form = {
@@ -372,7 +372,12 @@ export default function MistakesScreen() {
             active={filterSubject === ''}
             onPress={() => setFilterSubject('')}
           />
-          {SUBJECTS.map((s) => (
+          {Array.from(
+            new Set([
+              ...SUBJECTS,
+              ...mistakes.map((m) => String(m?.subject || '')).filter(Boolean),
+            ])
+          ).map((s) => (
             <FilterPill
               key={s}
               label={s}

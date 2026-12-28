@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import { StyleSheet, View } from 'react-native'
 import { WebView, WebViewMessageEvent } from 'react-native-webview'
 import { api } from '../lib/api'
@@ -143,6 +143,7 @@ const RTC_VIEWER_HTML = `<!doctype html>
   var highestDone = 0;
   var pendingFrames = new Map();
   var prevBlobUrl = null;
+  var latestJpegBytes = null;
   var v = document.getElementById('v');
   var f = document.getElementById('f');
   var lastW = 0, lastH = 0;
@@ -159,6 +160,7 @@ const RTC_VIEWER_HTML = `<!doctype html>
     pendingIce = [];
     pendingFrames.clear();
     highestDone = 0;
+    latestJpegBytes = null;
     v.srcObject = null;
     v.style.display = 'none';
     f.style.display = 'none';
@@ -226,6 +228,35 @@ const RTC_VIEWER_HTML = `<!doctype html>
 
   window.__eduRtcCmd = async function(cmd){
     if (!cmd || !cmd.type) return;
+    if (cmd.type === 'capture') {
+      var reqId = cmd.reqId || 0;
+      try {
+        if (latestJpegBytes && f.style.display === 'block') {
+          var reader = new FileReader();
+          reader.onloadend = function(){
+            post({ type: 'frame_b64', reqId: reqId, dataUrl: typeof reader.result === 'string' ? reader.result : null });
+          };
+          reader.onerror = function(){ post({ type: 'frame_b64', reqId: reqId, dataUrl: null }); };
+          reader.readAsDataURL(new Blob([latestJpegBytes], { type: 'image/jpeg' }));
+          return;
+        }
+        if (v.style.display === 'block' && v.videoWidth > 0 && v.videoHeight > 0) {
+          var c = document.createElement('canvas');
+          var longEdge = Math.max(v.videoWidth, v.videoHeight);
+          var scale = longEdge > 1440 ? 1440 / longEdge : 1;
+          c.width = Math.max(1, Math.round(v.videoWidth * scale));
+          c.height = Math.max(1, Math.round(v.videoHeight * scale));
+          var ctx = c.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(v, 0, 0, c.width, c.height);
+            post({ type: 'frame_b64', reqId: reqId, dataUrl: c.toDataURL('image/jpeg', 0.85) });
+            return;
+          }
+        }
+      } catch(e){}
+      post({ type: 'frame_b64', reqId: reqId, dataUrl: null });
+      return;
+    }
     if (cmd.type === 'close') {
       closePeer();
       return;
@@ -278,6 +309,7 @@ const RTC_VIEWER_HTML = `<!doctype html>
           if (!(m.data instanceof ArrayBuffer)) return;
           var jpg = pushChunk(m.data);
           if (!jpg) return;
+          latestJpegBytes = jpg;
           var url = URL.createObjectURL(new Blob([jpg], { type: 'image/jpeg' }));
           var old = prevBlobUrl;
           prevBlobUrl = url;
@@ -313,6 +345,10 @@ const RTC_VIEWER_HTML = `<!doctype html>
 </body>
 </html>`
 
+export type DeskWebRtcViewerHandle = {
+  captureFrameB64: () => Promise<string | null>
+}
+
 type ViewerBridgeProps = {
   sessionId: string
   onConnected: (mode: 'video' | 'datachannel') => void
@@ -324,27 +360,69 @@ type ViewerBridgeProps = {
  * 观测台内置 OS WebRTC 接收桥（用于接收 Web 浏览器摄像头 20–30fps 视频流，或跨网 WebRTC DataChannel 流）。
  * 零鉴权 Token 进入 WebView：全部信令 HTTP 请求均在 React Native 层完成。
  */
-export const DeskWebRtcViewerBridge = React.memo(function DeskWebRtcViewerBridge({
-  sessionId,
-  onConnected,
-  onDimensions,
-  onFallback,
-}: ViewerBridgeProps) {
-  const webRef = useRef<WebView | null>(null)
-  const [bridgeReady, setBridgeReady] = useState(false)
-  const epochRef = useRef(0)
-  const connectedRef = useRef(false)
-  const onConnectedRef = useRef(onConnected)
-  const onDimensionsRef = useRef(onDimensions)
-  const onFallbackRef = useRef(onFallback)
-  onConnectedRef.current = onConnected
-  onDimensionsRef.current = onDimensions
-  onFallbackRef.current = onFallback
+export const DeskWebRtcViewerBridge = React.memo(
+  forwardRef<DeskWebRtcViewerHandle, ViewerBridgeProps>(function DeskWebRtcViewerBridge(
+    { sessionId, onConnected, onDimensions, onFallback },
+    ref
+  ) {
+    const webRef = useRef<WebView | null>(null)
+    const [bridgeReady, setBridgeReady] = useState(false)
+    const epochRef = useRef(0)
+    const connectedRef = useRef(false)
+    const captureSeqRef = useRef(0)
+    const pendingCapturesRef = useRef<
+      Map<number, { resolve: (val: string | null) => void; timer: ReturnType<typeof setTimeout> }>
+    >(new Map())
+    const onConnectedRef = useRef(onConnected)
+    const onDimensionsRef = useRef(onDimensions)
+    const onFallbackRef = useRef(onFallback)
+    onConnectedRef.current = onConnected
+    onDimensionsRef.current = onDimensions
+    onFallbackRef.current = onFallback
 
-  const sendToWeb = (payload: Record<string, unknown>) => {
-    const js = `window.__eduRtcCmd && window.__eduRtcCmd(${JSON.stringify(payload)}); true;`
-    webRef.current?.injectJavaScript(js)
-  }
+    const sendToWeb = (payload: Record<string, unknown>) => {
+      const js = `window.__eduRtcCmd && window.__eduRtcCmd(${JSON.stringify(payload)}); true;`
+      webRef.current?.injectJavaScript(js)
+    }
+
+    const flushPendingCaptures = () => {
+      pendingCapturesRef.current.forEach((entry) => {
+        clearTimeout(entry.timer)
+        entry.resolve(null)
+      })
+      pendingCapturesRef.current.clear()
+    }
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        captureFrameB64: () => {
+          if (!connectedRef.current || !webRef.current) return Promise.resolve(null)
+          return new Promise<string | null>((resolve) => {
+            const reqId = ++captureSeqRef.current
+            const timer = setTimeout(() => {
+              const entry = pendingCapturesRef.current.get(reqId)
+              if (entry) {
+                pendingCapturesRef.current.delete(reqId)
+                entry.resolve(null)
+              }
+            }, 1600)
+            pendingCapturesRef.current.set(reqId, { resolve, timer })
+            try {
+              sendToWeb({ type: 'capture', reqId })
+            } catch {
+              const entry = pendingCapturesRef.current.get(reqId)
+              if (entry) {
+                clearTimeout(entry.timer)
+                pendingCapturesRef.current.delete(reqId)
+                entry.resolve(null)
+              }
+            }
+          })
+        },
+      }),
+      []
+    )
 
   useEffect(() => {
     if (!bridgeReady) return
@@ -416,6 +494,7 @@ export const DeskWebRtcViewerBridge = React.memo(function DeskWebRtcViewerBridge
       cancelled = true
       if (pollTimer) clearTimeout(pollTimer)
       if (watchdogTimer) clearTimeout(watchdogTimer)
+      flushPendingCaptures()
       sendToWeb({ type: 'close' })
     }
   }, [bridgeReady, sessionId])
@@ -450,8 +529,19 @@ export const DeskWebRtcViewerBridge = React.memo(function DeskWebRtcViewerBridge
         }
       } else if (msg?.type === 'dims' && msg.width > 0 && msg.height > 0) {
         onDimensionsRef.current(Number(msg.width), Number(msg.height))
+      } else if (msg?.type === 'frame_b64' && typeof msg.reqId === 'number') {
+        const entry = pendingCapturesRef.current.get(msg.reqId)
+        if (entry) {
+          clearTimeout(entry.timer)
+          pendingCapturesRef.current.delete(msg.reqId)
+          const d = typeof msg.dataUrl === 'string' && msg.dataUrl.startsWith('data:image/')
+            ? msg.dataUrl
+            : null
+          entry.resolve(d)
+        }
       } else if (msg?.type === 'state' && msg.state === 'fallback') {
         connectedRef.current = false
+        flushPendingCaptures()
         onFallbackRef.current()
       }
     } catch {
@@ -476,7 +566,8 @@ export const DeskWebRtcViewerBridge = React.memo(function DeskWebRtcViewerBridge
       />
     </View>
   )
-})
+  })
+)
 
 const RTC_CAMERA_PUBLISHER_HTML = `<!doctype html>
 <html>

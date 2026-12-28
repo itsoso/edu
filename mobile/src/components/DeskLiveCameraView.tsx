@@ -26,6 +26,7 @@ import { expandBoxToProblemCrop, NormalizedBox } from '../lib/deskPacing'
 import {
   DeskLanMjpegView,
   DeskWebRtcViewerBridge,
+  DeskWebRtcViewerHandle,
   toMobileLanMjpegUrl,
 } from './DeskWebRtcBridge'
 import DeskTranslatePanel, { MobileTranslateCropRequest } from './DeskTranslatePanel'
@@ -140,6 +141,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   )
 
   const latestRevRef = useRef(0)
+  const rtcViewerRef = useRef<DeskWebRtcViewerHandle | null>(null)
   const slotsRef = useRef<[number, number]>([0, 0])
   const frontSlotRef = useRef<0 | 1>(0)
   const rotationRef = useRef(rotation)
@@ -768,6 +770,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
                 style={[StyleSheet.absoluteFill, rtcLiveActive ? styles.slotFront : styles.slotBack]}
               >
                 <DeskWebRtcViewerBridge
+                  ref={rtcViewerRef}
                   key={`${sessionId}:${rtcAttemptKey}`}
                   sessionId={sessionId}
                   onConnected={(mode) => {
@@ -981,6 +984,11 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
           cameraConnected={cameraConnected}
           paused={paused}
           lanPreviewUrl={lanPreviewUrl}
+          captureRtcFrameB64={
+            rtcLiveActive
+              ? () => rtcViewerRef.current?.captureFrameB64() ?? Promise.resolve(null)
+              : undefined
+          }
           previewRevision={previewRevision}
           onRequestHdPreview={onRequestHdPreview}
           onRotate90={() => stepRotation(90)}
