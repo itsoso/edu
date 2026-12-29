@@ -69,6 +69,7 @@ type Props = {
   onMistakeSaved?: (mistakeId: number) => void
   onCheckCompleted?: (summary: DeskLastCheckSummary) => void
   onRedoMistake?: (mistakeId: number, subject?: string) => void
+  onPracticeMistake?: (mistakeId: number) => void
   userId?: string | number | null
 }
 
@@ -97,6 +98,7 @@ export default function DeskWebLiveView({
   onMistakeSaved,
   onCheckCompleted,
   onRedoMistake,
+  onPracticeMistake,
   userId = null,
 }: Props) {
   const liveViewOn = Boolean(cameraSettings?.live_view)
@@ -1165,6 +1167,7 @@ export default function DeskWebLiveView({
           onMistakeSaved={onMistakeSaved}
           onCheckCompleted={onCheckCompleted}
           onRedoMistake={onRedoMistake}
+          onPracticeMistake={onPracticeMistake}
           userId={userId}
           pendingCropRequest={translateCropReq}
           onClose={() => {

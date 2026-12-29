@@ -776,12 +776,14 @@ export const api = {
   listMistakesPaged: async (params: {
     subject?: string
     mastered?: 0 | 1
+    q?: string
     limit?: number
     offset?: number
   }) => {
     const qs = toQs({
       subject: params.subject,
       mastered: params.mastered,
+      q: params.q?.trim() || undefined,
       limit: params.limit ?? 50,
       offset: params.offset ?? 0,
     })

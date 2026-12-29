@@ -33,6 +33,7 @@ def list_mistakes():
     """
     subject = request.args.get("subject")
     mastered = request.args.get("mastered")
+    q_raw = (request.args.get("q") or "").strip()[:80]
 
     try:
         limit = max(1, min(int(request.args.get("limit", 50)), 200))
@@ -48,6 +49,25 @@ def list_mistakes():
     if mastered is not None:
         where.append("mastered = ?")
         args.append(int(mastered))
+    if q_raw:
+        escaped = (
+            q_raw.lower()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        like_pat = f"%{escaped}%"
+        where.append(
+            "("
+            "LOWER(COALESCE(question_text, '')) LIKE ? ESCAPE '\\' OR "
+            "LOWER(COALESCE(knowledge_point, '')) LIKE ? ESCAPE '\\' OR "
+            "LOWER(COALESCE(reason, '')) LIKE ? ESCAPE '\\' OR "
+            "LOWER(COALESCE(exam_name, '')) LIKE ? ESCAPE '\\' OR "
+            "LOWER(COALESCE(wrong_answer, '')) LIKE ? ESCAPE '\\' OR "
+            "LOWER(COALESCE(correct_answer, '')) LIKE ? ESCAPE '\\'"
+            ")"
+        )
+        args.extend([like_pat] * 6)
     where_sql = " AND ".join(where)
 
     with db() as conn:

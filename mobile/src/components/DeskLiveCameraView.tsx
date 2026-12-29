@@ -59,6 +59,7 @@ type Props = {
   onMistakeSaved?: (mistakeId: number) => void
   onCheckCompleted?: (summary: DeskLastCheckSummary) => void
   onRedoMistake?: (mistakeId: number, subject?: string) => void
+  onPracticeMistake?: (mistakeId: number) => void
   userId?: string | number | null
   externalPanelRequest?: MobileTranslateCropRequest | null
 }
@@ -113,6 +114,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
   onMistakeSaved,
   onCheckCompleted,
   onRedoMistake,
+  onPracticeMistake,
   userId = null,
   externalPanelRequest = null,
 }: Props) {
@@ -1120,6 +1122,7 @@ const DeskLiveCameraView = React.memo(function DeskLiveCameraView({
           onMistakeSaved={onMistakeSaved}
           onCheckCompleted={onCheckCompleted}
           onRedoMistake={onRedoMistake}
+          onPracticeMistake={onPracticeMistake}
           userId={userId}
           pendingCropRequest={translateCropReq}
           onClose={() => {

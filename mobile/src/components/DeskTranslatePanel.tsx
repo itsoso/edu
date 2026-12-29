@@ -83,6 +83,7 @@ type Props = {
   onMistakeSaved?: (mistakeId: number) => void
   onCheckCompleted?: (summary: DeskLastCheckSummary) => void
   onRedoMistake?: (mistakeId: number, subject?: string) => void
+  onPracticeMistake?: (mistakeId: number) => void
   userId?: string | number | null
   initialVocabOpen?: boolean
   initialRestoreLatestCheck?: boolean
@@ -191,6 +192,7 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
   onMistakeSaved,
   onCheckCompleted,
   onRedoMistake,
+  onPracticeMistake,
   userId = null,
   initialVocabOpen = false,
   initialRestoreLatestCheck = false,
@@ -1989,6 +1991,16 @@ const DeskTranslatePanel = React.memo(function DeskTranslatePanel({
                             </Text>
                           </Pressable>
                         )}
+                        {onPracticeMistake && (
+                          <Pressable
+                            onPress={() => onPracticeMistake(savedMistakes[idx])}
+                            style={[styles.chip, styles.practiceNowChip]}
+                          >
+                            <Text style={[styles.chipText, { color: '#e9d5ff', fontWeight: '600' }]}>
+                              🏋️ 练同款
+                            </Text>
+                          </Pressable>
+                        )}
                       </>
                     ) : (
                       <Pressable
@@ -2602,5 +2614,9 @@ const styles = StyleSheet.create({
   redoNowChip: {
     borderColor: 'rgba(218,241,206,0.65)',
     backgroundColor: '#1a493c',
+  },
+  practiceNowChip: {
+    borderColor: 'rgba(192,132,252,0.55)',
+    backgroundColor: 'rgba(88,28,135,0.45)',
   },
 })

@@ -1602,4 +1602,111 @@ describe('Desk 画面旋转交互与全屏图旋转', () => {
     )
     act(() => tree.unmount())
   })
+
+  it('Build 65: 移动端收错后「🏋️ 练同款」直达与 MistakesScreen 学科深链 + 关键词秒搜', async () => {
+    const DeskTranslatePanel = require('../src/components/DeskTranslatePanel').default
+    const MistakesScreen = require('../src/screens/MistakesScreen').default
+    const { NavigationContext } = require('@react-navigation/native')
+    const authMod = require('../src/lib/auth')
+    jest.spyOn(authMod, 'useAuth').mockReturnValue({
+      user: { id: 1, username: 'stu', role: 'student' },
+    })
+    jest.spyOn(api, 'listDeskVocab').mockResolvedValue({
+      due_count: 0,
+      active_count: 0,
+      mastered_count: 0,
+      items: [],
+    })
+    jest.spyOn(api, 'checkDeskWork').mockResolvedValue({
+      ok: true,
+      status: 'ok',
+      latency_ms: 480,
+      check: {
+        legible: true,
+        subject: '物理',
+        overall_summary: '第1题有误。',
+        items: [
+          {
+            question_ref: '第 1 题',
+            question_summary: '滑轮效率',
+            detected_answer: 'B',
+            verdict: 'incorrect',
+            feedback: '漏算额外功。',
+            hint: '查总功。',
+            correct_explanation: '选 C。',
+          },
+        ],
+      },
+    })
+    jest.spyOn(api, 'saveDeskCheckMistake').mockResolvedValue({
+      ok: true,
+      mistake_id: 965,
+      has_image: true,
+    })
+
+    const onPracticeMistake = jest.fn()
+    let tree!: renderer.ReactTestRenderer
+    await act(async () => {
+      tree = renderer.create(
+        <DeskTranslatePanel
+          sessionId="sid_b65"
+          cameraConnected
+          paused={false}
+          onOpenErrorBook={jest.fn()}
+          onPracticeMistake={onPracticeMistake}
+        />
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      findPressableWithText(tree.root, '✅ 校验我的作答').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    await act(async () => {
+      findPressableWithText(tree.root, '📌 收进错题本').props.onPress()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    act(() => {
+      findPressableWithText(tree.root, '🏋️ 练同款').props.onPress()
+    })
+    expect(onPracticeMistake).toHaveBeenCalledWith(965)
+    act(() => tree.unmount())
+
+    // MistakesScreen 学科深链 + 关键词秒搜
+    const fakeNav = { navigate: jest.fn(), goBack: jest.fn(), addListener: jest.fn(() => () => {}) }
+    const listMistakesSpy = jest.spyOn(api, 'listMistakesPaged').mockResolvedValue({
+      total: 1,
+      items: [],
+    } as any)
+    await act(async () => {
+      tree = renderer.create(
+        <NavigationContext.Provider value={fakeNav}>
+          <MistakesScreen route={{ params: { status: '0', subject: '物理' } }} />
+        </NavigationContext.Provider>
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listMistakesSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ subject: '物理', mastered: 0 })
+    )
+    const searchInput = tree.root.find(
+      (n) => n.props && n.props.placeholder === '🔍 搜索题干、知识点、错因…'
+    )
+    act(() => {
+      searchInput.props.onChangeText('动滑轮')
+    })
+    await act(async () => {
+      searchInput.props.onSubmitEditing()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(listMistakesSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ subject: '物理', mastered: 0, q: '动滑轮' })
+    )
+    act(() => tree.unmount())
+  })
 })

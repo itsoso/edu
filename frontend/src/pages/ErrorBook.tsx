@@ -44,6 +44,7 @@ export default function ErrorBook() {
   const [searchParams] = useSearchParams()
   const toast = useToast()
   const initStatus = searchParams.get('status')
+  const initSubject = searchParams.get('subject') || ''
   const focusMistakeId = Number.parseInt(searchParams.get('focus') || '', 10) || null
   const [mistakes, setMistakes] = useState<Mistake[]>([])
   const [total, setTotal] = useState(0)
@@ -51,10 +52,14 @@ export default function ErrorBook() {
   const [loading, setLoading] = useState(false)
   const [err, setErr] = useState('')
   const [stats, setStats] = useState<{ by_reason: any[]; by_subject: any[] }>({ by_reason: [], by_subject: [] })
-  const [filterSubject, setFilterSubject] = useState<string>('')
+  const [filterSubject, setFilterSubject] = useState<string>(initSubject)
   const [filterStatus, setFilterStatus] = useState<'' | '0' | '1'>(
     initStatus === '0' || initStatus === '1' ? initStatus : ''
   )
+  const [searchQuery, setSearchQuery] = useState('')
+  const searchQueryRef = useRef('')
+  searchQueryRef.current = searchQuery
+  const searchTimerRef = useRef<number | null>(null)
   const focusCardRefs = useRef<Record<number, HTMLDivElement | null>>({})
   const scrolledFocusRef = useRef<number | null>(null)
   const [showAdd, setShowAdd] = useState(false)
@@ -67,8 +72,9 @@ export default function ErrorBook() {
   const [scanOpen, setScanOpen] = useState(false)
   const reqIdRef = useRef(0)
 
-  async function reload() {
+  async function reload(qOverride?: string) {
     const reqId = ++reqIdRef.current
+    const effectiveQ = (qOverride !== undefined ? qOverride : searchQueryRef.current).trim()
     setLoading(true)
     setErr('')
     try {
@@ -76,6 +82,7 @@ export default function ErrorBook() {
         api.listMistakesPaged({
           subject: filterSubject || undefined,
           mastered: filterStatus === '' ? undefined : (Number(filterStatus) as 0 | 1),
+          q: effectiveQ || undefined,
           limit: PAGE_SIZE,
           offset: 0,
         }),
@@ -97,12 +104,15 @@ export default function ErrorBook() {
   }
 
   async function loadMore() {
+    if (loading || loadingMore || searchTimerRef.current !== null) return
     const reqId = reqIdRef.current
+    const effectiveQ = searchQueryRef.current.trim()
     setLoadingMore(true)
     try {
       const result = await api.listMistakesPaged({
         subject: filterSubject || undefined,
         mastered: filterStatus === '' ? undefined : (Number(filterStatus) as 0 | 1),
+        q: effectiveQ || undefined,
         limit: PAGE_SIZE,
         offset: mistakes.length,
       })
@@ -119,11 +129,24 @@ export default function ErrorBook() {
     if (st === '0' || st === '1') {
       setFilterStatus(st)
     }
+    const subj = searchParams.get('subject')
+    if (subj !== null) {
+      setFilterSubject(subj)
+    }
   }, [searchParams])
 
   useEffect(() => {
     reload()
   }, [filterSubject, filterStatus])
+
+  useEffect(() => {
+    return () => {
+      if (searchTimerRef.current !== null) {
+        window.clearTimeout(searchTimerRef.current)
+        searchTimerRef.current = null
+      }
+    }
+  }, [])
 
   useEffect(() => {
     if (!focusMistakeId || scrolledFocusRef.current === focusMistakeId) return
@@ -384,8 +407,8 @@ export default function ErrorBook() {
         </div>
       )}
 
-      {/* 过滤 */}
-      <div className="flex gap-2 items-center text-sm">
+      {/* 过滤与关键词秒搜 */}
+      <div className="flex flex-wrap gap-2 items-center text-sm">
         <span className="text-slate-500">过滤:</span>
         <select
           className="border border-slate-300 rounded px-2 py-1"
@@ -411,6 +434,51 @@ export default function ErrorBook() {
           <option value="0">未掌握</option>
           <option value="1">已掌握</option>
         </select>
+        <div className="relative flex-1 min-w-[200px] max-w-sm">
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => {
+              const val = e.target.value
+              setSearchQuery(val)
+              searchQueryRef.current = val
+              if (searchTimerRef.current !== null) window.clearTimeout(searchTimerRef.current)
+              searchTimerRef.current = window.setTimeout(() => {
+                searchTimerRef.current = null
+                void reload(val)
+              }, 260)
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                if (searchTimerRef.current !== null) {
+                  window.clearTimeout(searchTimerRef.current)
+                  searchTimerRef.current = null
+                }
+                void reload(searchQueryRef.current)
+              }
+            }}
+            placeholder="🔍 搜索题干、知识点、错因…"
+            className="w-full border border-slate-300 rounded px-2.5 py-1 pr-7 text-sm focus:border-brand-500 focus:outline-none"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              aria-label="清空搜索"
+              onClick={() => {
+                setSearchQuery('')
+                searchQueryRef.current = ''
+                if (searchTimerRef.current !== null) {
+                  window.clearTimeout(searchTimerRef.current)
+                  searchTimerRef.current = null
+                }
+                void reload('')
+              }}
+              className="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-slate-400 hover:text-slate-700"
+            >
+              ✕
+            </button>
+          )}
+        </div>
       </div>
 
       {/* 列表 */}
@@ -491,6 +559,14 @@ export default function ErrorBook() {
                       <span className="text-xs text-green-600">✓ 已掌握</span>
                     ) : null}
                   </div>
+                  {m.image_url && (
+                    <img
+                      src={m.image_url}
+                      alt="错题原图"
+                      loading="lazy"
+                      className="mb-2 max-h-44 rounded border border-slate-200 bg-slate-50 object-contain"
+                    />
+                  )}
                   {m.question_text && (
                     <p className="text-sm mb-1">
                       <MathText text={m.question_text} />

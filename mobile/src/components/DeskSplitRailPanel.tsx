@@ -70,6 +70,7 @@ type Props = {
   onMistakeSaved?: (mistakeId: number) => void
   onCheckCompleted?: (summary: DeskLastCheckSummary) => void
   onRedoMistake?: (mistakeId: number, subject?: string) => void
+  onPracticeMistake?: (mistakeId: number) => void
   userId?: string | number | null
   externalPanelRequest?: MobileTranslateCropRequest | null
 }
@@ -109,6 +110,7 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
   onMistakeSaved,
   onCheckCompleted,
   onRedoMistake,
+  onPracticeMistake,
   userId = null,
   externalPanelRequest = null,
 }: Props) {
@@ -494,6 +496,7 @@ const DeskSplitRailPanel = React.memo(function DeskSplitRailPanel({
             onMistakeSaved={onMistakeSaved}
             onCheckCompleted={onCheckCompleted}
             onRedoMistake={onRedoMistake}
+            onPracticeMistake={onPracticeMistake}
             userId={userId}
             externalPanelRequest={externalPanelRequest}
           />

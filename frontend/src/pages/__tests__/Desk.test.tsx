@@ -3216,4 +3216,161 @@ describe('Desk (下一笔 iPad 副屏)', () => {
       expect.objectContaining({ mastered: 0 })
     )
   })
+
+  it('Build 65: 今日多批次综合准确率、分学科错题快筛胶囊、展开原图+练同款与错题本关键词秒搜', async () => {
+    window.localStorage.clear()
+    const d = new Date()
+    const todayKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    window.localStorage.setItem(
+      'edu.desk.todayChecks.v1:u1',
+      JSON.stringify({
+        date: todayKey,
+        items: [
+          {
+            subject: '物理',
+            accuracyPct: 50,
+            total: 2,
+            correct: 1,
+            incorrect: 1,
+            partial: 0,
+            wrongRefs: ['第 18 题'],
+            ts: Date.now(),
+          },
+          {
+            subject: '英语',
+            accuracyPct: 100,
+            total: 2,
+            correct: 2,
+            incorrect: 0,
+            partial: 0,
+            wrongRefs: [],
+            ts: Date.now() - 60_000,
+          },
+        ],
+      })
+    )
+    vi.spyOn(api, 'getDeskConfig').mockResolvedValue({
+      vision_configured: true,
+      vision_model: 'qwen4-max',
+      solver_configured: true,
+      solver_model: 'qwen4-max',
+      hint_model: 'qwen4-max',
+      solver_protocol: 'openai',
+    })
+    vi.spyOn(api, 'listDeskLogs').mockResolvedValue([])
+    vi.spyOn(api, 'getDeskStats').mockResolvedValue({
+      days: 14,
+      overall: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      A_timer: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+      B_vision: { count: 0, avg_duration_sec: 0, max_duration_sec: 0, avg_hints: 0, misread_total: 0, parked_count: 0, transfer_checked: 0, transfer_pass_rate: null },
+    })
+    vi.spyOn(api, 'getActiveDeskSession').mockResolvedValue({ session: null })
+    vi.spyOn(api, 'getDeskEveningPlan').mockResolvedValue({
+      study_date: todayKey,
+      plan: { study_date: todayKey, target_finish_time: '22:30', items: [] },
+      pacing: null as any,
+    })
+    vi.spyOn(api, 'listDeskVocab').mockResolvedValue({
+      due_count: 0,
+      active_count: 0,
+      mastered_count: 0,
+      items: [],
+    })
+    const physMistake = {
+      id: 951,
+      subject: '物理',
+      exam_name: '期中卷',
+      question_text: '动滑轮机械效率计算',
+      wrong_answer: 'B',
+      correct_answer: 'C',
+      reason: '漏算额外功',
+      knowledge_point: '机械效率',
+      image_url: '/api/mistakes/951/image',
+      mastered: 0,
+      created_at: todayKey,
+    }
+    const engMistake = {
+      id: 952,
+      subject: '英语',
+      exam_name: 'Unit 5',
+      question_text: 'Where is Tom?',
+      wrong_answer: 'has been',
+      correct_answer: 'has gone',
+      reason: '时态混淆',
+      knowledge_point: '现在完成时',
+      mastered: 0,
+      created_at: todayKey,
+    }
+    vi.spyOn(api, 'mistakeStats').mockResolvedValue({
+      by_reason: [],
+      by_subject: [
+        { subject: '物理', n: 2, mastered_n: 0 },
+        { subject: '英语', n: 1, mastered_n: 0 },
+      ],
+    })
+    const listMistakesSpy = vi
+      .spyOn(api, 'listMistakesPaged')
+      .mockImplementation(async (params) => {
+        if (params.subject === '英语') {
+          return { total: 1, items: [engMistake] } as any
+        }
+        return { total: 3, items: [physMistake, engMistake] } as any
+      })
+    const genPracticeSpy = vi.spyOn(api, 'generatePractice').mockResolvedValue({ id: 777 } as any)
+
+    const deskView = render(
+      <MemoryRouter>
+        <Desk />
+      </MemoryRouter>
+    )
+
+    // 1. 今日 2 次核对自动汇总综合准确率 75%（3 对 / 4 题）
+    expect(await screen.findByText('📊 今日 2 次核对 · 最近 物理')).toBeInTheDocument()
+    expect(screen.getByText('综合准确率 75%')).toBeInTheDocument()
+
+    // 2. 分学科快筛胶囊：点「英语 (1)」原地切学科且保持总待攻克数 3
+    expect(await screen.findByRole('button', { name: '物理 (2)' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '英语 (1)' }))
+    await waitFor(() => {
+      expect(listMistakesSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ mastered: 0, subject: '英语', limit: 3 })
+      )
+      expect(screen.getByText('❌ 待攻克错题 (3)')).toBeInTheDocument()
+    })
+
+    // 切回全科 -> 展开带原图错题卡 -> 看到原图缩略图 + 点「🏋️ 练同款」
+    fireEvent.click(screen.getByRole('button', { name: '全科 (3)' }))
+    expect(await screen.findByText('动滑轮机械效率计算')).toBeInTheDocument()
+    fireEvent.click(screen.getByText('动滑轮机械效率计算'))
+    const img = screen.getByAltText('错题原图') as HTMLImageElement
+    expect(img.getAttribute('src')).toBe('/api/mistakes/951/image')
+    fireEvent.click(screen.getByRole('button', { name: '🏋️ 练同款' }))
+    await waitFor(() => {
+      expect(genPracticeSpy).toHaveBeenCalledWith(951, 3)
+    })
+    deskView.unmount()
+
+    // 3. ErrorBook 深链 ?status=0&subject=英语 + 关键词秒搜
+    vi.spyOn(api, 'listPracticeSets').mockResolvedValue([])
+    render(
+      <ToastProvider>
+        <MemoryRouter initialEntries={['/mistakes?status=0&subject=%E8%8B%B1%E8%AF%AD']}>
+          <ErrorBook />
+        </MemoryRouter>
+      </ToastProvider>
+    )
+    await waitFor(() => {
+      expect(listMistakesSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ mastered: 0, subject: '英语' })
+      )
+    })
+    const searchBox = screen.getByPlaceholderText('🔍 搜索题干、知识点、错因…')
+    fireEvent.change(searchBox, { target: { value: 'Tom' } })
+    fireEvent.keyDown(searchBox, { key: 'Enter' })
+    await waitFor(() => {
+      expect(listMistakesSpy).toHaveBeenLastCalledWith(
+        expect.objectContaining({ mastered: 0, subject: '英语', q: 'Tom' })
+      )
+    })
+  })
 })

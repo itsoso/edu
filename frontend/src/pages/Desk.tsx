@@ -47,40 +47,86 @@ import {
 type FocusBox = { x1: number; y1: number; x2: number; y2: number }
 
 const LAST_CHECK_STORAGE_PREFIX = 'edu.desk.lastCheck.v1:'
+const TODAY_CHECKS_STORAGE_PREFIX = 'edu.desk.todayChecks.v1:'
 const LAST_CHECK_MAX_AGE_MS = 12 * 3600 * 1000
 
-function loadLastCheckSummary(userId?: number | string | null): DeskLastCheckSummary | null {
-  if (!userId) return null
+function getLocalDateKey(d: Date = new Date()): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+function isValidCheckSummary(parsed: unknown): parsed is DeskLastCheckSummary {
+  if (!parsed || typeof parsed !== 'object') return false
+  const p = parsed as Partial<DeskLastCheckSummary>
+  const now = Date.now()
+  return (
+    typeof p.ts === 'number' &&
+    now - p.ts >= -60_000 &&
+    now - p.ts <= LAST_CHECK_MAX_AGE_MS &&
+    getLocalDateKey(new Date(p.ts)) === getLocalDateKey(new Date(now)) &&
+    typeof p.subject === 'string' &&
+    typeof p.correct === 'number' &&
+    typeof p.incorrect === 'number' &&
+    typeof p.partial === 'number' &&
+    typeof p.total === 'number' &&
+    Array.isArray(p.wrongRefs)
+  )
+}
+
+function loadTodayCheckSummaries(userId?: number | string | null): DeskLastCheckSummary[] {
+  if (!userId) return []
+  const today = getLocalDateKey()
   try {
-    const raw = window.localStorage.getItem(`${LAST_CHECK_STORAGE_PREFIX}u${userId}`)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as Partial<DeskLastCheckSummary>
-    if (
-      !parsed ||
-      typeof parsed.ts !== 'number' ||
-      Date.now() - parsed.ts > LAST_CHECK_MAX_AGE_MS ||
-      typeof parsed.subject !== 'string' ||
-      typeof parsed.correct !== 'number' ||
-      typeof parsed.incorrect !== 'number' ||
-      typeof parsed.partial !== 'number' ||
-      typeof parsed.total !== 'number' ||
-      !Array.isArray(parsed.wrongRefs)
-    ) {
-      return null
+    const rawList = window.localStorage.getItem(`${TODAY_CHECKS_STORAGE_PREFIX}u${userId}`)
+    if (rawList) {
+      const parsed = JSON.parse(rawList)
+      if (parsed && parsed.date === today && Array.isArray(parsed.items)) {
+        const valid = parsed.items.filter(isValidCheckSummary).slice(0, 10)
+        if (valid.length > 0) return valid
+      }
     }
-    return parsed as DeskLastCheckSummary
+    const rawLegacy = window.localStorage.getItem(`${LAST_CHECK_STORAGE_PREFIX}u${userId}`)
+    if (rawLegacy) {
+      const parsed = JSON.parse(rawLegacy)
+      if (isValidCheckSummary(parsed)) return [parsed]
+    }
+    return []
   } catch {
-    return null
+    return []
   }
 }
 
-function saveLastCheckSummary(userId: number | string | null | undefined, summary: DeskLastCheckSummary) {
+function saveTodayCheckSummaries(
+  userId: number | string | null | undefined,
+  items: DeskLastCheckSummary[]
+) {
   if (!userId) return
   try {
-    window.localStorage.setItem(`${LAST_CHECK_STORAGE_PREFIX}u${userId}`, JSON.stringify(summary))
+    const trimmed = items.slice(0, 10)
+    window.localStorage.setItem(
+      `${TODAY_CHECKS_STORAGE_PREFIX}u${userId}`,
+      JSON.stringify({ date: getLocalDateKey(), items: trimmed })
+    )
+    if (trimmed[0]) {
+      window.localStorage.setItem(`${LAST_CHECK_STORAGE_PREFIX}u${userId}`, JSON.stringify(trimmed[0]))
+    }
   } catch {
     /* ignore storage errors */
   }
+}
+
+function parseUnmasteredBySubject(
+  st?: { by_subject?: Array<{ subject?: string; n?: number; mastered_n?: number }> } | null
+): Array<{ subject: string; open: number }> {
+  if (!st || !Array.isArray(st.by_subject)) return []
+  return st.by_subject
+    .map((row) => {
+      const subj = String(row?.subject || '').trim()
+      const total = Number(row?.n || 0)
+      const mastered = Number(row?.mastered_n || 0)
+      return { subject: subj, open: Math.max(0, total - mastered) }
+    })
+    .filter((r) => Boolean(r.subject) && r.open > 0)
+    .sort((a, b) => b.open - a.open)
 }
 type WebCleanCropPreset = 'compact' | 'standard' | 'tall'
 
@@ -187,10 +233,17 @@ export default function Desk() {
   const [showAdvancedStart, setShowAdvancedStart] = useState(false)
   const [openMistakeTotal, setOpenMistakeTotal] = useState(0)
   const [recentMistakes, setRecentMistakes] = useState<Mistake[]>([])
+  const [unmasteredBySubject, setUnmasteredBySubject] = useState<Array<{ subject: string; open: number }>>([])
+  const [focusMistakeSubject, setFocusMistakeSubject] = useState<string>('')
   const [dueVocabCount, setDueVocabCount] = useState(0)
   const [expandedFocusMistakeId, setExpandedFocusMistakeId] = useState<number | null>(null)
   const [focusMistakeBusyId, setFocusMistakeBusyId] = useState<number | null>(null)
-  const [lastCheckSummary, setLastCheckSummary] = useState<DeskLastCheckSummary | null>(null)
+  const [practiceBusyId, setPracticeBusyId] = useState<number | null>(null)
+  const practiceBusyRef = useRef(false)
+  const [todayCheckSummaries, setTodayCheckSummaries] = useState<DeskLastCheckSummary[]>([])
+  const focusRefreshGenRef = useRef(0)
+  const focusSubjectRef = useRef('')
+  focusSubjectRef.current = focusMistakeSubject
   const [copiedHwCmd, setCopiedHwCmd] = useState(false)
   const [sheetModalOpen, setSheetModalOpen] = useState(false)
   const [sheetBusy, setSheetBusy] = useState(false)
@@ -244,17 +297,35 @@ export default function Desk() {
 
   const isStudent = user?.role === 'student'
 
-  const refreshFocusData = useCallback(async () => {
+  const refreshFocusData = useCallback(async (subjOverride?: string) => {
+    const targetSubj = subjOverride !== undefined ? subjOverride : focusSubjectRef.current
+    const reqGen = ++focusRefreshGenRef.current
     try {
-      const [mkRes, vcRes] = await Promise.all([
+      const [mkRes, mkStats, vcRes] = await Promise.all([
         api.listMistakesPaged
-          ? api.listMistakesPaged({ mastered: 0, limit: 3 }).catch(() => null)
+          ? api
+              .listMistakesPaged({
+                mastered: 0,
+                subject: targetSubj || undefined,
+                limit: 3,
+              })
+              .catch(() => null)
           : Promise.resolve(null),
+        api.mistakeStats ? api.mistakeStats().catch(() => null) : Promise.resolve(null),
         api.listDeskVocab ? api.listDeskVocab('due', 1).catch(() => null) : Promise.resolve(null),
       ])
+      if (reqGen !== focusRefreshGenRef.current) return
+      const subjList = parseUnmasteredBySubject(mkStats)
+      if (mkStats) {
+        setUnmasteredBySubject(subjList)
+      }
       if (mkRes && Array.isArray(mkRes.items)) {
-        setOpenMistakeTotal(typeof mkRes.total === 'number' ? mkRes.total : mkRes.items.length)
         setRecentMistakes(mkRes.items.slice(0, 3))
+        if (!targetSubj) {
+          setOpenMistakeTotal(typeof mkRes.total === 'number' ? mkRes.total : mkRes.items.length)
+        } else if (mkStats) {
+          setOpenMistakeTotal(subjList.reduce((acc, r) => acc + r.open, 0))
+        }
       }
       if (vcRes) {
         setDueVocabCount(Number(vcRes.due_count ?? vcRes.active_count ?? 0))
@@ -265,16 +336,39 @@ export default function Desk() {
   }, [])
 
   useEffect(() => {
-    setLastCheckSummary(loadLastCheckSummary(user?.id))
+    setTodayCheckSummaries(loadTodayCheckSummaries(user?.id))
   }, [user?.id])
 
   const handleCheckCompleted = useCallback(
     (summary: DeskLastCheckSummary) => {
-      setLastCheckSummary(summary)
-      saveLastCheckSummary(user?.id, summary)
+      const todayKey = getLocalDateKey()
+      setTodayCheckSummaries((prev) => {
+        const sameDayPrev = prev.filter((s) => getLocalDateKey(new Date(s.ts)) === todayKey)
+        const next = [summary, ...sameDayPrev].slice(0, 10)
+        saveTodayCheckSummaries(user?.id, next)
+        return next
+      })
     },
     [user?.id]
   )
+
+  const handlePracticeMistakeDirect = async (mistakeId: number) => {
+    if (practiceBusyRef.current) return
+    practiceBusyRef.current = true
+    setPracticeBusyId(mistakeId)
+    setError(null)
+    try {
+      const created = await api.generatePractice(mistakeId, 3)
+      setStatusNotice('🏋️ 已生成 3 道同款变式题，正在前往巩固训练…')
+      window.setTimeout(() => setStatusNotice(null), 2600)
+      navigate(created?.id ? `/practice?set=${created.id}` : '/practice')
+    } catch (e: any) {
+      setError(e?.message || '生成同款变式题失败，请稍后重试')
+    } finally {
+      practiceBusyRef.current = false
+      setPracticeBusyId(null)
+    }
+  }
 
   const handleMarkFocusMistakeMastered = async (m: Mistake) => {
     if (focusMistakeBusyId !== null || startingProblemRef.current) return
@@ -355,7 +449,7 @@ export default function Desk() {
     let active = true
     void (async () => {
       try {
-        const [cfg, activeRes, recent, st, yr, ep, tc, mkRes, vcRes] = await Promise.all([
+        const [cfg, activeRes, recent, st, yr, ep, tc, mkRes, mkStats, vcRes] = await Promise.all([
           api.getDeskConfig(),
           api.getActiveDeskSession().catch(() => ({ session: null })),
           api.listDeskLogs(14),
@@ -366,6 +460,7 @@ export default function Desk() {
           api.listMistakesPaged
             ? api.listMistakesPaged({ mastered: 0, limit: 3 }).catch(() => null)
             : Promise.resolve(null),
+          api.mistakeStats ? api.mistakeStats().catch(() => null) : Promise.resolve(null),
           api.listDeskVocab ? api.listDeskVocab('due', 1).catch(() => null) : Promise.resolve(null),
         ])
         if (!active) return
@@ -383,6 +478,9 @@ export default function Desk() {
           setEveningPacing(ep.pacing || null)
         }
         if (Array.isArray(tc)) setTrustedCameras(tc)
+        if (mkStats) {
+          setUnmasteredBySubject(parseUnmasteredBySubject(mkStats))
+        }
         if (mkRes && Array.isArray(mkRes.items)) {
           setOpenMistakeTotal(Number(mkRes.total ?? mkRes.items.length))
           setRecentMistakes(mkRes.items.slice(0, 3))
@@ -1796,6 +1894,7 @@ export default function Desk() {
             onMistakeSaved={() => void refreshFocusData()}
             onCheckCompleted={handleCheckCompleted}
             onRedoMistake={(mid, subj) => void handleRedoMistakeDirect(mid, subj)}
+            onPracticeMistake={(mid) => void handlePracticeMistakeDirect(mid)}
             onRequestHdPreview={
               session && !session.ended && session.camera_connected
                 ? () => handleRemoteCameraCapture('capture_preview')
@@ -1864,37 +1963,56 @@ export default function Desk() {
                 </div>
               </div>
 
-              {lastCheckSummary && (
+              {todayCheckSummaries.length > 0 && (() => {
+                const latest = todayCheckSummaries[0]
+                const sumCorrect = todayCheckSummaries.reduce((a, s) => a + s.correct, 0)
+                const sumIncorrect = todayCheckSummaries.reduce((a, s) => a + s.incorrect, 0)
+                const sumPartial = todayCheckSummaries.reduce((a, s) => a + s.partial, 0)
+                const sumGraded = sumCorrect + sumIncorrect + sumPartial
+                const displayAcc =
+                  todayCheckSummaries.length > 1
+                    ? sumGraded > 0
+                      ? Math.round((sumCorrect / sumGraded) * 100)
+                      : latest.accuracyPct
+                    : latest.accuracyPct
+                const latestWrongCnt = latest.incorrect + latest.partial
+                return (
                 <div
                   className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-3.5 py-2.5 text-xs ${
-                    lastCheckSummary.incorrect + lastCheckSummary.partial > 0
+                    latestWrongCnt > 0
                       ? 'border-rose-400/35 bg-rose-950/25 text-rose-100'
                       : 'border-emerald-400/35 bg-emerald-950/30 text-emerald-100'
                   }`}
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-semibold">
-                      📊 最近核对 · {lastCheckSummary.subject}
+                      {todayCheckSummaries.length > 1
+                        ? `📊 今日 ${todayCheckSummaries.length} 次核对 · 最近 ${latest.subject}`
+                        : `📊 最近核对 · ${latest.subject}`}
                     </span>
-                    {lastCheckSummary.accuracyPct !== null && (
+                    {displayAcc !== null && (
                       <span
                         className={`rounded-md px-2 py-0.5 font-bold ${
-                          lastCheckSummary.accuracyPct === 100
+                          displayAcc === 100
                             ? 'bg-emerald-900/70 text-emerald-200'
-                            : lastCheckSummary.accuracyPct >= 70
+                            : displayAcc >= 70
                               ? 'bg-amber-900/70 text-amber-200'
                               : 'bg-rose-900/70 text-rose-200'
                         }`}
                       >
-                        准确率 {lastCheckSummary.accuracyPct}%
+                        {todayCheckSummaries.length > 1 ? `综合准确率 ${displayAcc}%` : `准确率 ${displayAcc}%`}
                       </span>
                     )}
                     <span className="text-[11px] text-[#bcd8cc]">
-                      ✅ {lastCheckSummary.correct} 对
-                      {lastCheckSummary.incorrect > 0 ? ` · ❌ ${lastCheckSummary.incorrect} 错` : ''}
-                      {lastCheckSummary.partial > 0 ? ` · ⚠️ ${lastCheckSummary.partial} 偏` : ''}
-                      {lastCheckSummary.wrongRefs.length > 0
-                        ? `（待改：${lastCheckSummary.wrongRefs.join('、')}）`
+                      ✅ {todayCheckSummaries.length > 1 ? sumCorrect : latest.correct} 对
+                      {(todayCheckSummaries.length > 1 ? sumIncorrect : latest.incorrect) > 0
+                        ? ` · ❌ ${todayCheckSummaries.length > 1 ? sumIncorrect : latest.incorrect} 错`
+                        : ''}
+                      {(todayCheckSummaries.length > 1 ? sumPartial : latest.partial) > 0
+                        ? ` · ⚠️ ${todayCheckSummaries.length > 1 ? sumPartial : latest.partial} 偏`
+                        : ''}
+                      {latest.wrongRefs.length > 0
+                        ? `（待改：${latest.wrongRefs.join('、')}）`
                         : ''}
                     </span>
                   </div>
@@ -1907,30 +2025,73 @@ export default function Desk() {
                     }}
                     className="rounded-lg border border-white/20 bg-white/10 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-white/20"
                   >
-                    {lastCheckSummary.incorrect + lastCheckSummary.partial > 0
-                      ? '🔥 直达本次错题 →'
-                      : '查看本次报告 →'}
+                    {latestWrongCnt > 0 ? '🔥 直达本次错题 →' : '查看本次报告 →'}
                   </button>
                 </div>
-              )}
+                )
+              })()}
 
-              {recentMistakes.length > 0 && (
-                <div className="space-y-1.5 border-t border-white/10 pt-3">
-                  <div className="flex items-center justify-between text-[11px] text-[#9ec4b5]">
-                    <span>🔥 最近待攻克错题（轻点就地看错因 · 一键重做或标已掌握）</span>
+              {(recentMistakes.length > 0 || focusMistakeSubject) && (
+                <div className="space-y-2 border-t border-white/10 pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#9ec4b5]">
+                    <span>🔥 最近待攻克错题（轻点就地看错因 · 重做 / 练同款 / 标掌握）</span>
                     <button
                       type="button"
-                      onClick={() => navigate('/mistakes?status=0')}
+                      onClick={() =>
+                        navigate(
+                          focusMistakeSubject
+                            ? `/mistakes?status=0&subject=${encodeURIComponent(focusMistakeSubject)}`
+                            : '/mistakes?status=0'
+                        )
+                      }
                       className="text-emerald-300 hover:underline"
                     >
                       查看全部 →
                     </button>
                   </div>
+                  {unmasteredBySubject.length >= 2 && (
+                    <div className="flex flex-wrap items-center gap-1.5" aria-label="按学科速筛待攻克错题">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFocusMistakeSubject('')
+                          setExpandedFocusMistakeId(null)
+                          void refreshFocusData('')
+                        }}
+                        className={`rounded-lg border px-2 py-0.5 text-[11px] font-medium transition ${
+                          focusMistakeSubject === ''
+                            ? 'border-emerald-300/70 bg-emerald-950/70 text-emerald-100'
+                            : 'border-white/10 bg-black/20 text-[#9ec4b5] hover:text-white'
+                        }`}
+                      >
+                        全科 ({openMistakeTotal})
+                      </button>
+                      {unmasteredBySubject.map((item) => (
+                        <button
+                          key={item.subject}
+                          type="button"
+                          onClick={() => {
+                            setFocusMistakeSubject(item.subject)
+                            setExpandedFocusMistakeId(null)
+                            void refreshFocusData(item.subject)
+                          }}
+                          className={`rounded-lg border px-2 py-0.5 text-[11px] font-medium transition ${
+                            focusMistakeSubject === item.subject
+                              ? 'border-rose-300/70 bg-rose-950/70 text-rose-100'
+                              : 'border-white/10 bg-black/20 text-[#9ec4b5] hover:text-white'
+                          }`}
+                        >
+                          {item.subject} ({item.open})
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <div className="grid gap-2 sm:grid-cols-3">
                     {recentMistakes.map((m) => {
                       const isOpen = expandedFocusMistakeId === m.id
                       const isBusy = focusMistakeBusyId !== null || startingProblem
                       const isThisBusy = focusMistakeBusyId === m.id
+                      const isPracticeBusy = practiceBusyId === m.id
                       return (
                         <div
                           key={m.id}
@@ -1964,6 +2125,14 @@ export default function Desk() {
                           </button>
                           {isOpen && (
                             <div className="space-y-2 border-t border-white/10 pt-2 text-[11px]">
+                              {m.image_url && (
+                                <img
+                                  src={m.image_url}
+                                  alt="错题原图"
+                                  loading="lazy"
+                                  className="max-h-36 w-full rounded-xl border border-white/10 bg-black/30 object-contain"
+                                />
+                              )}
                               {m.reason && (
                                 <div className="text-[#d6e9df]">
                                   <span className="text-rose-300">错因：</span>
@@ -1984,6 +2153,14 @@ export default function Desk() {
                                   className="rounded-lg bg-[#daf1ce] px-2.5 py-1 text-[11px] font-semibold text-[#11392e] hover:bg-[#c8e8b8] disabled:opacity-50"
                                 >
                                   {isThisBusy ? '载入中…' : '🔁 上灯杆重做'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={practiceBusyId !== null}
+                                  onClick={() => void handlePracticeMistakeDirect(m.id)}
+                                  className="rounded-lg border border-purple-400/50 bg-purple-950/50 px-2 py-1 text-[11px] font-medium text-purple-200 hover:bg-purple-900/65 disabled:opacity-50"
+                                >
+                                  {isPracticeBusy ? '出题中…' : '🏋️ 练同款'}
                                 </button>
                                 <button
                                   type="button"
@@ -2026,6 +2203,7 @@ export default function Desk() {
                 onMistakeSaved={() => void refreshFocusData()}
                 onCheckCompleted={handleCheckCompleted}
                 onRedoMistake={(mid, subj) => void handleRedoMistakeDirect(mid, subj)}
+                onPracticeMistake={(mid) => void handlePracticeMistakeDirect(mid)}
                 onToggleLiveView={(enabled) =>
                   void handleUpdateCameraSettings({ live_view: enabled }, false)
                 }
@@ -2632,6 +2810,7 @@ export default function Desk() {
                   onMistakeSaved={() => void refreshFocusData()}
                   onCheckCompleted={handleCheckCompleted}
                   onRedoMistake={(mid, subj) => void handleRedoMistakeDirect(mid, subj)}
+                  onPracticeMistake={(mid) => void handlePracticeMistakeDirect(mid)}
                   onToggleLiveView={(enabled) =>
                     void handleUpdateCameraSettings({ live_view: enabled }, false)
                   }

@@ -443,6 +443,7 @@ export type Mistake = {
   wrong_answer: string | null
   correct_answer: string | null
   solution_steps: string | null
+  image_url?: string | null
   reason: string
   knowledge_point: string | null
   mastered: number
@@ -589,12 +590,14 @@ export const api = {
   listMistakesPaged: async (params: {
     subject?: string
     mastered?: 0 | 1
+    q?: string
     limit?: number
     offset?: number
   }) => {
     const qs = new URLSearchParams()
     if (params.subject) qs.set('subject', params.subject)
     if (params.mastered !== undefined) qs.set('mastered', String(params.mastered))
+    if (params.q && params.q.trim()) qs.set('q', params.q.trim())
     qs.set('limit', String(params.limit ?? 50))
     qs.set('offset', String(params.offset ?? 0))
     return requestPaged<Mistake>(`/mistakes?${qs}`)

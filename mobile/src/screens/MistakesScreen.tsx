@@ -57,6 +57,7 @@ export default function MistakesScreen({ route }: any = {}) {
   const isStudent = user?.role === 'student'
   const { hPadding, isTablet } = useResponsive()
   const paramStatus = route?.params?.status
+  const paramSubject = typeof route?.params?.subject === 'string' ? route.params.subject : ''
   const paramFocusId =
     typeof route?.params?.focusMistakeId === 'number' && route.params.focusMistakeId > 0
       ? route.params.focusMistakeId
@@ -68,10 +69,14 @@ export default function MistakesScreen({ route }: any = {}) {
   const [loadingMore, setLoadingMore] = useState(false)
   const [err, setErr] = useState('')
 
-  const [filterSubject, setFilterSubject] = useState<string>('')
+  const [filterSubject, setFilterSubject] = useState<string>(paramSubject)
   const [filterStatus, setFilterStatus] = useState<'' | '0' | '1'>(
     paramStatus === '0' || paramStatus === '1' ? paramStatus : ''
   )
+  const [searchQuery, setSearchQuery] = useState('')
+  const searchQueryRef = useRef('')
+  searchQueryRef.current = searchQuery
+  const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const [showAdd, setShowAdd] = useState(false)
   const [form, setForm] = useState<Form>({ ...EMPTY_FORM })
@@ -99,19 +104,21 @@ export default function MistakesScreen({ route }: any = {}) {
     }
   }, [])
 
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (qOverride?: string) => {
     const reqId = ++reqIdRef.current
+    const effectiveQ = (qOverride !== undefined ? qOverride : searchQueryRef.current).trim()
     setLoading(true)
     setErr('')
     setOfflineHint(false)
     try {
-      const cacheKey = `mistakes:list:s=${filterSubject || ''}&m=${filterStatus}`
+      const cacheKey = `mistakes:list:s=${filterSubject || ''}&m=${filterStatus}&q=${effectiveQ}`
       const { data: pageResult, fromCache } = await cachedFetch(
         cacheKey,
         () =>
           api.listMistakesPaged({
             subject: filterSubject || undefined,
             mastered: filterStatus === '' ? undefined : (Number(filterStatus) as 0 | 1),
+            q: effectiveQ || undefined,
             limit: PAGE_SIZE,
             offset: 0,
           })
@@ -132,23 +139,37 @@ export default function MistakesScreen({ route }: any = {}) {
     if (paramStatus === '0' || paramStatus === '1') {
       setFilterStatus(paramStatus)
     }
+    if (typeof route?.params?.subject === 'string') {
+      setFilterSubject(route.params.subject)
+    }
     if (paramFocusId) {
       setSelectedId(paramFocusId)
     }
-  }, [paramStatus, paramFocusId])
+  }, [paramStatus, paramSubject, paramFocusId, route?.params?.subject])
 
   useEffect(() => {
-    reload()
+    void reload()
   }, [reload])
 
+  useEffect(() => {
+    return () => {
+      if (searchTimerRef.current) {
+        clearTimeout(searchTimerRef.current)
+        searchTimerRef.current = null
+      }
+    }
+  }, [])
+
   async function loadMore() {
-    if (loadingMore || mistakes.length >= total) return
+    if (loading || loadingMore || searchTimerRef.current !== null || mistakes.length >= total) return
     const reqId = reqIdRef.current
+    const effectiveQ = searchQueryRef.current.trim()
     setLoadingMore(true)
     try {
       const result = await api.listMistakesPaged({
         subject: filterSubject || undefined,
         mastered: filterStatus === '' ? undefined : (Number(filterStatus) as 0 | 1),
+        q: effectiveQ || undefined,
         limit: PAGE_SIZE,
         offset: mistakes.length,
       })
@@ -381,6 +402,47 @@ export default function MistakesScreen({ route }: any = {}) {
 
   const filters = (
       <View style={styles.filterWrap}>
+        <View style={styles.searchRow}>
+          <TextInput
+            value={searchQuery}
+            onChangeText={(txt) => {
+              setSearchQuery(txt)
+              searchQueryRef.current = txt
+              if (searchTimerRef.current) clearTimeout(searchTimerRef.current)
+              searchTimerRef.current = setTimeout(() => {
+                searchTimerRef.current = null
+                void reload(txt)
+              }, 260)
+            }}
+            onSubmitEditing={() => {
+              if (searchTimerRef.current) {
+                clearTimeout(searchTimerRef.current)
+                searchTimerRef.current = null
+              }
+              void reload(searchQueryRef.current)
+            }}
+            returnKeyType="search"
+            placeholder="🔍 搜索题干、知识点、错因…"
+            placeholderTextColor={colors.slate400}
+            style={styles.searchInput}
+          />
+          {searchQuery ? (
+            <Pressable
+              onPress={() => {
+                setSearchQuery('')
+                searchQueryRef.current = ''
+                if (searchTimerRef.current) {
+                  clearTimeout(searchTimerRef.current)
+                  searchTimerRef.current = null
+                }
+                void reload('')
+              }}
+              style={styles.searchClearBtn}
+            >
+              <Text style={styles.searchClearText}>✕</Text>
+            </Pressable>
+          ) : null}
+        </View>
         <Text style={styles.filterLabel}>科目:</Text>
         <View style={styles.pillsRow}>
           <FilterPill
@@ -449,7 +511,7 @@ export default function MistakesScreen({ route }: any = {}) {
           onEndReached={loadMore}
           onEndReachedThreshold={0.3}
           refreshing={loading}
-          onRefresh={reload}
+          onRefresh={() => void reload()}
           ListHeaderComponent={
             <>
               {filters}
@@ -1154,4 +1216,29 @@ const styles = StyleSheet.create({
   detailImageTitle: { fontSize: 12, fontWeight: '600', color: colors.slate700 },
   detailImageZoom: { fontSize: 11, fontWeight: '600', color: colors.brand },
   detailImage: { width: '100%', height: 190, backgroundColor: '#0f172a' },
+  searchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 10,
+    backgroundColor: '#fff',
+    paddingHorizontal: 10,
+    marginBottom: 8,
+  },
+  searchInput: {
+    flex: 1,
+    height: 36,
+    fontSize: 13,
+    color: colors.slate900,
+    paddingVertical: 0,
+  },
+  searchClearBtn: {
+    paddingHorizontal: 6,
+    paddingVertical: 4,
+  },
+  searchClearText: {
+    fontSize: 13,
+    color: colors.slate500,
+  },
 })

@@ -235,3 +235,36 @@ def test_build64_physics_mistake_redo_maps_to_science_persona(v31_client):
     )
     assert r_redo.status_code == 200
     assert r_redo.get_json()["problem"]["subject"] == "科学"
+
+
+def test_build65_mistakes_keyword_search_and_like_escape(v31_client):
+    stu = v31_client
+    with db_mod.db() as conn:
+        uid = int(conn.execute("SELECT id FROM users WHERE username='v31_stu'").fetchone()["id"])
+        conn.executemany(
+            """INSERT INTO mistakes
+               (owner_user_id, subject, exam_name, question_text, wrong_answer, correct_answer, reason, knowledge_point, mastered)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+            [
+                (uid, "物理", "期中卷", "动滑轮机械效率计算", "66.7%", "75%", "漏额外功", "机械效率"),
+                (uid, "英语", "Unit 5", "Where is Tom? He ___ to the library.", "has been", "has gone", "时态混淆", "现在完成时"),
+            ],
+        )
+
+    r1 = stu.get("/api/mistakes?mastered=0&q=机械效率")
+    assert r1.status_code == 200
+    items1 = r1.get_json()
+    assert len(items1) == 1
+    assert items1[0]["subject"] == "物理"
+    assert r1.headers.get("X-Total-Count") == "1"
+
+    # LIKE wildcard % must be escaped so searching "75%" matches only literal "75%"
+    r2 = stu.get("/api/mistakes?mastered=0&q=75%25")
+    assert r2.status_code == 200
+    assert len(r2.get_json()) == 1
+    assert r2.get_json()[0]["subject"] == "物理"
+
+    r3 = stu.get("/api/mistakes?mastered=0&subject=英语&q=library")
+    assert r3.status_code == 200
+    assert len(r3.get_json()) == 1
+    assert r3.get_json()[0]["knowledge_point"] == "现在完成时"

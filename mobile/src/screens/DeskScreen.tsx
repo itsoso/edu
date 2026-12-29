@@ -213,10 +213,17 @@ export default function DeskScreen({ navigation, route }: any) {
   const [standaloneRestoreLatestCheck, setStandaloneRestoreLatestCheck] = useState(false)
   const [openMistakeTotal, setOpenMistakeTotal] = useState(0)
   const [recentMistakes, setRecentMistakes] = useState<Mistake[]>([])
+  const [unmasteredBySubject, setUnmasteredBySubject] = useState<Array<{ subject: string; open: number }>>([])
+  const [focusMistakeSubject, setFocusMistakeSubject] = useState<string>('')
   const [dueVocabCount, setDueVocabCount] = useState(0)
   const [expandedFocusMistakeId, setExpandedFocusMistakeId] = useState<number | null>(null)
   const [focusMistakeBusyId, setFocusMistakeBusyId] = useState<number | null>(null)
-  const [lastCheckSummary, setLastCheckSummary] = useState<DeskLastCheckSummary | null>(null)
+  const [practiceBusyId, setPracticeBusyId] = useState<number | null>(null)
+  const practiceBusyRef = useRef(false)
+  const [todayCheckSummaries, setTodayCheckSummaries] = useState<DeskLastCheckSummary[]>([])
+  const focusRefreshGenRef = useRef(0)
+  const focusSubjectRef = useRef('')
+  focusSubjectRef.current = focusMistakeSubject
   const [railTab, setRailTab] = useState<'clean' | 'draft' | 'preview' | 'extract'>('clean')
   const [railFocusBox, setRailFocusBox] = useState<FocusBox | null>(null)
   const [subQuestionFocus, setSubQuestionFocus] = useState<SubQuestionTag>('')
@@ -351,17 +358,48 @@ export default function DeskScreen({ navigation, route }: any) {
     }
   }, [])
 
-  const refreshFocusData = useCallback(async () => {
+  const parseMobileSubjectStats = (
+    st?: { by_subject?: Array<{ subject?: string; n?: number; mastered_n?: number }> } | null
+  ) => {
+    if (!st || !Array.isArray(st.by_subject)) return []
+    return st.by_subject
+      .map((row) => ({
+        subject: String(row?.subject || '').trim(),
+        open: Math.max(0, Number(row?.n || 0) - Number(row?.mastered_n || 0)),
+      }))
+      .filter((r) => Boolean(r.subject) && r.open > 0)
+      .sort((a, b) => b.open - a.open)
+  }
+
+  const refreshFocusData = useCallback(async (subjOverride?: string) => {
+    const targetSubj = subjOverride !== undefined ? subjOverride : focusSubjectRef.current
+    const reqGen = ++focusRefreshGenRef.current
     try {
-      const [mkRes, vcRes] = await Promise.all([
+      const [mkRes, mkStats, vcRes] = await Promise.all([
         api.listMistakesPaged
-          ? api.listMistakesPaged({ mastered: 0, limit: 3 }).catch(() => null)
+          ? api
+              .listMistakesPaged({
+                mastered: 0,
+                subject: targetSubj || undefined,
+                limit: 3,
+              })
+              .catch(() => null)
           : Promise.resolve(null),
+        api.mistakeStats ? api.mistakeStats().catch(() => null) : Promise.resolve(null),
         api.listDeskVocab ? api.listDeskVocab('due', 1).catch(() => null) : Promise.resolve(null),
       ])
+      if (reqGen !== focusRefreshGenRef.current) return
+      const subjList = parseMobileSubjectStats(mkStats)
+      if (mkStats) {
+        setUnmasteredBySubject(subjList)
+      }
       if (mkRes && Array.isArray(mkRes.items)) {
-        setOpenMistakeTotal(Number(mkRes.total ?? mkRes.items.length))
         setRecentMistakes(mkRes.items.slice(0, 3))
+        if (!targetSubj) {
+          setOpenMistakeTotal(Number(mkRes.total ?? mkRes.items.length))
+        } else if (mkStats) {
+          setOpenMistakeTotal(subjList.reduce((acc, r) => acc + r.open, 0))
+        }
       }
       if (vcRes) {
         setDueVocabCount(Number(vcRes.due_count ?? vcRes.active_count ?? 0))
@@ -373,30 +411,62 @@ export default function DeskScreen({ navigation, route }: any) {
 
   useEffect(() => {
     if (!user?.id) {
-      setLastCheckSummary(null)
+      setTodayCheckSummaries([])
       return
     }
     let cancelled = false
-    const key = `edu.desk.lastCheck.v1:u${user.id}`
-    void AsyncStorage.getItem(key)
-      .then((raw) => {
-        if (cancelled || !raw) return
-        const parsed = JSON.parse(raw) as Partial<DeskLastCheckSummary>
-        if (
-          parsed &&
-          typeof parsed.ts === 'number' &&
-          Date.now() - parsed.ts <= 12 * 3600 * 1000 &&
-          typeof parsed.subject === 'string' &&
-          typeof parsed.correct === 'number' &&
-          typeof parsed.incorrect === 'number' &&
-          typeof parsed.partial === 'number' &&
-          typeof parsed.total === 'number' &&
-          Array.isArray(parsed.wrongRefs)
-        ) {
-          setLastCheckSummary(parsed as DeskLastCheckSummary)
+    const formatDateKey = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    const todayKey = formatDateKey(new Date())
+    const isValidSummary = (parsed: unknown): parsed is DeskLastCheckSummary => {
+      if (!parsed || typeof parsed !== 'object') return false
+      const p = parsed as Partial<DeskLastCheckSummary>
+      const now = Date.now()
+      return (
+        typeof p.ts === 'number' &&
+        now - p.ts >= -60_000 &&
+        now - p.ts <= 12 * 3600 * 1000 &&
+        formatDateKey(new Date(p.ts)) === todayKey &&
+        typeof p.subject === 'string' &&
+        typeof p.correct === 'number' &&
+        typeof p.incorrect === 'number' &&
+        typeof p.partial === 'number' &&
+        typeof p.total === 'number' &&
+        Array.isArray(p.wrongRefs)
+      )
+    }
+    void Promise.all([
+      AsyncStorage.getItem(`edu.desk.todayChecks.v1:u${user.id}`).catch(() => null),
+      AsyncStorage.getItem(`edu.desk.lastCheck.v1:u${user.id}`).catch(() => null),
+    ]).then(([rawList, rawLegacy]) => {
+      if (cancelled) return
+      if (rawList) {
+        try {
+          const parsed = JSON.parse(rawList)
+          if (parsed && parsed.date === todayKey && Array.isArray(parsed.items)) {
+            const valid = parsed.items.filter(isValidSummary).slice(0, 10)
+            if (valid.length > 0) {
+              setTodayCheckSummaries(valid)
+              return
+            }
+          }
+        } catch {
+          /* ignore */
         }
-      })
-      .catch(() => {})
+      }
+      if (rawLegacy) {
+        try {
+          const parsed = JSON.parse(rawLegacy)
+          if (isValidSummary(parsed)) {
+            setTodayCheckSummaries([parsed])
+            return
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      setTodayCheckSummaries([])
+    })
     return () => {
       cancelled = true
     }
@@ -412,14 +482,46 @@ export default function DeskScreen({ navigation, route }: any) {
 
   const handleCheckCompleted = useCallback(
     (summary: DeskLastCheckSummary) => {
-      setLastCheckSummary(summary)
-      if (user?.id) {
-        void AsyncStorage.setItem(`edu.desk.lastCheck.v1:u${user.id}`, JSON.stringify(summary)).catch(
-          () => {}
-        )
-      }
+      const formatDateKey = (d: Date) =>
+        `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+      const todayKey = formatDateKey(new Date())
+      setTodayCheckSummaries((prev) => {
+        const sameDayPrev = prev.filter((s) => formatDateKey(new Date(s.ts)) === todayKey)
+        const next = [summary, ...sameDayPrev].slice(0, 10)
+        if (user?.id) {
+          void AsyncStorage.setItem(
+            `edu.desk.todayChecks.v1:u${user.id}`,
+            JSON.stringify({ date: todayKey, items: next })
+          ).catch(() => {})
+          void AsyncStorage.setItem(
+            `edu.desk.lastCheck.v1:u${user.id}`,
+            JSON.stringify(summary)
+          ).catch(() => {})
+        }
+        return next
+      })
     },
     [user?.id]
+  )
+
+  const handlePracticeMistakeDirect = useCallback(
+    async (mistakeId: number) => {
+      if (practiceBusyRef.current) return
+      practiceBusyRef.current = true
+      setPracticeBusyId(mistakeId)
+      setError(null)
+      try {
+        const created = await api.generatePractice(mistakeId, 3)
+        showToastNotice('🏋️ 已生成 3 道同款变式题，正在前往刷题巩固…', 2400)
+        navigation.navigate('Practice', created?.id ? { openSetId: created.id } : undefined)
+      } catch (e: any) {
+        setError(e?.message || '生成同款变式题失败，请稍后重试')
+      } finally {
+        practiceBusyRef.current = false
+        setPracticeBusyId(null)
+      }
+    },
+    [navigation, showToastNotice]
   )
 
   const handleMarkFocusMistakeMastered = useCallback(
@@ -449,7 +551,7 @@ export default function DeskScreen({ navigation, route }: any) {
     let active = true
     void (async () => {
       try {
-        const [tok, cfg, activeRes, recent, st, trusted, mkRes, vcRes] = await Promise.all([
+        const [tok, cfg, activeRes, recent, st, trusted, mkRes, mkStats, vcRes] = await Promise.all([
           loadToken(),
           api.getDeskConfig(),
           api.getActiveDeskSession().catch(() => ({ session: null })),
@@ -459,6 +561,7 @@ export default function DeskScreen({ navigation, route }: any) {
           api.listMistakesPaged
             ? api.listMistakesPaged({ mastered: 0, limit: 3 }).catch(() => null)
             : Promise.resolve(null),
+          api.mistakeStats ? api.mistakeStats().catch(() => null) : Promise.resolve(null),
           api.listDeskVocab ? api.listDeskVocab('due', 1).catch(() => null) : Promise.resolve(null),
         ])
         if (!active) return
@@ -477,6 +580,9 @@ export default function DeskScreen({ navigation, route }: any) {
         setLogs(recent)
         setStats(st)
         setTrustedCameras(trusted)
+        if (mkStats) {
+          setUnmasteredBySubject(parseMobileSubjectStats(mkStats))
+        }
         if (mkRes && Array.isArray(mkRes.items)) {
           setOpenMistakeTotal(Number(mkRes.total ?? mkRes.items.length))
           setRecentMistakes(mkRes.items.slice(0, 3))
@@ -3167,6 +3273,7 @@ export default function DeskScreen({ navigation, route }: any) {
               setStandaloneRestoreLatestCheck(false)
               void runStartRedoProblem({ mistakeId: mid, scaffoldMode: 'fading_1' })
             }}
+            onPracticeMistake={(mid) => void handlePracticeMistakeDirect(mid)}
             pendingCropRequest={!session?.camera_connected ? voicePanelReq : null}
             onRequestHdPreview={
               session && !session.ended && session.camera_connected
@@ -3237,28 +3344,44 @@ export default function DeskScreen({ navigation, route }: any) {
                 </View>
               </View>
 
-              {lastCheckSummary && (
+              {todayCheckSummaries.length > 0 && (() => {
+                const latest = todayCheckSummaries[0]
+                const sumCorrect = todayCheckSummaries.reduce((a, s) => a + s.correct, 0)
+                const sumIncorrect = todayCheckSummaries.reduce((a, s) => a + s.incorrect, 0)
+                const sumPartial = todayCheckSummaries.reduce((a, s) => a + s.partial, 0)
+                const sumGraded = sumCorrect + sumIncorrect + sumPartial
+                const displayAcc =
+                  todayCheckSummaries.length > 1
+                    ? sumGraded > 0
+                      ? Math.round((sumCorrect / sumGraded) * 100)
+                      : latest.accuracyPct
+                    : latest.accuracyPct
+                const latestWrongCnt = latest.incorrect + latest.partial
+                return (
                 <View
                   style={[
                     styles.focusCheckPulse,
-                    lastCheckSummary.incorrect + lastCheckSummary.partial > 0
+                    latestWrongCnt > 0
                       ? styles.focusCheckPulseWarn
                       : styles.focusCheckPulseOk,
                   ]}
                 >
                   <View style={{ flex: 1, gap: 3 }}>
                     <Text style={styles.focusCheckPulseTitle}>
-                      📊 最近核对 · {lastCheckSummary.subject}
-                      {lastCheckSummary.accuracyPct !== null
-                        ? ` · 准确率 ${lastCheckSummary.accuracyPct}%`
-                        : ''}
+                      {todayCheckSummaries.length > 1
+                        ? `📊 今日 ${todayCheckSummaries.length} 次核对 · 最近 ${latest.subject}${displayAcc !== null ? ` · 综合准确率 ${displayAcc}%` : ''}`
+                        : `📊 最近核对 · ${latest.subject}${displayAcc !== null ? ` · 准确率 ${displayAcc}%` : ''}`}
                     </Text>
                     <Text style={styles.focusCheckPulseMeta}>
-                      ✅ {lastCheckSummary.correct} 对
-                      {lastCheckSummary.incorrect > 0 ? ` · ❌ ${lastCheckSummary.incorrect} 错` : ''}
-                      {lastCheckSummary.partial > 0 ? ` · ⚠️ ${lastCheckSummary.partial} 偏` : ''}
-                      {lastCheckSummary.wrongRefs.length > 0
-                        ? `（待改：${lastCheckSummary.wrongRefs.join('、')}）`
+                      ✅ {todayCheckSummaries.length > 1 ? sumCorrect : latest.correct} 对
+                      {(todayCheckSummaries.length > 1 ? sumIncorrect : latest.incorrect) > 0
+                        ? ` · ❌ ${todayCheckSummaries.length > 1 ? sumIncorrect : latest.incorrect} 错`
+                        : ''}
+                      {(todayCheckSummaries.length > 1 ? sumPartial : latest.partial) > 0
+                        ? ` · ⚠️ ${todayCheckSummaries.length > 1 ? sumPartial : latest.partial} 偏`
+                        : ''}
+                      {latest.wrongRefs.length > 0
+                        ? `（待改：${latest.wrongRefs.join('、')}）`
                         : ''}
                     </Text>
                   </View>
@@ -3271,28 +3394,85 @@ export default function DeskScreen({ navigation, route }: any) {
                     style={({ pressed }) => [styles.focusCheckJumpBtn, pressed && styles.btnPressed]}
                   >
                     <Text style={styles.focusCheckJumpText}>
-                      {lastCheckSummary.incorrect + lastCheckSummary.partial > 0
-                        ? '🔥 直达错题 →'
-                        : '查看报告 →'}
+                      {latestWrongCnt > 0 ? '🔥 直达错题 →' : '查看报告 →'}
                     </Text>
                   </Pressable>
                 </View>
-              )}
+                )
+              })()}
 
-              {recentMistakes.length > 0 && (
+              {(recentMistakes.length > 0 || Boolean(focusMistakeSubject)) && (
                 <View style={styles.focusMistakeStrip}>
                   <View style={styles.focusMistakeHeader}>
                     <Text style={styles.focusMistakeSub}>
-                      🔥 最近待攻克错题（轻点看错因 · 一键重做或掌握）
+                      🔥 最近待攻克错题（轻点看错因 · 重做 / 练同款 / 掌握）
                     </Text>
-                    <Pressable onPress={() => navigation.navigate('Mistakes', { status: '0' })}>
+                    <Pressable
+                      onPress={() =>
+                        navigation.navigate('Mistakes', {
+                          status: '0',
+                          ...(focusMistakeSubject ? { subject: focusMistakeSubject } : {}),
+                        })
+                      }
+                    >
                       <Text style={styles.focusLink}>查看全部 →</Text>
                     </Pressable>
                   </View>
+                  {unmasteredBySubject.length >= 2 && (
+                    <View style={styles.focusSubjFilterRow}>
+                      <Pressable
+                        onPress={() => {
+                          setFocusMistakeSubject('')
+                          setExpandedFocusMistakeId(null)
+                          void refreshFocusData('')
+                        }}
+                        style={[
+                          styles.focusSubjPill,
+                          focusMistakeSubject === '' && styles.focusSubjPillActive,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.focusSubjPillText,
+                            focusMistakeSubject === '' && { color: '#d1fae5', fontWeight: '700' },
+                          ]}
+                        >
+                          全科 ({openMistakeTotal})
+                        </Text>
+                      </Pressable>
+                      {unmasteredBySubject.map((item) => {
+                        const active = focusMistakeSubject === item.subject
+                        return (
+                          <Pressable
+                            key={item.subject}
+                            onPress={() => {
+                              setFocusMistakeSubject(item.subject)
+                              setExpandedFocusMistakeId(null)
+                              void refreshFocusData(item.subject)
+                            }}
+                            style={[
+                              styles.focusSubjPill,
+                              active && styles.focusSubjPillWarnActive,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.focusSubjPillText,
+                                active && { color: '#ffe4e6', fontWeight: '700' },
+                              ]}
+                            >
+                              {item.subject} ({item.open})
+                            </Text>
+                          </Pressable>
+                        )
+                      })}
+                    </View>
+                  )}
                   <View style={styles.focusMistakeList}>
                     {recentMistakes.map((m) => {
                       const isOpen = expandedFocusMistakeId === m.id
                       const isBusy = focusMistakeBusyId !== null || startingProblem
+                      const isPracticeBusy = practiceBusyId === m.id
                       return (
                         <View
                           key={m.id}
@@ -3322,6 +3502,23 @@ export default function DeskScreen({ navigation, route }: any) {
                           </Pressable>
                           {isOpen && (
                             <View style={styles.focusMistakeExpanded}>
+                              {!!m.image_url && !!authToken && (
+                                <Pressable
+                                  onPress={() =>
+                                    openLightboxSource(
+                                      authedImageSource(m.image_url!, authToken),
+                                      `${m.subject || '错题'} · ${m.knowledge_point || `#${m.id}`}`,
+                                      '轻点左上/右上旋转看原题'
+                                    )
+                                  }
+                                >
+                                  <Image
+                                    source={authedImageSource(m.image_url, authToken)}
+                                    style={styles.focusMistakeThumb}
+                                    resizeMode="contain"
+                                  />
+                                </Pressable>
+                              )}
                               {!!m.reason && (
                                 <Text style={styles.focusReasonText}>错因：{m.reason}</Text>
                               )}
@@ -3345,6 +3542,19 @@ export default function DeskScreen({ navigation, route }: any) {
                                   ]}
                                 >
                                   <Text style={styles.focusRedoText}>🔁 上灯杆重做</Text>
+                                </Pressable>
+                                <Pressable
+                                  disabled={practiceBusyId !== null}
+                                  onPress={() => void handlePracticeMistakeDirect(m.id)}
+                                  style={({ pressed }) => [
+                                    styles.focusPracticeBtn,
+                                    pressed && styles.btnPressed,
+                                    practiceBusyId !== null && { opacity: 0.5 },
+                                  ]}
+                                >
+                                  <Text style={styles.focusPracticeText}>
+                                    {isPracticeBusy ? '出题中…' : '🏋️ 练同款'}
+                                  </Text>
                                 </Pressable>
                                 <Pressable
                                   disabled={isBusy}
@@ -3406,6 +3616,7 @@ export default function DeskScreen({ navigation, route }: any) {
                 onRedoMistake={(mid) =>
                   void runStartRedoProblem({ mistakeId: mid, scaffoldMode: 'fading_1' })
                 }
+                onPracticeMistake={(mid) => void handlePracticeMistakeDirect(mid)}
                 externalPanelRequest={voicePanelReq}
               />
             )}
@@ -4555,6 +4766,7 @@ export default function DeskScreen({ navigation, route }: any) {
                 onRedoMistake={(mid) =>
                   void runStartRedoProblem({ mistakeId: mid, scaffoldMode: 'fading_1' })
                 }
+                onPracticeMistake={(mid) => void handlePracticeMistakeDirect(mid)}
                 externalPanelRequest={voicePanelReq}
                 cleanImgSource={cleanImgSource}
                 draftImgSource={draftImgSource}
@@ -5382,6 +5594,50 @@ const styles = StyleSheet.create({
   },
   focusDetailText: {
     color: '#c4dfd3',
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  focusSubjFilterRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  focusSubjPill: {
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.12)',
+    backgroundColor: 'rgba(0,0,0,0.22)',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  focusSubjPillActive: {
+    borderColor: 'rgba(52,211,153,0.65)',
+    backgroundColor: 'rgba(6,78,59,0.65)',
+  },
+  focusSubjPillWarnActive: {
+    borderColor: 'rgba(251,113,133,0.65)',
+    backgroundColor: 'rgba(136,19,55,0.65)',
+  },
+  focusSubjPillText: {
+    color: '#9ec4b5',
+    fontSize: 11,
+  },
+  focusMistakeThumb: {
+    width: '100%',
+    height: 120,
+    borderRadius: 10,
+    backgroundColor: 'rgba(0,0,0,0.35)',
+  },
+  focusPracticeBtn: {
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: 'rgba(192,132,252,0.55)',
+    backgroundColor: 'rgba(88,28,135,0.45)',
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+  },
+  focusPracticeText: {
+    color: '#e9d5ff',
     fontSize: 11,
     fontWeight: '600',
   },

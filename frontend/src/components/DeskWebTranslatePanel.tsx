@@ -72,6 +72,7 @@ type Props = {
   onMistakeSaved?: (mistakeId: number) => void
   onCheckCompleted?: (summary: DeskLastCheckSummary) => void
   onRedoMistake?: (mistakeId: number, subject?: string) => void
+  onPracticeMistake?: (mistakeId: number) => void
   userId?: string | number | null
   initialVocabOpen?: boolean
   initialRestoreLatestCheck?: boolean
@@ -153,6 +154,7 @@ export default function DeskWebTranslatePanel({
   onMistakeSaved,
   onCheckCompleted,
   onRedoMistake,
+  onPracticeMistake,
   userId = null,
   initialVocabOpen = false,
   initialRestoreLatestCheck = false,
@@ -2099,6 +2101,15 @@ export default function DeskWebTranslatePanel({
                             className="rounded-lg border border-[#daf1ce]/60 bg-[#1a493c] px-2.5 py-1 text-[11px] font-semibold text-[#e8faef] hover:bg-[#225b4b]"
                           >
                             🔁 立即重做
+                          </button>
+                        )}
+                        {onPracticeMistake && (
+                          <button
+                            type="button"
+                            onClick={() => onPracticeMistake(savedMistakes[idx])}
+                            className="rounded-lg border border-purple-400/50 bg-purple-950/50 px-2.5 py-1 text-[11px] font-medium text-purple-200 hover:bg-purple-900/60"
+                          >
+                            🏋️ 练同款
                           </button>
                         )}
                       </>
