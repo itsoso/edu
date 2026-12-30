@@ -4,7 +4,7 @@ import { registerServiceWorker } from './pwa'
 describe('PWA configuration', () => {
   it('exposes installable metadata for iPad home screen usage', () => {
     expect(manifest.display).toBe('standalone')
-    expect(manifest.name).toContain('学习系统')
+    expect(manifest.name).toContain('小趋势')
     expect(manifest.icons.length).toBeGreaterThan(0)
   })
 

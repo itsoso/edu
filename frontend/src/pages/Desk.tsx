@@ -1745,7 +1745,7 @@ export default function Desk() {
             to="/"
             className="inline-flex min-h-11 items-center justify-center rounded-2xl bg-[#daf1ce] px-5 text-sm font-semibold text-[#11392e]"
           >
-            返回学习系统
+            返回小趋势
           </Link>
         </div>
         <div className="max-w-md w-full">

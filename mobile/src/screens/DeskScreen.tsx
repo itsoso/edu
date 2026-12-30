@@ -3049,7 +3049,7 @@ export default function DeskScreen({ navigation, route }: any) {
           </Text>
           <DeskParentWeeklyCard theme="dark" />
           <Pressable onPress={() => navigation.goBack()} style={styles.primaryBtn}>
-            <Text style={styles.primaryBtnText}>返回学习系统</Text>
+            <Text style={styles.primaryBtnText}>返回小趋势</Text>
           </Pressable>
         </ScrollView>
       </SafeAreaView>

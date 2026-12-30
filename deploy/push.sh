@@ -48,6 +48,12 @@ rsync -az --delete \
     --exclude='backend/data/.env.*' \
     --exclude='backend/data/uploads/' \
     --exclude='releases/' \
+    --exclude='mobile/ios/Pods/' \
+    --exclude='mobile/ios/build/' \
+    --exclude='mobile/ios/build-archive/' \
+    --exclude='mobile/android/app/build/' \
+    --exclude='mobile/android/app/.cxx/' \
+    --exclude='mobile/android/*.apk' \
     --exclude='__pycache__' \
     --exclude='*.pyc' \
     --exclude='frontend/dist' \

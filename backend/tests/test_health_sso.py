@@ -468,3 +468,80 @@ def test_auth_me_exposes_health_session_metadata_and_no_store(configured):
     assert me.json['auth_provider'] == 'health'
     assert me.json['health_issuer'] == HEALTH
     assert now + 8 * 3600 - 15 <= me.json['session_expires_at'] <= now + 8 * 3600 + 15
+
+
+def test_review_demo_account_strictly_isolated_under_health_sso(client, helpers, monkeypatch):
+    from werkzeug.security import generate_password_hash
+    from db import db
+
+    owner = helpers.register_student(client, username='real_owner', name='Real Student')
+    helpers.logout(client)
+    demo = helpers.register_student(client, username='appreview_demo', name='示例学生')
+    helpers.logout(client)
+
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO exams (owner_user_id, exam_name, stage, total, sort_order) VALUES (?,?,?,?,?)",
+            (owner['id'], 'Owner Private Exam', '初三上', 580, 1),
+        )
+        conn.execute(
+            "INSERT INTO exams (owner_user_id, exam_name, stage, total, sort_order) VALUES (?,?,?,?,?)",
+            (demo['id'], 'Demo Sample Exam', '初二下', 520, 1),
+        )
+
+    for key, value in dict(
+        EDU_HEALTH_SSO_ENABLED='1',
+        EDU_HEALTH_SSO_SECRET=SECRET,
+        EDU_HEALTH_SSO_ISSUER=HEALTH,
+        EDU_HEALTH_SSO_ORIGIN=EDU,
+        EDU_HEALTH_SSO_SUBJECT='7',
+        EDU_HEALTH_SSO_USER_ID=str(owner['id']),
+        EDU_REVIEW_DEMO_USERNAME='appreview@executor.life',
+        EDU_REVIEW_DEMO_PASSWORD_HASH=generate_password_hash('DemoPass!2026'),
+        EDU_REVIEW_DEMO_USER_ID=str(demo['id']),
+    ).items():
+        monkeypatch.setenv(key, value)
+
+    # Wrong password returns 401 and never touches upstream Health
+    bad = client.post(
+        '/api/auth/token-login',
+        json={'username': 'appreview@executor.life', 'password': 'wrong'},
+        base_url=EDU,
+    )
+    assert bad.status_code == 401
+    assert bad.json['error'] == 'invalid_credentials'
+
+    # Valid demo password returns isolated review_demo bearer token
+    ok = client.post(
+        '/api/auth/token-login',
+        json={'username': '  AppReview@Executor.Life ', 'password': 'DemoPass!2026'},
+        base_url=EDU,
+    )
+    assert ok.status_code == 200
+    assert ok.headers['Cache-Control'] == 'no-store'
+    assert ok.json['user']['id'] == demo['id']
+    token = ok.json['token']
+    headers = {'Authorization': f'Bearer {token}'}
+
+    # Demo token resolves /api/auth/me with session expiry and sees ONLY demo's exams
+    me = client.get('/api/auth/me', headers=headers, base_url=EDU)
+    assert me.status_code == 200
+    assert me.json['user']['id'] == demo['id']
+    assert me.json['session_expires_at'] is not None
+
+    exams = client.get('/api/exams', headers=headers, base_url=EDU).json
+    assert [e['exam_name'] for e in exams] == ['Demo Sample Exam']
+
+    # Demo token can perform native writes scoped strictly to demo account (no CSRF origin needed)
+    created = client.post(
+        '/api/exams',
+        json={'exam_name': 'Demo New Exam', 'stage': '初二下', 'scores': {'数学': 112}},
+        headers=headers,
+        base_url=EDU,
+    )
+    assert created.status_code in (200, 201)
+
+    # Fail-closed guard: if demo user ID ever collides with real owner ID, review demo disables itself
+    monkeypatch.setenv('EDU_REVIEW_DEMO_USER_ID', str(owner['id']))
+    blocked_me = client.get('/api/auth/me', headers=headers, base_url=EDU)
+    assert blocked_me.json['user'] is None

@@ -7,6 +7,7 @@
   - 有效期: 30 天 (移动端不频繁重登)
   - 客户端 (RN) 把 token 存在 expo-secure-store
 """
+import hmac
 import os
 import secrets
 from functools import wraps
@@ -123,7 +124,10 @@ def get_current_user_id() -> int | None:
     if health_sso.enabled():
         token = _extract_bearer_token()
         if token:
-            return verify_health_token(token)
+            uid = verify_health_token(token)
+            if uid is not None:
+                return uid
+            return verify_review_demo_token(token)
         return health_sso.session_user(session)
     token = _extract_bearer_token()
     if token:
@@ -239,6 +243,53 @@ def verify_health_token(token):
     return None
 
 
+def review_demo_config() -> dict | None:
+    """App Store 审核专用隔离演示账号配置（未配置或与真实绑定账号冲突时 fail-closed 返回 None）."""
+    username = (os.environ.get("EDU_REVIEW_DEMO_USERNAME") or "").strip().lower()
+    pw_hash = (os.environ.get("EDU_REVIEW_DEMO_PASSWORD_HASH") or "").strip()
+    raw_uid = (os.environ.get("EDU_REVIEW_DEMO_USER_ID") or "").strip()
+    if not username or not pw_hash or not raw_uid.isdigit():
+        return None
+    demo_uid = int(raw_uid)
+    if demo_uid <= 0:
+        return None
+    import health_sso
+    if health_sso.enabled():
+        try:
+            hcfg = health_sso.config()
+        except ValueError:
+            return None
+        if demo_uid == hcfg["user_id"] or demo_uid in hcfg["viewers"].values():
+            return None
+    return {"username": username, "password_hash": pw_hash, "user_id": demo_uid}
+
+
+def issue_review_demo_token(user_id: int) -> str:
+    return _get_serializer().dumps({"uid": user_id, "provider": "review_demo"})
+
+
+def verify_review_demo_token(token: str) -> int | None:
+    cfg = review_demo_config()
+    if not cfg:
+        return None
+    try:
+        data = _get_serializer().loads(token, max_age=HEALTH_TOKEN_MAX_AGE_SECONDS)
+        if (isinstance(data, dict) and type(data.get("uid")) is int
+                and data.get("uid") == cfg["user_id"]
+                and data.get("provider") == "review_demo"):
+            return cfg["user_id"]
+    except (BadSignature, SignatureExpired, ValueError):
+        return None
+    return None
+
+
+def is_review_demo_username(username: object) -> bool:
+    cfg = review_demo_config()
+    if not cfg or not isinstance(username, str):
+        return False
+    return hmac.compare_digest(username.strip().lower(), cfg["username"])
+
+
 def get_health_session_expires_at() -> int | None:
     """返回当前已认证 Health SSO 会话或原生 Bearer Token 的精确过期时间戳（秒），不含任何敏感信息."""
     import health_sso
@@ -246,7 +297,7 @@ def get_health_session_expires_at() -> int | None:
         return None
     token = _extract_bearer_token()
     if token:
-        if verify_health_token(token) is None:
+        if verify_health_token(token) is None and verify_review_demo_token(token) is None:
             return None
         try:
             _, issued_at = _get_serializer().loads(

@@ -56,7 +56,7 @@ export default function Login() {
         className="bg-white rounded-lg shadow-lg border border-slate-200 w-full max-w-sm p-8 space-y-5"
       >
         <div className="text-center">
-          <div className="text-2xl font-bold text-brand-700">学习系统登录</div>
+          <div className="text-2xl font-bold text-brand-700">小趋势登录</div>
           <div className="text-sm text-slate-500 mt-1">学生 / 家长 登录</div>
         </div>
 

@@ -194,6 +194,34 @@ def token_login():
     if health_sso.enabled():
         if not isinstance(data, dict):
             return jsonify(error='invalid_credentials'), 400
+        from auth import (
+            review_demo_config,
+            is_review_demo_username,
+            issue_review_demo_token,
+            issue_health_token,
+        )
+        from werkzeug.security import check_password_hash
+        demo_cfg = review_demo_config()
+        if demo_cfg and is_review_demo_username(data.get('username')):
+            if _is_auth_rate_limited("login", ip):
+                return _rate_limited_response()
+            pw_in = data.get('password')
+            if not isinstance(pw_in, str) or not pw_in or not check_password_hash(demo_cfg['password_hash'], pw_in):
+                _record_auth_failure("login", ip)
+                return _no_store_json({"error": "invalid_credentials"}, 401)
+            with db() as conn:
+                from db import row_to_dict
+                user = row_to_dict(conn.execute(
+                    "SELECT * FROM users WHERE id = ? AND role = 'student'",
+                    (demo_cfg['user_id'],),
+                ).fetchone())
+            if not user:
+                return _no_store_json({"error": "health_account_not_linked"}, 403)
+            _clear_auth_failures("login", ip)
+            return _no_store_json({
+                "user": public_user(user),
+                "token": issue_review_demo_token(demo_cfg['user_id']),
+            })
         try:
             cfg = health_sso.native_identity(data.get('username'), data.get('password'))
         except health_sso.NativeLoginError as error:
@@ -203,7 +231,6 @@ def token_login():
             user = row_to_dict(conn.execute('SELECT * FROM users WHERE id=?', (cfg['user_id'],)).fetchone())
         if not user:
             return jsonify(error='health_account_not_linked'), 403
-        from auth import issue_health_token
         response = jsonify(user=public_user(user), token=issue_health_token(cfg))
         response.headers['Cache-Control'] = 'no-store'
         return response

@@ -13,6 +13,7 @@ import {
   TextInput,
   Modal,
   Alert,
+  Linking,
 } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { useNavigation } from '@react-navigation/native'
@@ -632,6 +633,26 @@ export default function SettingsScreen() {
           </View>
           <Text style={{ fontSize: 18, color: colors.slate400 }}>›</Text>
         </Pressable>
+
+        {/* 关于与隐私支持 */}
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>关于小趋势</Text>
+          <Text style={styles.hint}>
+            学业成长追踪与 AI 智能伴学（v1.0）
+          </Text>
+          <View style={{ flexDirection: 'row', gap: 16, marginTop: 4 }}>
+            <Pressable
+              onPress={() => void Linking.openURL('https://edu.executor.life/privacy')}
+            >
+              <Text style={styles.collapseText}>隐私政策 ›</Text>
+            </Pressable>
+            <Pressable
+              onPress={() => void Linking.openURL('https://edu.executor.life/support')}
+            >
+              <Text style={styles.collapseText}>技术支持 ›</Text>
+            </Pressable>
+          </View>
+        </View>
 
         {/* 退出登录 */}
         <View style={styles.rowCard}>

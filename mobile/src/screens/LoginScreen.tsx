@@ -137,7 +137,7 @@ export default function LoginScreen({ navigation, route }: any) {
         msg.includes('Network request failed') ||
         msg.includes('Network request timed out')
       ) {
-        friendly = '网络请求失败或超时：请检查系统设置中是否允许 EduMobile 使用无线局域网，或稍后重试'
+        friendly = '网络请求失败或超时：请检查系统设置中是否允许「小趋势」使用无线局域网，或稍后重试'
       } else if (msg.includes('health_login_unavailable')) {
         friendly = '统一登录服务暂时不可用，请稍后重试'
       } else if (msg.includes('health_sso_not_configured')) {
@@ -146,7 +146,7 @@ export default function LoginScreen({ navigation, route }: any) {
         msg.includes('health_account_not_linked') ||
         msg.includes('health_account_not_allowed')
       ) {
-        friendly = '该小气候账号尚未关联到当前学习系统'
+        friendly = '该小气候账号尚未关联到当前小趋势账号'
       } else if (msg.includes('health_login_rate_limited')) {
         friendly = '尝试次数过多，请 1 分钟后再试'
       }
@@ -164,7 +164,7 @@ export default function LoginScreen({ navigation, route }: any) {
       >
         <ScrollView contentContainerStyle={[styles.scroll, { paddingHorizontal: hPadding }]}>
           <View style={[styles.card, maxContent ? { maxWidth: 480, alignSelf: 'center', width: '100%' } : null]}>
-            <Text style={styles.title}>下一笔 · 学习系统</Text>
+            <Text style={styles.title}>小趋势</Text>
             <Text style={styles.subtitle}>同一个安装包，自由指定本机角色（支持 Android / iPhone / iPad）</Text>
 
             <View style={styles.roleSwitchRow}>

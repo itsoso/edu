@@ -1,7 +1,7 @@
 {
-  "name": "学习系统",
-  "short_name": "学习",
-  "description": "学业追踪 + AI 提升系统",
+  "name": "小趋势",
+  "short_name": "小趋势",
+  "description": "小趋势 — 学业追踪 + AI 提升系统",
   "start_url": "/",
   "display": "standalone",
   "display_override": ["window-controls-overlay", "standalone"],

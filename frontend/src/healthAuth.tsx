@@ -7,7 +7,7 @@ const DISALLOWED_NEXT_PREFIXES = ['/api/', '/login', '/register']
 const SSO_ERROR_MESSAGES: Record<string, string> = {
   retry: '本次登录确认已过期或重复提交，请重新点击下方按钮完成登录。',
   expired: '登录已满 8 小时自动退出，请点击下方按钮重新验证，完成后将自动回到原页面。',
-  not_linked: '当前 Health 账号尚未关联此学习系统，请在 Health 页面切换已关联账号后重试。',
+  not_linked: '当前 Health 账号尚未关联小趋势，请在 Health 页面切换已关联账号后重试。',
 }
 
 export function sanitizeNextPath(raw?: string | null): string {
@@ -97,7 +97,7 @@ export function HealthLogin({
     <main className="min-h-screen flex items-center justify-center p-4 bg-gradient-to-br from-brand-50/70 via-slate-50 to-slate-100">
       <div className="bg-white rounded-2xl shadow-lg border border-slate-200/80 w-full max-w-sm p-8 space-y-5 text-center">
         <div className="space-y-1.5">
-          <h1 className="text-2xl font-bold text-brand-700">登录学习系统</h1>
+          <h1 className="text-2xl font-bold text-brand-700">登录小趋势</h1>
           <p className="text-sm text-slate-600">使用已关联的 Health 账号登录，继续查看课表、错题和下一笔。</p>
         </div>
 
@@ -138,7 +138,7 @@ export function HealthLogin({
               {redirecting ? '正在前往 Health 登录…' : ssoMessage ? '重新使用 Health 登录' : '前往 Health 登录'}
             </a>
             <p className="text-xs text-slate-400">
-              {safeNext !== '/' ? '在 Health 确认身份后将自动返回原页面' : '在 Health 确认身份后将自动返回学习系统'}
+              {safeNext !== '/' ? '在 Health 确认身份后将自动返回原页面' : '在 Health 确认身份后将自动返回小趋势'}
             </p>
           </div>
         )}

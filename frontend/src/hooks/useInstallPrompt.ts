@@ -45,7 +45,7 @@ export function useInstallPrompt() {
     if (deferredPrompt) {
       return {
         visible: true,
-        message: '把学习系统添加到主屏幕，孩子在 iPad 上会像原生 App 一样打开。',
+        message: '把小趋势添加到主屏幕，孩子在 iPad 上会像原生 App 一样打开。',
         actionLabel: '立即安装',
         onAction: async () => {
           await deferredPrompt.prompt()

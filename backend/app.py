@@ -110,10 +110,10 @@ def create_app() -> Flask:
         dev_token = request.headers.get('X-Desk-Device-Token', '').strip()
         if dev_token and request.endpoint == 'desk.auto_connect_camera':
             return None
-        # A verified native Health token is explicit authorization, not ambient cookies.
-        from auth import _extract_bearer_token, verify_health_token
+        # A verified native Health token (or isolated review demo token) is explicit authorization, not ambient cookies.
+        from auth import _extract_bearer_token, verify_health_token, verify_review_demo_token
         token = _extract_bearer_token()
-        if token and verify_health_token(token) is not None:
+        if token and (verify_health_token(token) is not None or verify_review_demo_token(token) is not None):
             return None
         try:
             origin = health_sso.config()['origin']

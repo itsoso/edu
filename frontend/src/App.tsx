@@ -10,6 +10,7 @@ import signals from './lib/signals'
 // Login / Register 保持同步加载, Dashboard 及重型功能页按需懒加载, 保证 /login 与 /desk/camera 首屏最小最快
 import Login from './pages/Login'
 import Register from './pages/Register'
+import { PrivacyPage, SupportPage } from './pages/Legal'
 
 const Dashboard = lazy(() => import('./pages/Dashboard'))
 
@@ -104,6 +105,8 @@ export default function App() {
     <Routes>
       <Route path="/login" element={<PublicOnly><Login /></PublicOnly>} />
       <Route path="/register" element={<PublicOnly><Register /></PublicOnly>} />
+      <Route path="/privacy" element={<PrivacyPage />} />
+      <Route path="/support" element={<SupportPage />} />
       <Route
         path="/desk"
         element={
@@ -255,7 +258,7 @@ function Shell() {
         <header className="mobile-topbar sticky top-0 z-30 border-b border-slate-200 bg-white/92 backdrop-blur">
           <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-4 py-3">
             <div className="min-w-0">
-              <div className="text-lg font-bold text-brand-700">学习系统</div>
+              <div className="text-lg font-bold text-brand-700">小趋势</div>
               <div className="truncate text-xs text-slate-500">{userLabel}</div>
             </div>
             <button
@@ -291,7 +294,7 @@ function Shell() {
         {isDesktop && (
           <aside className="md:sticky md:top-0 md:flex md:min-h-screen md:w-60 md:flex-col md:border-r md:border-slate-200 md:bg-white">
             <div className="px-5 py-5 border-b border-slate-200">
-              <div className="text-lg font-bold text-brand-700">学习系统</div>
+              <div className="text-lg font-bold text-brand-700">小趋势</div>
               <div className="text-xs text-slate-500 mt-0.5">{userLabel}</div>
             </div>
             <div className="flex-1 overflow-y-auto py-3">
