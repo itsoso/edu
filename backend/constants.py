@@ -27,7 +27,13 @@ ALLOWED_ESSAY_DOC_EXT = {"docx", "doc"}
 MAX_ESSAY_TEXT_CHARS = 10000
 ESSAY_TYPES = ["记叙文", "议论文", "说明文", "应用文"]
 
+# 产品开发反馈截图 (按 actor_user_id 分目录存放, delete_me 时同步清理)
+DEV_FEEDBACK_UPLOAD_DIR = BACKEND_DIR / "data" / "uploads" / "dev_feedback"
+MAX_DEV_FEEDBACK_IMAGE_BYTES = 2 * 1024 * 1024  # 2 MB / 张
+MAX_DEV_FEEDBACK_IMAGES = 3
+
 # 确保运行时目录存在 (import 时就建, 避免每个 blueprint 都判)
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 JOURNAL_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 ESSAY_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+DEV_FEEDBACK_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)

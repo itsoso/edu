@@ -5,6 +5,7 @@
  */
 import Keychain from 'react-native-keychain'
 import { API_BASE_URL } from './config'
+import { recordMobileNetworkBreadcrumb } from './devFeedbackContext'
 
 const TOKEN_SERVICE = 'life.executor.edu'
 
@@ -192,12 +193,19 @@ async function request<T>(
   const method = (rest.method || 'GET').toUpperCase()
   const effectiveRetries = retries !== undefined ? retries : method === 'GET' ? 1 : 0
   const effectiveTimeout = timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const startedAt = Date.now()
   const res = await fetchWithResilience(
     API_BASE_URL + path,
     { ...rest, headers },
     effectiveTimeout,
     effectiveRetries
   )
+  recordMobileNetworkBreadcrumb({
+    method,
+    path,
+    status: res.status,
+    duration_ms: Date.now() - startedAt,
+  })
   if (!res.ok) {
     maybeNotifyUnauthorized(res.status, path, headers, opts.skipAuth)
     // RN 的 fetch 不允许 body 被读两次, 先 text() 再尝试解析 JSON.
@@ -2186,6 +2194,308 @@ export const api = {
         },
       }
     ),
+
+  // ---------- 统一学习 Agent 与产品开发反馈 ----------
+  agentBootstrap: () => request<AgentBootstrap>('/api/agent/bootstrap'),
+  listAgentConversations: (limit = 25) =>
+    request<{ items: AgentConversation[] }>(`/api/agent/conversations${toQs({ limit })}`),
+  listAgentMessages: (conversationId: number) =>
+    request<{ conversation: AgentConversation; messages: AgentMessage[] }>(
+      `/api/agent/conversations/${conversationId}/messages`
+    ),
+  deleteAgentConversation: (conversationId: number) =>
+    request<{ ok: boolean }>(`/api/agent/conversations/${conversationId}`, {
+      method: 'DELETE',
+    }),
+  streamAgentChat: async (
+    payload: {
+      conversation_id?: number
+      client_turn_id?: string
+      message: string
+      surface?: 'mobile' | 'web'
+      current_route?: string
+    },
+    onEvent: (ev: AgentStreamEvent) => void,
+    opts?: { abortRef?: { abort?: () => void } }
+  ): Promise<void> => {
+    const token = await loadToken()
+    const startedAt = Date.now()
+    return new Promise<void>((resolve, reject) => {
+      const xhr = new XMLHttpRequest()
+      let cursor = 0
+      let pending = ''
+      let settled = false
+
+      const finish = (err?: Error) => {
+        if (settled) return
+        settled = true
+        if (opts?.abortRef) opts.abortRef.abort = undefined
+        if (err) reject(err)
+        else resolve()
+      }
+
+      const dispatchBlock = (block: string) => {
+        let evName = 'message'
+        const dataLines: string[] = []
+        for (const rawLine of block.split(/\r?\n/)) {
+          const line = rawLine.trimEnd()
+          if (!line || line.startsWith(':')) continue
+          if (line.startsWith('event:')) {
+            evName = line.slice(6).trim() || 'message'
+          } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trimStart())
+          }
+        }
+        if (!dataLines.length) return
+        const joined = dataLines.join('\n')
+        try {
+          onEvent({ event: evName, data: JSON.parse(joined) })
+        } catch {
+          onEvent({ event: evName, data: { text: joined } })
+        }
+      }
+
+      const drain = (flushAll: boolean) => {
+        const full = xhr.responseText || ''
+        if (full.length > cursor) {
+          pending += full.slice(cursor)
+          cursor = full.length
+        }
+        const blocks = pending.split(/\r?\n\r?\n/)
+        pending = blocks.pop() ?? ''
+        for (const b of blocks) {
+          if (b.trim()) dispatchBlock(b)
+        }
+        if (flushAll && pending.trim()) {
+          dispatchBlock(pending)
+          pending = ''
+        }
+      }
+
+      xhr.open('POST', `${API_BASE_URL}/api/agent/chat/stream`, true)
+      xhr.setRequestHeader('Content-Type', 'application/json')
+      xhr.setRequestHeader('Accept', 'text/event-stream')
+      if (token) {
+        xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+      }
+      xhr.timeout = 120000
+
+      xhr.onprogress = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          drain(false)
+        }
+      }
+      xhr.onload = () => {
+        recordMobileNetworkBreadcrumb({
+          method: 'POST',
+          path: '/api/agent/chat/stream',
+          status: xhr.status,
+          duration_ms: Date.now() - startedAt,
+        })
+        if (xhr.status >= 200 && xhr.status < 300) {
+          drain(true)
+          finish()
+        } else {
+          maybeNotifyUnauthorized(xhr.status, '/api/agent/chat/stream')
+          let msg = `HTTP ${xhr.status}`
+          try {
+            const j = JSON.parse(xhr.responseText || '{}')
+            msg = j.error || j.message || msg
+          } catch {
+            /* ignore */
+          }
+          finish(new ApiError(xhr.status, msg))
+        }
+      }
+      xhr.onerror = () => finish(new Error('网络波动，请稍后重试'))
+      xhr.ontimeout = () => finish(new Error('请求超时，请稍后重试'))
+      xhr.onabort = () => finish()
+
+      if (opts?.abortRef) {
+        opts.abortRef.abort = () => {
+          try {
+            xhr.abort()
+          } catch {
+            /* ignore */
+          }
+          finish()
+        }
+      }
+      xhr.send(JSON.stringify(payload))
+    })
+  },
+  confirmWriteIntent: (intentId: string) =>
+    request<{ ok: boolean; intent_id: string; status: 'confirmed'; receipt: Record<string, any> }>(
+      `/api/agent/write-intents/${encodeURIComponent(intentId)}/confirm`,
+      { method: 'POST' }
+    ),
+  cancelWriteIntent: (intentId: string) =>
+    request<{ ok: boolean; intent_id: string; status: 'cancelled' }>(
+      `/api/agent/write-intents/${encodeURIComponent(intentId)}/cancel`,
+      { method: 'POST' }
+    ),
+  submitDevFeedback: (payload: Record<string, any>) =>
+    request<DevFeedbackItem>('/api/dev-feedback', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listMyDevFeedback: (limit = 20) =>
+    request<{ items: DevFeedbackItem[] }>(`/api/dev-feedback/mine${toQs({ limit })}`),
+  replyDevFeedback: (
+    feedbackId: number,
+    payload: { action: 'reply' | 'confirm_plan' | 'reopen'; text?: string }
+  ) =>
+    request<DevFeedbackItem>(`/api/dev-feedback/${feedbackId}/reply`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+}
+
+// ---------- 统一学习 Agent 与产品反馈 types ----------
+export type AgentBootstrap = {
+  greeting: string
+  today: string
+  focus_summary: {
+    unmastered_mistakes: number
+    top_mistake_subject: string | null
+    today_tasks_done: number
+    today_tasks_total: number
+    pending_assignments: number
+    latest_exam_name: string | null
+    latest_exam_total: number | null
+    streak_days: number
+    weekly_goal: string | null
+    my_open_feedback_count: number
+  }
+  starter_chips: { label: string; prompt: string }[]
+  capabilities: {
+    is_parent: boolean
+    is_admin: boolean
+    is_review_demo: boolean
+    allow_write_intents: boolean
+    allow_antigravity_remote: boolean
+  }
+}
+
+export type AgentConversation = {
+  id: number
+  title: string
+  last_message_at: string
+  created_at: string
+  message_count?: number
+}
+
+export type CoCreationTurn = {
+  role: 'user' | 'system'
+  action?: string
+  text: string
+  quick_options?: string[]
+  created_at?: string
+}
+
+export type DevFeedbackItem = {
+  id: number
+  category: 'bug' | 'ui' | 'ux' | 'idea'
+  surface: 'mobile' | 'web'
+  route: string
+  description: string
+  repro_steps: string
+  expected_behavior: string
+  actual_behavior: string
+  target_mode: 'issue' | 'idea' | 'antigravity'
+  draft_id?: string | null
+  image_count: number
+  feedback_status: 'pending' | 'acked'
+  stage: 'queued' | 'discussing' | 'processing' | 'shipped' | 'archived'
+  stage_label: string
+  hub_status: string
+  hub_request_id?: string | null
+  release_ref?: string | null
+  system_reply?: string | null
+  pending_interaction?: {
+    kind?: string
+    prompt?: string
+    quick_options?: string[]
+  } | null
+  cocreation_thread: CoCreationTurn[]
+  user_resolution: 'none' | 'plan_confirmed' | 'reopened'
+  sandbox_demo?: boolean
+  created_at: string
+  updated_at: string
+}
+
+export type DevFeedbackDraftCardData = {
+  card_type: 'dev_feedback_draft'
+  draft_id: string
+  category: 'bug' | 'ui' | 'ux' | 'idea'
+  surface: 'mobile' | 'web'
+  route: string
+  description: string
+  repro_steps: string
+  expected_behavior: string
+  actual_behavior: string
+  target_mode: 'issue' | 'idea' | 'antigravity'
+  allow_antigravity_remote: boolean
+  antigravity_remote?: {
+    slash_command?: string
+    model?: string
+    workspace_mode?: 'worktree' | 'main' | 'sandbox'
+    auto_dispatch?: boolean
+  } | null
+  allow_screenshot: boolean
+  allow_diagnostics: boolean
+  is_review_demo?: boolean
+  status: string
+}
+
+export type StudyActionCardData = {
+  card_type: 'study_action'
+  action_id: string
+  action: 'generate_practice' | 'start_feynman' | 'open_desk' | 'export_weekend_sheet' | 'navigate'
+  title: string
+  summary: string
+  subject?: string | null
+  knowledge_point?: string | null
+  mistake_id?: number | null
+  route: string
+}
+
+export type WriteIntentCardData = {
+  card_type: 'write_intent'
+  intent_id: string
+  action_type: string
+  summary: string
+  payload: Record<string, any>
+  status: 'pending' | 'confirmed' | 'cancelled' | 'expired'
+  expires_at?: string
+  receipt?: Record<string, any>
+}
+
+export type DevFeedbackStatusListCardData = {
+  card_type: 'dev_feedback_status_list'
+  items: DevFeedbackItem[]
+}
+
+export type AgentCard =
+  | DevFeedbackDraftCardData
+  | StudyActionCardData
+  | WriteIntentCardData
+  | DevFeedbackStatusListCardData
+
+export type AgentMessage = {
+  id: number
+  conversation_id: number
+  client_turn_id?: string | null
+  role: 'user' | 'assistant'
+  content: string
+  cards: AgentCard[]
+  tool_trace: Record<string, any>[]
+  created_at: string
+}
+
+export type AgentStreamEvent = {
+  event: string
+  data: Record<string, any>
 }
 
 export function authedImageSource(path: string, authToken: string | null) {

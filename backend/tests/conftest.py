@@ -27,9 +27,12 @@ def test_db_path(tmp_path, monkeypatch):
     fake_db = tmp_path / "edu.db"
     fake_uploads = tmp_path / "uploads"
     fake_uploads.mkdir()
+    fake_fb_uploads = tmp_path / "dev_feedback"
+    fake_fb_uploads.mkdir()
 
     monkeypatch.setattr(db_module, "DB_PATH", fake_db)
     monkeypatch.setattr(constants, "UPLOAD_DIR", fake_uploads)
+    monkeypatch.setattr(constants, "DEV_FEEDBACK_UPLOAD_DIR", fake_fb_uploads)
     monkeypatch.setattr("routes.uploads.UPLOAD_DIR", fake_uploads)
 
     db_module.init_db()
@@ -45,7 +48,9 @@ def client(test_db_path, monkeypatch):
 
     # 每个测试重置认证限流计数，防止跨用例误伤
     from routes.auth_routes import reset_auth_rate_limit
+    from routes.dev_feedback import reset_dev_feedback_rate_limit
     reset_auth_rate_limit()
+    reset_dev_feedback_rate_limit()
 
     # 必须在 DB 替换之后 import app
     from app import create_app

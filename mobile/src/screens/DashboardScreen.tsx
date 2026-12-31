@@ -354,6 +354,18 @@ export default function DashboardScreen() {
           </Text>
         </View>
 
+        {/* ✨ 问小趋势 — 快捷对话与产品反馈直达条 */}
+        <Pressable
+          onPress={() => navigation.navigate('AskTrend', { sourceRoute: '/today' })}
+          style={({ pressed }) => [styles.askTrendBar, pressed && { opacity: 0.85 }]}
+        >
+          <Text style={styles.askTrendIcon}>✨</Text>
+          <Text style={styles.askTrendPlaceholder} numberOfLines={1}>
+            问小趋势成绩/错题，或直接反馈界面问题…
+          </Text>
+          <Text style={styles.askTrendCta}>去问 →</Text>
+        </Pressable>
+
         {/* 下一笔 · 今晚数理伴学首屏入口（支持本机当观测台或一键切换为摄像头） */}
         <View style={styles.deskLaunchCard}>
           <View style={styles.deskLaunchTop}>
@@ -808,6 +820,17 @@ function ParentHome({
           </Text>
         </View>
 
+        <Pressable
+          onPress={() => onNavigate('AskTrend' as any)}
+          style={({ pressed }) => [styles.askTrendBar, pressed && { opacity: 0.85 }]}
+        >
+          <Text style={styles.askTrendIcon}>✨</Text>
+          <Text style={styles.askTrendPlaceholder} numberOfLines={1}>
+            问小趋势学习走势，或反馈界面与功能建议…
+          </Text>
+          <Text style={styles.askTrendCta}>去问 →</Text>
+        </Pressable>
+
         <DeskParentWeeklyCard theme="light" refreshKey={weeklyRefreshKey} />
 
         <GuardianAlerts />
@@ -1205,4 +1228,27 @@ const styles = StyleSheet.create({
     width: '47%',
   },
   parentLinkText: { fontSize: 13, color: colors.slate700 },
+  askTrendBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#F7F6F2',
+    borderColor: '#DFD8CA',
+    borderWidth: 1,
+    borderRadius: 14,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+    marginBottom: 14,
+  },
+  askTrendIcon: { fontSize: 16 },
+  askTrendPlaceholder: {
+    flex: 1,
+    fontSize: 13,
+    color: '#475569',
+  },
+  askTrendCta: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#115738',
+  },
 })

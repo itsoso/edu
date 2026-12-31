@@ -21,6 +21,8 @@ import { ToastProvider } from './src/components/Toast'
 import LoginScreen from './src/screens/LoginScreen'
 import RegisterScreen from './src/screens/RegisterScreen'
 import DashboardScreen from './src/screens/DashboardScreen'
+import AgentChatScreen from './src/screens/AgentChatScreen'
+import DevFeedbackScreen from './src/screens/DevFeedbackScreen'
 import MistakesScreen from './src/screens/MistakesScreen'
 import EssaysScreen from './src/screens/EssaysScreen'
 import ScanScreen from './src/screens/ScanScreen'
@@ -59,7 +61,7 @@ function MainTabs() {
     <Tab.Navigator
       screenOptions={{
         headerShown: false,
-        tabBarActiveTintColor: colors.brand,
+        tabBarActiveTintColor: '#115738',
         tabBarInactiveTintColor: colors.slate500,
         tabBarStyle: {
           backgroundColor: '#fff',
@@ -69,6 +71,11 @@ function MainTabs() {
         tabBarLabelStyle: { fontSize: 11 },
       }}
     >
+      <Tab.Screen
+        name="AskTrend"
+        component={AgentChatScreen}
+        options={{ title: '问趋势', tabBarIcon: tabIcon('✨') }}
+      />
       <Tab.Screen
         name="Home"
         component={DashboardScreen}
@@ -83,11 +90,6 @@ function MainTabs() {
         name="Practice"
         component={PracticeScreen}
         options={{ title: '训练', tabBarIcon: tabIcon('🏋️') }}
-      />
-      <Tab.Screen
-        name="Essays"
-        component={EssaysScreen}
-        options={{ title: '作文', tabBarIcon: tabIcon('✍️') }}
       />
       <Tab.Screen
         name="More"
@@ -114,6 +116,16 @@ function Router() {
       {user ? (
         <>
           <Stack.Screen name="MainTabs" component={MainTabs} />
+          <Stack.Screen
+            name="Essays"
+            component={EssaysScreen}
+            options={{ headerShown: true, title: '作文' }}
+          />
+          <Stack.Screen
+            name="DevFeedback"
+            component={DevFeedbackScreen}
+            options={{ headerShown: true, title: '产品反馈与进度' }}
+          />
           <Stack.Screen
             name="Plan"
             component={PlanScreen}

@@ -11,8 +11,10 @@ import signals from './lib/signals'
 import Login from './pages/Login'
 import Register from './pages/Register'
 import { PrivacyPage, SupportPage } from './pages/Legal'
+import DevFeedbackDrawer from './components/DevFeedbackDrawer'
 
 const Dashboard = lazy(() => import('./pages/Dashboard'))
+const AgentChat = lazy(() => import('./pages/AgentChat'))
 
 // 其余页面按需加载 (Recharts / ReactMarkdown 等大依赖会被拆到独立 chunk)
 const Trends = lazy(() => import('./pages/Trends'))
@@ -40,6 +42,7 @@ const Desk = lazy(() => import('./pages/Desk'))
 const DeskCamera = lazy(() => import('./pages/DeskCamera'))
 
 const navItems = [
+  { to: '/agent', label: '问小趋势', icon: '✨' },
   { to: '/', label: '今日', icon: '🏠', end: true },
   { to: '/explore', label: '探索实验室', icon: '🔬' },
   { to: '/growth', label: '成长', icon: '📈' },
@@ -62,7 +65,7 @@ const navItems = [
   { to: '/settings', label: '设置', icon: '⚙️' },
 ]
 
-const primaryNavItems = ['/', '/mistakes', '/practice', '/growth', '/me']
+const primaryNavItems = ['/agent', '/', '/mistakes', '/practice', '/me']
 
 export default function App() {
   const { user, loading } = useAuth()
@@ -237,6 +240,7 @@ function Shell() {
   const isDesktop = useIsDesktop()
   const location = useLocation()
   const [menuOpen, setMenuOpen] = useState(false)
+  const [feedbackOpen, setFeedbackOpen] = useState(false)
   const installPrompt = useInstallPrompt()
 
   const primaryItems = useMemo(
@@ -261,15 +265,24 @@ function Shell() {
               <div className="text-lg font-bold text-brand-700">小趋势</div>
               <div className="truncate text-xs text-slate-500">{userLabel}</div>
             </div>
-            <button
-              type="button"
-              onClick={() => setMenuOpen((open) => !open)}
-              className="inline-flex min-h-11 items-center justify-center rounded-full border border-slate-200 px-4 text-sm font-medium text-slate-700 shadow-sm"
-              aria-expanded={menuOpen}
-              aria-controls="mobile-more-panel"
-            >
-              更多
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setFeedbackOpen(true)}
+                className="inline-flex min-h-10 items-center justify-center rounded-full border border-[#D79358]/50 bg-[#FFFBF5] px-3 text-xs font-medium text-[#9A5D24]"
+              >
+                ✎ 反馈
+              </button>
+              <button
+                type="button"
+                onClick={() => setMenuOpen((open) => !open)}
+                className="inline-flex min-h-11 items-center justify-center rounded-full border border-slate-200 px-4 text-sm font-medium text-slate-700 shadow-sm"
+                aria-expanded={menuOpen}
+                aria-controls="mobile-more-panel"
+              >
+                更多
+              </button>
+            </div>
           </div>
           {installPrompt.visible && (
             <div className="border-t border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
@@ -313,6 +326,13 @@ function Shell() {
               </nav>
             </div>
             <div className="px-5 py-3 border-t border-slate-200 space-y-2">
+              <button
+                type="button"
+                onClick={() => setFeedbackOpen(true)}
+                className="w-full rounded-xl border border-[#D79358]/50 bg-[#FFFBF5] px-4 py-2.5 text-center text-xs font-medium text-[#9A5D24] transition hover:bg-[#FFF3E3]"
+              >
+                ✎ 产品反馈 / 提想法
+              </button>
               {authProvider === 'health' && healthIssuer && (
                 <a
                   href={healthIssuer}
@@ -382,6 +402,7 @@ function Shell() {
           <Suspense fallback={<PageLoading />}>
             <Routes>
               <Route path="/" element={<Dashboard />} />
+              <Route path="/agent" element={<AgentChat />} />
             <Route path="/explore" element={<Explore />} />
             <Route path="/growth" element={<GrowthHome />} />
             <Route path="/me" element={<MyHome />} />
@@ -445,6 +466,7 @@ function Shell() {
           </nav>
         </>
       )}
+      <DevFeedbackDrawer open={feedbackOpen} onClose={() => setFeedbackOpen(false)} />
     </div>
   )
 }

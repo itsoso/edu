@@ -11,7 +11,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import httpx
 from dotenv import load_dotenv
@@ -150,6 +150,269 @@ class LLMClient:
             return data["choices"][0]["message"]["content"].strip()
         except (KeyError, IndexError):
             raise LLMError(f"unexpected response: {json.dumps(data)[:200]}")
+
+    @staticmethod
+    def _normalize_tool_calls(raw_calls: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw_calls, list):
+            return []
+        normalized: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_calls):
+            if not isinstance(item, dict):
+                continue
+            fn = item.get("function") or {}
+            if not isinstance(fn, dict):
+                continue
+            name = str(fn.get("name") or "").strip()
+            if not name:
+                continue
+            args = fn.get("arguments")
+            if isinstance(args, dict):
+                args_str = json.dumps(args, ensure_ascii=False)
+            elif args is None:
+                args_str = "{}"
+            else:
+                args_str = str(args)
+            call_id = str(item.get("id") or f"call_{idx}_{int(time.time() * 1000)}")
+            normalized.append({
+                "id": call_id,
+                "type": "function",
+                "function": {"name": name, "arguments": args_str},
+            })
+        return normalized
+
+    def chat_with_tools(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        tool_choice: Any = "auto",
+        temperature: float = 0.3,
+        max_tokens: int = 2000,
+        timeout: float = 90.0,
+        max_retries: int = 2,
+        disable_thinking: bool = False,
+    ) -> dict[str, Any]:
+        """OpenAI-compatible function-calling completion (non-streaming)."""
+        if not self.configured():
+            raise LLMError("LLM not configured: set EDU_LLM_API_KEY")
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if tools:
+            payload["tools"] = tools
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
+        if disable_thinking:
+            payload["enable_thinking"] = False
+
+        url = f"{self.base_url}/chat/completions"
+        client = self._get_http_client()
+        data: Any = None
+        for attempt in range(max(0, max_retries) + 1):
+            try:
+                resp = client.post(url, json=payload, headers=self._headers(), timeout=timeout)
+                if resp.status_code == 400 and "enable_thinking" in payload:
+                    payload.pop("enable_thinking", None)
+                    resp = client.post(url, json=payload, headers=self._headers(), timeout=timeout)
+                if resp.status_code in _TRANSIENT_HTTP_STATUSES and attempt < max_retries:
+                    delay = _retry_delay_seconds(attempt, resp.headers.get("Retry-After"))
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                break
+            except _TRANSIENT_ERRORS as e:
+                if attempt < max_retries:
+                    delay = _retry_delay_seconds(attempt)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise LLMError(f"network: {e}")
+            except httpx.HTTPStatusError as e:
+                raise LLMError(f"gateway {e.response.status_code}: {e.response.text[:200]}")
+            except httpx.RequestError as e:
+                raise LLMError(f"network: {e}")
+
+        try:
+            choice = data["choices"][0]
+            msg = choice.get("message") or {}
+        except (KeyError, IndexError, TypeError):
+            raise LLMError(f"unexpected response: {json.dumps(data)[:200]}")
+        content = msg.get("content")
+        if isinstance(content, list):
+            content = "".join(
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, dict)
+            )
+        return {
+            "content": str(content or ""),
+            "tool_calls": self._normalize_tool_calls(msg.get("tool_calls")),
+            "finish_reason": choice.get("finish_reason"),
+            "usage": data.get("usage") if isinstance(data, dict) else None,
+        }
+
+    def chat_stream_with_tools(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        tool_choice: Any = "auto",
+        temperature: float = 0.3,
+        max_tokens: int = 2000,
+        timeout: float = 90.0,
+        max_retries: int = 1,
+        disable_thinking: bool = False,
+    ) -> Iterator[dict[str, Any]]:
+        """OpenAI-compatible SSE streaming completion supporting both text deltas and tool_calls.
+
+        Yields:
+            {"type": "delta", "text": "..."}
+            {"type": "done", "content": "...", "tool_calls": [...], "finish_reason": "..."}
+        """
+        if not self.configured():
+            raise LLMError("LLM not configured: set EDU_LLM_API_KEY")
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+        if tools:
+            payload["tools"] = tools
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
+        if disable_thinking:
+            payload["enable_thinking"] = False
+
+        url = f"{self.base_url}/chat/completions"
+        client = self._get_http_client()
+        emitted_any = False
+
+        for attempt in range(max(0, max_retries) + 1):
+            content_parts: list[str] = []
+            tc_acc: dict[int, dict[str, Any]] = {}
+            finish_reason: str | None = None
+            retry_without_thinking = False
+            retry_transient = False
+            retry_delay = 0.0
+
+            try:
+                with client.stream(
+                    "POST", url, json=payload, headers=self._headers(), timeout=timeout
+                ) as resp:
+                    if resp.status_code == 400 and "enable_thinking" in payload and not emitted_any:
+                        payload.pop("enable_thinking", None)
+                        retry_without_thinking = True
+                    elif (
+                        resp.status_code in _TRANSIENT_HTTP_STATUSES
+                        and attempt < max_retries
+                        and not emitted_any
+                    ):
+                        retry_delay = _retry_delay_seconds(attempt, resp.headers.get("Retry-After"))
+                        retry_transient = True
+                    else:
+                        if resp.status_code >= 400:
+                            err_body = resp.read().decode("utf-8", errors="replace")[:200]
+                            raise LLMError(f"gateway {resp.status_code}: {err_body}")
+
+                        ctype = (resp.headers.get("content-type") or "").lower()
+                        if "application/json" in ctype and "text/event-stream" not in ctype:
+                            # 某些兼容网关即使传 stream=True 也直接回 JSON
+                            raw_body = resp.read().decode("utf-8", errors="replace")
+                            data = json.loads(raw_body)
+                            choice = data["choices"][0]
+                            msg = choice.get("message") or {}
+                            text = str(msg.get("content") or "")
+                            if text:
+                                emitted_any = True
+                                yield {"type": "delta", "text": text}
+                            yield {
+                                "type": "done",
+                                "content": text,
+                                "tool_calls": self._normalize_tool_calls(msg.get("tool_calls")),
+                                "finish_reason": choice.get("finish_reason"),
+                            }
+                            return
+
+                        for raw_line in resp.iter_lines():
+                            line = (raw_line or "").strip()
+                            if not line or line.startswith(":"):
+                                continue
+                            if not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            choices = chunk.get("choices")
+                            if not isinstance(choices, list) or not choices:
+                                continue
+                            c0 = choices[0]
+                            if not isinstance(c0, dict):
+                                continue
+                            if c0.get("finish_reason"):
+                                finish_reason = str(c0["finish_reason"])
+                            delta = c0.get("delta")
+                            if not isinstance(delta, dict):
+                                continue
+                            delta_text = delta.get("content")
+                            if isinstance(delta_text, str) and delta_text:
+                                emitted_any = True
+                                content_parts.append(delta_text)
+                                yield {"type": "delta", "text": delta_text}
+                            delta_tcs = delta.get("tool_calls")
+                            if isinstance(delta_tcs, list):
+                                for tc in delta_tcs:
+                                    if not isinstance(tc, dict):
+                                        continue
+                                    idx = int(tc.get("index", len(tc_acc)))
+                                    slot = tc_acc.setdefault(
+                                        idx,
+                                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                                    )
+                                    if tc.get("id"):
+                                        slot["id"] = str(tc["id"])
+                                    fn = tc.get("function")
+                                    if isinstance(fn, dict):
+                                        if fn.get("name"):
+                                            slot["function"]["name"] += str(fn["name"])
+                                        if fn.get("arguments"):
+                                            slot["function"]["arguments"] += str(fn["arguments"])
+            except _TRANSIENT_ERRORS as e:
+                if attempt < max_retries and not emitted_any:
+                    delay = _retry_delay_seconds(attempt)
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+                raise LLMError(f"network: {e}")
+            except LLMError:
+                raise
+            except httpx.RequestError as e:
+                raise LLMError(f"network: {e}")
+
+            if retry_without_thinking:
+                # 去掉 enable_thinking 后再发一次
+                continue
+            if retry_transient:
+                if retry_delay > 0:
+                    time.sleep(retry_delay)
+                continue
+
+            ordered_calls = [tc_acc[k] for k in sorted(tc_acc.keys())]
+            yield {
+                "type": "done",
+                "content": "".join(content_parts),
+                "tool_calls": self._normalize_tool_calls(ordered_calls),
+                "finish_reason": finish_reason,
+            }
+            return
 
     # -------- 辅助: 图片转 data URL --------
     @staticmethod

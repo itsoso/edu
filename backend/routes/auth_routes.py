@@ -320,12 +320,13 @@ def delete_me():
             mistake_images = [r["image_path"] for r in rows if r["image_path"]]
         conn.execute("DELETE FROM users WHERE id = ?", (deleted_uid,))
 
-    # 同步清理该账号在磁盘上的全部私有上传文件（试卷原图、作文照片、日记音视频、错题原图）
+    # 同步清理该账号在磁盘上的全部私有上传文件（试卷原图、作文照片、日记音视频、错题原图、反馈截图）
     if deleted_uid is not None:
         for d in (
             constants.UPLOAD_DIR / str(deleted_uid),
             constants.ESSAY_UPLOAD_DIR / str(deleted_uid),
             constants.JOURNAL_UPLOAD_DIR / str(deleted_uid),
+            constants.DEV_FEEDBACK_UPLOAD_DIR / str(deleted_uid),
         ):
             if d.exists():
                 shutil.rmtree(d, ignore_errors=True)

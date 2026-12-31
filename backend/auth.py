@@ -182,6 +182,17 @@ VIEWER_READ_ENDPOINTS = frozenset({
     'uploads.get_upload_preview', 'reports.list_monthly_reports', 'reports.get_monthly_report',
     'assignments.list_assignments', 'profile.get_my_profile',
     'profile.get_my_profile_history', 'profile.get_profile_version',
+    'agent_chat.bootstrap', 'agent_chat.list_conversations', 'agent_chat.list_messages',
+    'dev_feedback.list_my_dev_feedback',
+})
+
+# Viewers (parents under Health SSO) may chat read-only with the learning agent and submit/reply
+# to their own product feedback (scoped strictly to actor_user_id; never mutating student learning data).
+VIEWER_SELF_INTERACTION_ENDPOINTS = frozenset({
+    'agent_chat.chat_stream',
+    'agent_chat.delete_conversation',
+    'dev_feedback.create_dev_feedback',
+    'dev_feedback.reply_dev_feedback',
 })
 
 # ---------- 装饰器 ----------
@@ -198,9 +209,14 @@ def login_required(fn):
             import health_sso
             g.read_only = (health_sso.enabled()
                            and user['id'] in health_sso.config()['viewers'].values())
-            if g.read_only and (request.method not in {'GET', 'HEAD'}
-                                or request.endpoint not in VIEWER_READ_ENDPOINTS):
-                return jsonify(error='read_only_account'), 403
+            if g.read_only:
+                is_allowed_read = (
+                    request.method in {'GET', 'HEAD'}
+                    and request.endpoint in VIEWER_READ_ENDPOINTS
+                )
+                is_allowed_self = request.endpoint in VIEWER_SELF_INTERACTION_ENDPOINTS
+                if not (is_allowed_read or is_allowed_self):
+                    return jsonify(error='read_only_account'), 403
             g.current_user = user
             g.owner_id = get_owner_student_id(user)
         return fn(*args, **kwargs)

@@ -1,6 +1,6 @@
 project:
   id: edu
-  name: 下一笔 (EduMobile)
+  name: 小趋势 (edu)
   slug: edu
 repo:
   default_branch: main
@@ -25,6 +25,13 @@ cluster:
   - mobile/node_modules
 feedback:
   backend_url: https://edu.executor.life
+  admin_list_path: /api/admin/dev-feedback
+  admin_ack_path: /api/admin/dev-feedback/{id}/ack
+  admin_status_path: /api/admin/dev-feedback/{id}/status
+  events_path: /api/admin/dev-feedback/events
+  login_path: /api/auth/token-login
+  token_env: EDU_REVA_HUB_TOKEN
+  token_file: ~/.local/share/reva-hub/tokens/edu.token
 ci:
   scoped_cmd:
   - python3
@@ -45,6 +52,10 @@ router:
   - backend/auth.py
   - backend/app.py
   - backend/db.py
+  - backend/agent_chat.py
+  - backend/dev_feedback_service.py
+  - backend/routes/agent_chat.py
+  - backend/routes/dev_feedback.py
   - backend/desk_models.py
   - backend/desk_store.py
   - backend/routes/desk.py

@@ -54,6 +54,8 @@ from routes.schedule import bp as schedule_bp
 from routes.assignments import bp as assignments_bp
 from routes.user_export import bp as user_export_bp
 from routes.desk import bp as desk_bp
+from routes.agent_chat import bp as agent_chat_bp
+from routes.dev_feedback import bp as dev_feedback_bp, HUB_ADMIN_WRITE_ENDPOINTS
 
 
 def create_app() -> Flask:
@@ -115,6 +117,11 @@ def create_app() -> Flask:
         token = _extract_bearer_token()
         if token and (verify_health_token(token) is not None or verify_review_demo_token(token) is not None):
             return None
+        # Dedicated static high-entropy reva-hub admin token is accepted only on admin dev-feedback write endpoints.
+        if token and request.endpoint in HUB_ADMIN_WRITE_ENDPOINTS:
+            from dev_feedback_service import verify_hub_admin_token
+            if verify_hub_admin_token(token):
+                return None
         try:
             origin = health_sso.config()['origin']
         except ValueError:
@@ -142,7 +149,8 @@ def create_app() -> Flask:
                admin_stats_bp, reflections_bp, goals_bp, journal_media_bp,
                essays_bp, signals_bp, profile_bp, agent_bp, feynman_bp,
                reflector_bp, curator_bp, coach_bp, guardian_bp, schedule_bp,
-               assignments_bp, user_export_bp, desk_bp):
+               assignments_bp, user_export_bp, desk_bp,
+               agent_chat_bp, dev_feedback_bp):
         app.register_blueprint(bp)
 
     # 启动后台清理 daemon (30 天前的试卷原图). 幂等, 多 worker 每个进程自己起.

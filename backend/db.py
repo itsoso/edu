@@ -713,6 +713,89 @@ CREATE TABLE IF NOT EXISTS desk_vocab (
 );
 CREATE INDEX IF NOT EXISTS idx_desk_vocab_owner
     ON desk_vocab(owner_user_id, mastered, updated_at DESC);
+
+-- ====================== 小趋势统一学习 Agent 与产品反馈闭环 ======================
+
+-- 1. Agent 对话会话 (按实际发言人 actor_user_id 隔离, owner_user_id 指向被查询的学生)
+CREATE TABLE IF NOT EXISTS agent_conversations (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_user_id   INTEGER NOT NULL,
+    owner_user_id   INTEGER NOT NULL,
+    title           TEXT    NOT NULL DEFAULT '新对话',
+    last_message_at TEXT    DEFAULT CURRENT_TIMESTAMP,
+    created_at      TEXT    DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (actor_user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS ix_agent_conv_actor_last
+    ON agent_conversations (actor_user_id, last_message_at DESC);
+
+-- 2. Agent 对话消息 (含脱敏工具调用摘要与持久化内联卡片)
+CREATE TABLE IF NOT EXISTS agent_messages (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id INTEGER NOT NULL,
+    client_turn_id  TEXT,
+    role            TEXT    NOT NULL CHECK(role IN ('user', 'assistant')),
+    content         TEXT    NOT NULL DEFAULT '',
+    cards_json      TEXT,
+    tool_trace_json TEXT,
+    run_id          TEXT,
+    created_at      TEXT    DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (conversation_id) REFERENCES agent_conversations(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS ix_agent_msg_conv_id
+    ON agent_messages (conversation_id, id ASC);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_agent_msg_turn_role
+    ON agent_messages (conversation_id, client_turn_id, role)
+    WHERE client_turn_id IS NOT NULL;
+
+-- 3. 学习数据写入确认卡 (Tier 2 WriteIntent, 10 分钟过期)
+CREATE TABLE IF NOT EXISTS edu_write_intents (
+    id              TEXT    PRIMARY KEY,
+    actor_user_id   INTEGER NOT NULL,
+    owner_user_id   INTEGER NOT NULL,
+    conversation_id INTEGER,
+    action_type     TEXT    NOT NULL,
+    payload_json    TEXT    NOT NULL,
+    plan_hash       TEXT    NOT NULL,
+    status          TEXT    NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','confirmed','cancelled','expired')),
+    receipt_json    TEXT,
+    expires_at      TEXT    NOT NULL,
+    confirmed_at    TEXT,
+    created_at      TEXT    DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (actor_user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS ix_edu_wi_actor_status
+    ON edu_write_intents (actor_user_id, status, created_at DESC);
+
+-- 4. 产品开发反馈与共创队列 (对齐 reva-hub backend_sync 协议, 图片存私有文件目录不塞爆 SQLite)
+CREATE TABLE IF NOT EXISTS dev_feedback_items (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor_user_id       INTEGER NOT NULL,
+    actor_role          TEXT    NOT NULL,
+    category            TEXT    NOT NULL DEFAULT 'bug' CHECK(category IN ('bug','ui','ux','idea')),
+    surface             TEXT    NOT NULL DEFAULT 'mobile' CHECK(surface IN ('mobile','web')),
+    route               TEXT    NOT NULL DEFAULT '',
+    description         TEXT    NOT NULL,
+    screenshot_mime     TEXT,
+    screenshot_path     TEXT,
+    extra_images_json   TEXT,
+    app_diagnostics     TEXT,
+    network_breadcrumbs TEXT,
+    error_breadcrumbs   TEXT,
+    extra_context       TEXT,
+    feedback_status     TEXT    NOT NULL DEFAULT 'pending' CHECK(feedback_status IN ('pending','acked')),
+    hub_request_id      TEXT,
+    acked_at            TEXT,
+    created_at          TEXT    DEFAULT CURRENT_TIMESTAMP,
+    updated_at          TEXT    DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (actor_user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS ix_dev_fb_status_updated
+    ON dev_feedback_items (feedback_status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS ix_dev_fb_actor_created
+    ON dev_feedback_items (actor_user_id, created_at DESC);
 """
 
 
