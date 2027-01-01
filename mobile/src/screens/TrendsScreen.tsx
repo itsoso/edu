@@ -11,6 +11,7 @@ import {
   TextInput,
 } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
+import { useNavigation } from '@react-navigation/native'
 import { LineChart } from 'react-native-gifted-charts'
 import { api, Exam } from '../lib/api'
 import { useAuth } from '../lib/auth'
@@ -59,6 +60,7 @@ function shortDate(iso: string | null, fallback: string): string {
 }
 
 export default function TrendsScreen() {
+  const navigation = useNavigation<any>()
   const { user } = useAuth()
   const isParent = user?.role === 'parent'
   const { usableWidth, hPadding } = useResponsive()
@@ -206,15 +208,35 @@ export default function TrendsScreen() {
             <Text style={styles.title}>成绩趋势</Text>
             <Text style={styles.subtitle}>{exams.length} 次考试记录</Text>
           </View>
-          {!isParent && (
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
             <Pressable
-              onPress={() => setShowAdd(true)}
-              style={styles.addBtn}
+              onPress={() =>
+                navigation.navigate('MainTabs', {
+                  screen: 'AskTrend',
+                  params: {
+                    sourceRoute: '/trends',
+                    autoSend: true,
+                    promptNonce: Date.now(),
+                    initialPrompt:
+                      '帮我深度解读最近几次考试的成绩趋势，指出退步学科、进步亮点和下阶段最优先的提分突破口',
+                  },
+                })
+              }
+              style={styles.askTrendBtn}
               hitSlop={6}
             >
-              <Text style={styles.addBtnText}>+ 录入</Text>
+              <Text style={styles.askTrendBtnText}>✨ 解读</Text>
             </Pressable>
-          )}
+            {!isParent && (
+              <Pressable
+                onPress={() => setShowAdd(true)}
+                style={styles.addBtn}
+                hitSlop={6}
+              >
+                <Text style={styles.addBtnText}>+ 录入</Text>
+              </Pressable>
+            )}
+          </View>
         </View>
 
         {error ? <Text style={styles.errorText}>{error}</Text> : null}
@@ -521,6 +543,15 @@ const styles = StyleSheet.create({
     borderRadius: 8,
   },
   addBtnText: { color: '#fff', fontSize: 14, fontWeight: '600' },
+  askTrendBtn: {
+    backgroundColor: '#F7F6F2',
+    borderColor: '#BBD8C7',
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    borderRadius: 8,
+  },
+  askTrendBtnText: { color: '#115738', fontSize: 12.5, fontWeight: '700' },
 
   errorText: {
     color: colors.red500,

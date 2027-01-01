@@ -224,6 +224,22 @@ export default function Dashboard() {
         </p>
       </div>
 
+      {/* ✨ 问小趋势 — 快捷对话与产品反馈直达条 */}
+      <Link
+        to="/agent?route=/today"
+        className="flex items-center justify-between gap-3 rounded-2xl border border-[#DFD8CA] bg-[#F7F6F2] px-4 py-3 text-sm transition hover:border-[#115738] hover:shadow-sm"
+      >
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="text-base">✨</span>
+          <span className="truncate text-slate-600">
+            {isParent
+              ? '问小趋势近期成绩走势，或随时反馈界面与功能建议…'
+              : '问小趋势成绩/错题、拍一道题找思路，或反馈界面问题…'}
+          </span>
+        </div>
+        <span className="shrink-0 font-semibold text-[#115738]">去问 →</span>
+      </Link>
+
       {/* P7 Guardian — 异常监控提示 */}
       <GuardianAlerts />
 

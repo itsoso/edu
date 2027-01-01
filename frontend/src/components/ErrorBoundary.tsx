@@ -1,4 +1,5 @@
 import React, { Component, type ErrorInfo, type ReactNode } from 'react'
+import { recordErrorBreadcrumb } from '../lib/devFeedbackContext'
 
 export function isChunkLoadError(error: unknown): boolean {
   const msg = error instanceof Error ? `${error.name} ${error.message}` : String(error ?? '')
@@ -30,6 +31,12 @@ export default class ErrorBoundary extends Component<Props, State> {
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error('[Edu ErrorBoundary]', error, info.componentStack)
+    recordErrorBreadcrumb({
+      name: error?.name || 'ReactError',
+      message: error?.message || String(error || 'Unknown render error'),
+      route: typeof window !== 'undefined' ? window.location.pathname : undefined,
+      code: isChunkLoadError(error) ? 'chunk_load_error' : 'react_error_boundary',
+    })
   }
 
   handleRetry = () => {

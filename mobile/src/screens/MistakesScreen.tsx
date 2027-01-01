@@ -895,6 +895,19 @@ function ExpandedDetail({
       />
 
       <View style={styles.actionRow}>
+        <Pressable
+          onPress={() =>
+            navigation.navigate('AskTrend', {
+              sourceRoute: '/mistakes',
+              autoSend: true,
+              promptNonce: Date.now(),
+              initialPrompt: `帮我分析一下我的${mistake.subject}错题（#${mistake.id}${mistake.knowledge_point ? `，${mistake.knowledge_point}` : ''}），讲清核心思路并告诉我怎么避免再错`,
+            })
+          }
+          style={[styles.actionBtn, styles.actionBtnAsk]}
+        >
+          <Text style={styles.actionBtnAskText}>✨ 问小趋势</Text>
+        </Pressable>
         {isStudent && (
           <Pressable
             onPress={() =>
@@ -1154,6 +1167,8 @@ const styles = StyleSheet.create({
     borderColor: '#e9d5ff',
   },
   actionBtnFeynmanText: { fontSize: 12, color: '#7c3aed', fontWeight: '500' },
+  actionBtnAsk: { backgroundColor: '#F7F6F2', borderColor: '#BBD8C7' },
+  actionBtnAskText: { fontSize: 12, color: '#115738', fontWeight: '700' },
   actionBtnRedo: {
     backgroundColor: '#ecfdf5',
     borderColor: '#6ee7b7',

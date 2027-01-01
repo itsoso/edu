@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { useLocation } from 'react-router-dom'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useLocation, useSearchParams } from 'react-router-dom'
 import {
   api,
   type AgentBootstrap,
@@ -32,10 +32,15 @@ function makeTurnId(): string {
 
 export default function AgentChat() {
   const location = useLocation()
+  const [searchParams, setSearchParams] = useSearchParams()
   const [bootstrap, setBootstrap] = useState<AgentBootstrap | null>(null)
   const [conversations, setConversations] = useState<AgentConversation[]>([])
+  const [convSearch, setConvSearch] = useState('')
+  const [renamingId, setRenamingId] = useState<number | null>(null)
+  const [renameText, setRenameText] = useState('')
   const [activeConvId, setActiveConvId] = useState<number | null>(null)
   const [messages, setMessages] = useState<LocalMessage[]>([])
+  const [followups, setFollowups] = useState<string[]>([])
   const [input, setInput] = useState('')
   const [attachedImage, setAttachedImage] = useState<{ dataUrl: string; name: string } | null>(null)
   const [sending, setSending] = useState(false)
@@ -53,6 +58,8 @@ export default function AgentChat() {
   const [attentionItems, setAttentionItems] = useState<DevFeedbackItem[]>([])
   const abortRef = useRef<AbortController | null>(null)
   const turnGenRef = useRef(0)
+  const sourceRouteRef = useRef(sanitizeRoute(searchParams.get('route') || '') || '/agent')
+  const consumedQueryPromptRef = useRef(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
 
@@ -79,7 +86,46 @@ export default function AgentChat() {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
-  }, [messages, stageLabel])
+  }, [messages, stageLabel, followups])
+
+  // 消费来自错题本/成绩趋势/首页的深链 ?prompt=...&route=...&autosend=1
+  useEffect(() => {
+    if (consumedQueryPromptRef.current) return
+    const qRoute = sanitizeRoute(searchParams.get('route') || '')
+    if (qRoute) sourceRouteRef.current = qRoute
+    const qPrompt = (searchParams.get('prompt') || '').trim()
+    const autoSend = searchParams.get('autosend') === '1'
+    if (!qPrompt) return
+    consumedQueryPromptRef.current = true
+    setSearchParams({}, { replace: true })
+    if (autoSend) {
+      void handleSend(qPrompt)
+    } else {
+      setInput(qPrompt)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams])
+
+  const filteredConversations = useMemo(() => {
+    const q = convSearch.trim().toLowerCase()
+    if (!q) return conversations
+    return conversations.filter((c) => c.title.toLowerCase().includes(q))
+  }, [conversations, convSearch])
+
+  async function commitRename(cid: number) {
+    const nextTitle = renameText.trim().slice(0, 40)
+    if (!nextTitle) {
+      setRenamingId(null)
+      return
+    }
+    try {
+      const updated = await api.renameAgentConversation(cid, nextTitle)
+      setConversations((prev) => prev.map((c) => (c.id === cid ? { ...c, title: updated.title } : c)))
+      setRenamingId(null)
+    } catch (e) {
+      setError(e instanceof Error ? `重命名失败：${e.message}` : '重命名失败，请重试')
+    }
+  }
 
   async function selectConversation(cid: number) {
     turnGenRef.current += 1
@@ -89,6 +135,7 @@ export default function AgentChat() {
     setStageLabel('')
     setError('')
     setLastAttempt(null)
+    setFollowups([])
     setActiveConvId(cid)
     setHistoryOpen(false)
     try {
@@ -116,6 +163,7 @@ export default function AgentChat() {
     setError('')
     setLastAttempt(null)
     setAttachedImage(null)
+    setFollowups([])
     setActiveConvId(null)
     setMessages([])
     setHistoryOpen(false)
@@ -199,6 +247,7 @@ export default function AgentChat() {
     setInput('')
     setAttachedImage(null)
     setError('')
+    setFollowups([])
     setLastAttempt({ text, image: imgDataUrl, userKey, asstKey })
     setSending(true)
     setStageLabel(imgDataUrl ? '正在看图分析…' : '小趋势正在思考…')
@@ -232,7 +281,7 @@ export default function AgentChat() {
           message: text,
           image_base64: imgDataUrl || undefined,
           surface: 'web',
-          current_route: sanitizeRoute(location.pathname) || '/agent',
+          current_route: sourceRouteRef.current || sanitizeRoute(location.pathname) || '/agent',
         },
         (ev) => {
           if (gen !== turnGenRef.current) return
@@ -255,6 +304,9 @@ export default function AgentChat() {
           } else if (ev.event === 'done') {
             setStageLabel('')
             setLastAttempt(null)
+            if (Array.isArray(ev.data?.followups)) {
+              setFollowups(ev.data.followups.filter((x: unknown): x is string => typeof x === 'string'))
+            }
             const finalText = typeof ev.data?.content === 'string' ? ev.data.content : undefined
             const finalCards = Array.isArray(ev.data?.cards) ? (ev.data.cards as AgentCard[]) : undefined
             setMessages((prev) =>
@@ -337,10 +389,23 @@ export default function AgentChat() {
           </button>
         </div>
         <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {conversations.length === 0 ? (
-            <div className="px-3 py-6 text-center text-xs text-slate-400">暂无历史对话</div>
+          {conversations.length > 4 && (
+            <div className="px-1 pb-1.5">
+              <input
+                type="text"
+                value={convSearch}
+                onChange={(e) => setConvSearch(e.target.value)}
+                placeholder="筛选历史对话…"
+                className="w-full rounded-lg border border-[#E5E0D5] bg-[#F7F6F2] px-2.5 py-1 text-xs text-slate-700 outline-none focus:border-[#115738] focus:bg-white"
+              />
+            </div>
+          )}
+          {filteredConversations.length === 0 ? (
+            <div className="px-3 py-6 text-center text-xs text-slate-400">
+              {conversations.length === 0 ? '暂无历史对话' : '没有匹配的对话'}
+            </div>
           ) : (
-            conversations.map((c) => (
+            filteredConversations.map((c) => (
               <div
                 key={c.id}
                 className={`group flex items-center justify-between rounded-xl px-3 py-2 text-xs transition ${
@@ -349,21 +414,50 @@ export default function AgentChat() {
                     : 'text-slate-600 hover:bg-slate-100'
                 }`}
               >
-                <button
-                  type="button"
-                  onClick={() => void selectConversation(c.id)}
-                  className="min-w-0 flex-1 truncate text-left"
-                >
-                  {c.title}
-                </button>
-                <button
-                  type="button"
-                  aria-label="删除对话"
-                  onClick={() => void handleDeleteConversation(c.id)}
-                  className="ml-1 hidden rounded px-1 text-slate-400 hover:text-red-600 group-hover:inline-block"
-                >
-                  ✕
-                </button>
+                {renamingId === c.id ? (
+                  <input
+                    autoFocus
+                    type="text"
+                    maxLength={40}
+                    value={renameText}
+                    onChange={(e) => setRenameText(e.target.value)}
+                    onBlur={() => void commitRename(c.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') void commitRename(c.id)
+                      if (e.key === 'Escape') setRenamingId(null)
+                    }}
+                    className="min-w-0 flex-1 rounded border border-[#115738] bg-white px-1.5 py-0.5 text-xs text-slate-800 outline-none"
+                  />
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void selectConversation(c.id)}
+                      className="min-w-0 flex-1 truncate text-left"
+                    >
+                      {c.title}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="重命名对话"
+                      onClick={() => {
+                        setRenamingId(c.id)
+                        setRenameText(c.title)
+                      }}
+                      className="ml-1 hidden rounded px-1 text-slate-400 hover:text-[#115738] group-hover:inline-block"
+                    >
+                      ✎
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="删除对话"
+                      onClick={() => void handleDeleteConversation(c.id)}
+                      className="ml-0.5 hidden rounded px-1 text-slate-400 hover:text-red-600 group-hover:inline-block"
+                    >
+                      ✕
+                    </button>
+                  </>
+                )}
               </div>
             ))
           )}
@@ -572,6 +666,21 @@ export default function AgentChat() {
                 <div className="inline-flex items-center gap-2 rounded-full border border-[#DFD8CA] bg-white px-3.5 py-1.5 text-xs text-[#115738] shadow-sm">
                   <span className="h-2 w-2 animate-pulse rounded-full bg-[#D79358]" />
                   {stageLabel}
+                </div>
+              )}
+
+              {!sending && followups.length > 0 && (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {followups.map((q) => (
+                    <button
+                      key={q}
+                      type="button"
+                      onClick={() => void handleSend(q)}
+                      className="rounded-full border border-[#115738]/25 bg-white px-3.5 py-1.5 text-xs font-medium text-[#115738] shadow-sm transition hover:border-[#115738] hover:bg-[#115738]/5"
+                    >
+                      ✨ {q}
+                    </button>
+                  ))}
                 </div>
               )}
             </div>

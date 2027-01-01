@@ -260,6 +260,7 @@ def test_agent_stream_tool_loop_draft_dev_feedback_zero_db_write_and_idempotency
     done_payload = events[-1]["data"]
     cid = done_payload["conversation_id"]
     assert len(done_payload["cards"]) == 1
+    assert isinstance(done_payload.get("followups"), list) and len(done_payload["followups"]) >= 1
     draft_card = done_payload["cards"][0]
     assert draft_card["card_type"] == "dev_feedback_draft"
     assert draft_card["route"] == "/mistakes"

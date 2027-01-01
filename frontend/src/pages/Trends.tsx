@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { Link, useInRouterContext } from 'react-router-dom'
 import { useIsDesktop } from '../hooks/useMediaQuery'
 import {
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
@@ -35,6 +36,7 @@ function makeEmptyForm(): AddForm {
 
 export default function Trends() {
   const isDesktop = useIsDesktop()
+  const inRouter = useInRouterContext()
   const [exams, setExams] = useState<Exam[]>([])
   const [insight, setInsight] = useState<LatestExamInsight | null>(null)
   const [insightError, setInsightError] = useState<string | null>(null)
@@ -128,12 +130,31 @@ export default function Trends() {
     <div className="space-y-6">
       <div className="flex items-center justify-between flex-wrap gap-3">
         <h1 className="text-2xl font-bold">成绩趋势</h1>
-        <button
-          onClick={() => setShowAdd((v) => !v)}
-          className="px-4 py-2 bg-brand-600 text-white rounded hover:bg-brand-700"
-        >
-          {showAdd ? '取消' : '+ 录入新成绩'}
-        </button>
+        <div className="flex items-center gap-2">
+          {inRouter ? (
+            <Link
+              to={`/agent?route=/trends&autosend=1&prompt=${encodeURIComponent(
+                '帮我深度解读最近几次考试的成绩趋势，指出退步学科、进步亮点和下阶段最优先的提分突破口'
+              )}`}
+              className="px-3.5 py-2 rounded-xl border border-[#DFD8CA] bg-[#F7F6F2] text-sm font-medium text-[#115738] hover:border-[#115738] transition"
+            >
+              ✨ 让小趋势解读走势
+            </Link>
+          ) : (
+            <a
+              href="/agent?route=/trends"
+              className="px-3.5 py-2 rounded-xl border border-[#DFD8CA] bg-[#F7F6F2] text-sm font-medium text-[#115738]"
+            >
+              ✨ 让小趋势解读走势
+            </a>
+          )}
+          <button
+            onClick={() => setShowAdd((v) => !v)}
+            className="px-4 py-2 bg-brand-600 text-white rounded hover:bg-brand-700"
+          >
+            {showAdd ? '取消' : '+ 录入新成绩'}
+          </button>
+        </div>
       </div>
 
       {showAdd && (

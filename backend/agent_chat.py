@@ -780,6 +780,57 @@ class ToolGateway:
         return {"ok": True, "count": len(items), "items": items}
 
 
+def _build_tool_followups(
+    tool_trace: list[dict[str, Any]],
+    emitted_cards: list[dict[str, Any]],
+    *,
+    is_parent: bool,
+) -> list[str]:
+    """基于本轮已执行的结构化工具与卡片类型生成下一步建议胶囊（纯确定性 UI 推荐，零正则意图分类）."""
+    suggestions: list[str] = []
+    seen: set[str] = set()
+
+    def _add(text: str) -> None:
+        if text not in seen and len(suggestions) < 3:
+            seen.add(text)
+            suggestions.append(text)
+
+    card_types = {str(c.get("card_type") or "") for c in emitted_cards if isinstance(c, dict)}
+    if "dev_feedback_draft" in card_types:
+        _add("查看我之前提交的产品反馈进度")
+
+    for t in tool_trace:
+        if not t.get("ok"):
+            continue
+        tool = t.get("tool")
+        dim = t.get("dimension")
+        if tool == "edu_query":
+            if dim == "mistakes":
+                if not is_parent:
+                    _add("帮我挑 1 道最该优先重练的错题")
+                    _add("帮我整理周末纯净重做卷")
+                else:
+                    _add("看看最近几次考试的成绩趋势")
+            elif dim == "exams_trend":
+                _add("哪一科目前最容易提分？")
+                if not is_parent:
+                    _add("帮我定一个本周提分目标")
+            elif dim == "plan_tasks" and not is_parent:
+                _add("今天先做哪项任务最高效？")
+                _add("帮我把刚完成的任务打卡")
+            elif dim == "desk_summary":
+                if not is_parent:
+                    _add("帮我看看哪些知识点需要复习")
+                else:
+                    _add("孩子最近未掌握的错题主要在哪些学科？")
+            elif dim == "overview":
+                _add("帮我看看最近未掌握的错题")
+        elif tool == "edu_search_methods" and not is_parent:
+            _add("用费曼讲题检验一下这个方法")
+
+    return suggestions
+
+
 # ---------------------------------------------------------------------------
 # 主对话流式执行循环 (SSE Event Generator)
 # ---------------------------------------------------------------------------
@@ -1045,6 +1096,12 @@ def run_agent_turn_stream(
             (now_iso_utc(), cid),
         )
 
+    followups = _build_tool_followups(
+        tool_trace,
+        gateway.emitted_cards,
+        is_parent=str(actor_user.get("role") or "") == "parent",
+    )
+
     yield {
         "event": "done",
         "data": {
@@ -1053,5 +1110,6 @@ def run_agent_turn_stream(
             "content": final_content,
             "cards": gateway.emitted_cards,
             "tool_trace": tool_trace,
+            "followups": followups,
         },
     }

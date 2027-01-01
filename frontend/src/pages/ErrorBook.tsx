@@ -617,6 +617,14 @@ export default function ErrorBook() {
                   />
                 </div>
                 <div className="flex flex-col gap-1">
+                  <Link
+                    to={`/agent?route=/mistakes&autosend=1&prompt=${encodeURIComponent(
+                      `帮我分析一下我的${m.subject}错题（#${m.id}${m.knowledge_point ? `，${m.knowledge_point}` : ''}），讲清核心思路并告诉我怎么避免再错`
+                    )}`}
+                    className="text-xs px-2 py-1 border border-[#DFD8CA] bg-[#F7F6F2] text-[#115738] font-medium rounded hover:border-[#115738] whitespace-nowrap text-center"
+                  >
+                    ✨ 问小趋势
+                  </Link>
                   {isStudent && (m.subject === '数学' || m.subject === '科学') && (
                     <Link
                       to={`/desk?redo_mistake=${m.id}&redo_mode=fading_1`}

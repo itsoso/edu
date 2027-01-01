@@ -6,6 +6,7 @@ import { sanitizeNextPath } from './healthAuth'
 import { useIsDesktop } from './hooks/useMediaQuery'
 import { useInstallPrompt } from './hooks/useInstallPrompt'
 import signals from './lib/signals'
+import { recordErrorBreadcrumb } from './lib/devFeedbackContext'
 
 // Login / Register 保持同步加载, Dashboard 及重型功能页按需懒加载, 保证 /login 与 /desk/camera 首屏最小最快
 import Login from './pages/Login'
@@ -88,12 +89,33 @@ export default function App() {
     const onBeforeUnload = () => {
       signals.endSession(true)
     }
+    const onWindowError = (ev: ErrorEvent) => {
+      recordErrorBreadcrumb({
+        name: ev.error?.name || 'WindowError',
+        message: ev.message || String(ev.error || 'Runtime error'),
+        route: window.location.pathname,
+        code: 'window_error',
+      })
+    }
+    const onUnhandledRejection = (ev: PromiseRejectionEvent) => {
+      const reason = ev.reason
+      recordErrorBreadcrumb({
+        name: reason instanceof Error ? reason.name : 'UnhandledRejection',
+        message: reason instanceof Error ? reason.message : String(reason || 'Promise rejected'),
+        route: window.location.pathname,
+        code: 'unhandled_rejection',
+      })
+    }
     document.addEventListener('visibilitychange', onVisibility)
     window.addEventListener('beforeunload', onBeforeUnload)
+    window.addEventListener('error', onWindowError)
+    window.addEventListener('unhandledrejection', onUnhandledRejection)
     return () => {
       active = false
       document.removeEventListener('visibilitychange', onVisibility)
       window.removeEventListener('beforeunload', onBeforeUnload)
+      window.removeEventListener('error', onWindowError)
+      window.removeEventListener('unhandledrejection', onUnhandledRejection)
     }
   }, [user?.id])
 

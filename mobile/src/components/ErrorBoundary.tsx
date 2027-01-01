@@ -1,6 +1,7 @@
 import React, { Component, type ErrorInfo, type ReactNode } from 'react'
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native'
 import { colors } from '../lib/theme'
+import { recordMobileErrorBreadcrumb } from '../lib/devFeedbackContext'
 
 interface Props {
   children: ReactNode
@@ -24,6 +25,11 @@ export default class ErrorBoundary extends Component<Props, State> {
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error('[EduMobile ErrorBoundary]', error, info.componentStack)
+    recordMobileErrorBreadcrumb({
+      name: error?.name || 'RNError',
+      message: error?.message || String(error || 'Unknown render error'),
+      code: 'rn_error_boundary',
+    })
   }
 
   handleReset = () => {

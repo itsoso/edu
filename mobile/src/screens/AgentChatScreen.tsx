@@ -51,8 +51,11 @@ export default function AgentChatScreen() {
 
   const [bootstrap, setBootstrap] = useState<AgentBootstrap | null>(null)
   const [conversations, setConversations] = useState<AgentConversation[]>([])
+  const [renamingId, setRenamingId] = useState<number | null>(null)
+  const [renameText, setRenameText] = useState('')
   const [activeConvId, setActiveConvId] = useState<number | null>(null)
   const [messages, setMessages] = useState<LocalMsg[]>([])
+  const [followups, setFollowups] = useState<string[]>([])
   const [input, setInput] = useState('')
   const [attachedPhoto, setAttachedPhoto] = useState<{ uri: string; dataUrl: string } | null>(null)
   const [sending, setSending] = useState(false)
@@ -69,6 +72,7 @@ export default function AgentChatScreen() {
   const [attentionItems, setAttentionItems] = useState<DevFeedbackItem[]>([])
   const abortBox = useRef<{ abort?: () => void }>({})
   const turnGenRef = useRef(0)
+  const handledNonceRef = useRef<number | string | null>(null)
   const scrollRef = useRef<ScrollView>(null)
 
   const loadInitial = useCallback(async () => {
@@ -94,10 +98,32 @@ export default function AgentChatScreen() {
 
   useEffect(() => {
     const prefill = route?.params?.initialPrompt
-    if (typeof prefill === 'string' && prefill.trim()) {
+    const nonce = route?.params?.promptNonce ?? prefill
+    if (typeof prefill !== 'string' || !prefill.trim()) return
+    if (handledNonceRef.current === nonce) return
+    handledNonceRef.current = nonce
+    if (route?.params?.autoSend) {
+      void handleSend(prefill.trim())
+    } else {
       setInput(prefill.trim())
     }
-  }, [route?.params?.initialPrompt])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [route?.params?.initialPrompt, route?.params?.promptNonce, route?.params?.autoSend])
+
+  async function commitRename(cid: number) {
+    const nextTitle = renameText.trim().slice(0, 40)
+    if (!nextTitle) {
+      setRenamingId(null)
+      return
+    }
+    try {
+      const updated = await api.renameAgentConversation(cid, nextTitle)
+      setConversations((prev) => prev.map((c) => (c.id === cid ? { ...c, title: updated.title } : c)))
+      setRenamingId(null)
+    } catch (e) {
+      setErr(e instanceof Error ? `重命名失败：${e.message}` : '重命名失败，请重试')
+    }
+  }
 
   const allowImageUpload =
     bootstrap?.capabilities?.allow_image_upload !== false && !bootstrap?.capabilities?.is_parent
@@ -150,6 +176,7 @@ export default function AgentChatScreen() {
     setStageLabel('')
     setErr('')
     setLastAttempt(null)
+    setFollowups([])
     setActiveConvId(cid)
     setHistoryVisible(false)
     try {
@@ -177,6 +204,7 @@ export default function AgentChatScreen() {
     setErr('')
     setLastAttempt(null)
     setAttachedPhoto(null)
+    setFollowups([])
     setActiveConvId(null)
     setMessages([])
     setHistoryVisible(false)
@@ -209,6 +237,7 @@ export default function AgentChatScreen() {
     setInput('')
     setAttachedPhoto(null)
     setErr('')
+    setFollowups([])
     setLastAttempt({ text, photo, uKey, aKey })
     setSending(true)
     setStageLabel(photo ? '正在看图分析…' : '小趋势正在思考…')
@@ -261,6 +290,9 @@ export default function AgentChatScreen() {
           } else if (ev.event === 'done') {
             setStageLabel('')
             setLastAttempt(null)
+            if (Array.isArray(ev.data?.followups)) {
+              setFollowups(ev.data.followups.filter((x: unknown): x is string => typeof x === 'string'))
+            }
             const finalText = typeof ev.data?.content === 'string' ? ev.data.content : undefined
             const finalCards = Array.isArray(ev.data?.cards) ? (ev.data.cards as AgentCard[]) : undefined
             setMessages((prev) =>
@@ -514,6 +546,20 @@ export default function AgentChatScreen() {
                   <Text style={styles.stageText}>{stageLabel}</Text>
                 </View>
               )}
+
+              {!sending && followups.length > 0 && (
+                <View style={styles.followupRow}>
+                  {followups.map((q) => (
+                    <Pressable
+                      key={q}
+                      onPress={() => void handleSend(q)}
+                      style={({ pressed }) => [styles.followupChip, pressed && { opacity: 0.78 }]}
+                    >
+                      <Text style={styles.followupChipText}>✨ {q}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+              )}
             </View>
           )}
 
@@ -618,26 +664,53 @@ export default function AgentChatScreen() {
               ) : (
                 conversations.map((c) => (
                   <View key={c.id} style={styles.convRow}>
-                    <Pressable
-                      onPress={() => void selectConversation(c.id)}
-                      style={styles.convMain}
-                    >
-                      <Text
-                        style={[
-                          styles.convTitle,
-                          activeConvId === c.id && { color: '#115738', fontWeight: '700' },
-                        ]}
-                        numberOfLines={1}
-                      >
-                        {c.title}
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      onPress={() => void handleDeleteConversation(c.id)}
-                      style={styles.convDel}
-                    >
-                      <Text style={styles.convDelText}>删除</Text>
-                    </Pressable>
+                    {renamingId === c.id ? (
+                      <View style={styles.renameRow}>
+                        <TextInput
+                          autoFocus
+                          value={renameText}
+                          onChangeText={setRenameText}
+                          onSubmitEditing={() => void commitRename(c.id)}
+                          style={styles.renameInput}
+                          maxLength={40}
+                        />
+                        <Pressable onPress={() => void commitRename(c.id)} style={styles.renameSaveBtn}>
+                          <Text style={styles.renameSaveText}>保存</Text>
+                        </Pressable>
+                      </View>
+                    ) : (
+                      <>
+                        <Pressable
+                          onPress={() => void selectConversation(c.id)}
+                          style={styles.convMain}
+                        >
+                          <Text
+                            style={[
+                              styles.convTitle,
+                              activeConvId === c.id && { color: '#115738', fontWeight: '700' },
+                            ]}
+                            numberOfLines={1}
+                          >
+                            {c.title}
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          onPress={() => {
+                            setRenamingId(c.id)
+                            setRenameText(c.title)
+                          }}
+                          style={styles.convRename}
+                        >
+                          <Text style={styles.convRenameText}>重命名</Text>
+                        </Pressable>
+                        <Pressable
+                          onPress={() => void handleDeleteConversation(c.id)}
+                          style={styles.convDel}
+                        >
+                          <Text style={styles.convDelText}>删除</Text>
+                        </Pressable>
+                      </>
+                    )}
                   </View>
                 ))
               )}
@@ -949,6 +1022,36 @@ const styles = StyleSheet.create({
   },
   convMain: { flex: 1, paddingRight: 10 },
   convTitle: { fontSize: 14, color: '#334155' },
+  convRename: { paddingHorizontal: 8, paddingVertical: 4 },
+  convRenameText: { fontSize: 12, color: '#115738', fontWeight: '600' },
   convDel: { paddingHorizontal: 8, paddingVertical: 4 },
   convDelText: { fontSize: 12, color: '#DC2626' },
+  renameRow: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 },
+  renameInput: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: '#115738',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    fontSize: 13,
+    color: '#0F172A',
+  },
+  renameSaveBtn: {
+    backgroundColor: '#115738',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  renameSaveText: { fontSize: 12, fontWeight: '700', color: '#FFFFFF' },
+  followupRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingTop: 4 },
+  followupChip: {
+    backgroundColor: '#FFFFFF',
+    borderColor: '#BBD8C7',
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  followupChipText: { fontSize: 12, color: '#115738', fontWeight: '600' },
 })
