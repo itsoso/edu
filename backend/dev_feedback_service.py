@@ -385,22 +385,23 @@ def _detect_image_type(raw_bytes: bytes) -> tuple[str, str] | None:
     return None
 
 
-def decode_and_validate_image(b64_data: str) -> tuple[bytes, str, str]:
+def decode_and_validate_image(b64_data: str, *, max_bytes: int | None = None) -> tuple[bytes, str, str]:
     """解码 base64 (兼容 data URL) 并校验大小与魔数. 失败抛 ValueError."""
     if not isinstance(b64_data, str) or not b64_data.strip():
         raise ValueError("empty_image")
+    limit = int(max_bytes) if max_bytes is not None else constants.MAX_DEV_FEEDBACK_IMAGE_BYTES
     s = b64_data.strip()
     if s.startswith("data:") and "," in s:
         s = s.split(",", 1)[1]
     # 粗检 base64 长度，避免解码超大 payload
-    max_b64 = int(constants.MAX_DEV_FEEDBACK_IMAGE_BYTES * 1.45) + 128
+    max_b64 = int(limit * 1.45) + 128
     if len(s) > max_b64:
         raise ValueError("image_too_large")
     try:
         raw = base64.b64decode(s, validate=True)
     except Exception as exc:
         raise ValueError("invalid_image_base64") from exc
-    if not raw or len(raw) > constants.MAX_DEV_FEEDBACK_IMAGE_BYTES:
+    if not raw or len(raw) > limit:
         raise ValueError("image_too_large")
     detected = _detect_image_type(raw)
     if not detected:

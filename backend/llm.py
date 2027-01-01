@@ -416,24 +416,16 @@ class LLMClient:
 
     # -------- 辅助: 图片转 data URL --------
     @staticmethod
-    def image_to_data_url(
-        image_path: str | Path,
-        max_edge: int = 1600,
-        quality: int = 80,
+    def compress_image_bytes_to_data_url(
+        raw: bytes,
+        mime: str = "image/jpeg",
+        *,
+        max_edge: int = 1400,
+        quality: int = 78,
         force_compress: bool = False,
     ) -> str:
-        p = Path(image_path)
-        ext = p.suffix.lower().lstrip(".")
-        mime = {
-            "jpg": "image/jpeg", "jpeg": "image/jpeg",
-            "png": "image/png",  "webp": "image/webp",
-            "gif": "image/gif",
-        }.get(ext, "image/jpeg")
-
-        raw = p.read_bytes()
-        # 部分 LLM 网关对 image_url data URL 体积有上限 (~4MB base64).
-        # 大图或 PNG/WEBP 或 force_compress=True 时降采样到 JPEG.
-        if force_compress or len(raw) > 1_500_000 or ext in ("png", "webp"):
+        """将内存中的图片字节按需降采样压缩并编码为 data URL (用于多模态对话, 不落盘)."""
+        if force_compress or len(raw) > 1_200_000 or mime in ("image/png", "image/webp"):
             try:
                 from io import BytesIO
                 from PIL import Image, ImageOps
@@ -452,10 +444,33 @@ class LLMClient:
                 raw = buf.getvalue()
                 mime = "image/jpeg"
             except Exception:
-                pass  # 压缩失败 fallback 原图
-
+                pass
         b64 = base64.b64encode(raw).decode("ascii")
         return f"data:{mime};base64,{b64}"
+
+    @staticmethod
+    def image_to_data_url(
+        image_path: str | Path,
+        max_edge: int = 1600,
+        quality: int = 80,
+        force_compress: bool = False,
+    ) -> str:
+        p = Path(image_path)
+        ext = p.suffix.lower().lstrip(".")
+        mime = {
+            "jpg": "image/jpeg", "jpeg": "image/jpeg",
+            "png": "image/png",  "webp": "image/webp",
+            "gif": "image/gif",
+        }.get(ext, "image/jpeg")
+
+        raw = p.read_bytes()
+        return LLMClient.compress_image_bytes_to_data_url(
+            raw,
+            mime=mime,
+            max_edge=max_edge,
+            quality=quality,
+            force_compress=force_compress or len(raw) > 1_500_000,
+        )
 
     # -------- 高层封装 --------
     def vision_chat(self, text: str, image_paths: list[str | Path], **kw) -> str:

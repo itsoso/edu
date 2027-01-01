@@ -3,18 +3,22 @@
 端点:
 - GET    /api/agent/bootstrap
 - GET    /api/agent/conversations
-- GET    /api/agent/conversations/<id>/messages
+- GET    /api/agent/conversations/<id>/messages  (实时水合 write_intent 与跨端 dev_feedback 提交态)
+- PATCH  /api/agent/conversations/<id>           (重命名会话)
 - DELETE /api/agent/conversations/<id>
-- POST   /api/agent/chat/stream
+- POST   /api/agent/chat/stream                  (支持多模态拍题 image_base64, 学生本人专属)
 - POST   /api/agent/write-intents/<id>/confirm
 - POST   /api/agent/write-intents/<id>/cancel
 """
 from __future__ import annotations
 
 import json
+from typing import Any
+
 from flask import Blueprint, Response, g, jsonify, request, stream_with_context
 
 from agent_chat import (
+    MAX_CHAT_IMAGE_BYTES,
     build_bootstrap_payload,
     cancel_write_intent,
     confirm_write_intent,
@@ -22,7 +26,13 @@ from agent_chat import (
 )
 from auth import login_required, student_only
 from db import db, row_to_dict, rows_to_dicts
+from dev_feedback_service import (
+    decode_and_validate_image,
+    redact_feedback_text,
+    serialize_feedback_for_user,
+)
 from http_utils import json_body
+from llm import LLMClient
 
 bp = Blueprint("agent_chat", __name__)
 
@@ -77,12 +87,23 @@ def list_messages(cid: int):
             (cid,),
         ).fetchall()
 
-        # 实时同步 write_intent 卡片最新状态，避免历史重进显示过期的待确认按钮
         wi_rows = conn.execute(
             "SELECT id, status, receipt_json FROM edu_write_intents WHERE conversation_id = ? AND actor_user_id = ?",
             (cid, actor_uid),
         ).fetchall()
         wi_map = {r["id"]: row_to_dict(r) for r in wi_rows}
+
+        # 跨端水合：查本人近期 dev_feedback_items，按 draft_id 映射到 dev_feedback_draft 卡片
+        fb_rows = conn.execute(
+            "SELECT * FROM dev_feedback_items WHERE actor_user_id = ? ORDER BY id DESC LIMIT 60",
+            (actor_uid,),
+        ).fetchall()
+        fb_by_draft: dict[str, dict[str, Any]] = {}
+        for fr in fb_rows:
+            ser = serialize_feedback_for_user(row_to_dict(fr))
+            did = ser.get("draft_id")
+            if did and did not in fb_by_draft:
+                fb_by_draft[str(did)] = ser
 
     messages = []
     for r in rows:
@@ -97,7 +118,9 @@ def list_messages(cid: int):
             trace = []
         if isinstance(cards, list):
             for c in cards:
-                if isinstance(c, dict) and c.get("card_type") == "write_intent":
+                if not isinstance(c, dict):
+                    continue
+                if c.get("card_type") == "write_intent":
                     live = wi_map.get(c.get("intent_id"))
                     if live:
                         c["status"] = live["status"]
@@ -106,11 +129,35 @@ def list_messages(cid: int):
                                 c["receipt"] = json.loads(live["receipt_json"])
                             except ValueError:
                                 pass
+                elif c.get("card_type") == "dev_feedback_draft":
+                    did = c.get("draft_id")
+                    if did and str(did) in fb_by_draft:
+                        c["submitted_item"] = fb_by_draft[str(did)]
         d["cards"] = cards if isinstance(cards, list) else []
         d["tool_trace"] = trace if isinstance(trace, list) else []
         messages.append(d)
 
     return jsonify({"conversation": row_to_dict(conv), "messages": messages})
+
+
+@bp.patch("/api/agent/conversations/<int:cid>")
+@login_required
+def rename_conversation(cid: int):
+    actor_uid = int(g.current_user["id"])
+    payload = json_body()
+    title = redact_feedback_text(payload.get("title"), max_len=40)
+    if not title:
+        return jsonify({"error": "title_required"}), 400
+    with db() as conn:
+        conv = conn.execute(
+            "SELECT id, actor_user_id FROM agent_conversations WHERE id = ?", (cid,)
+        ).fetchone()
+        if not conv:
+            return jsonify({"error": "not_found"}), 404
+        if int(conv["actor_user_id"]) != actor_uid:
+            return jsonify({"error": "forbidden"}), 403
+        conn.execute("UPDATE agent_conversations SET title = ? WHERE id = ?", (title, cid))
+    return jsonify({"ok": True, "id": cid, "title": title})
 
 
 @bp.delete("/api/agent/conversations/<int:cid>")
@@ -134,10 +181,29 @@ def delete_conversation(cid: int):
 def chat_stream():
     payload = json_body()
     message = str(payload.get("message") or "").strip()
-    if not message:
+    raw_image = payload.get("image_base64")
+    has_image = bool(isinstance(raw_image, str) and raw_image.strip())
+
+    if not message and not has_image:
         return jsonify({"error": "message_required"}), 400
     if len(message) > 2000:
         return jsonify({"error": "message_too_long"}), 400
+
+    # 家长角色禁止在对话中发送图片（保护孩子作业与页面隐私）
+    if has_image and str(g.current_user.get("role") or "") == "parent":
+        return jsonify({"error": "parent_image_not_allowed"}), 403
+
+    image_data_url: str | None = None
+    if has_image:
+        try:
+            raw_bytes, mime, _ext = decode_and_validate_image(
+                str(raw_image), max_bytes=MAX_CHAT_IMAGE_BYTES
+            )
+            image_data_url = LLMClient.compress_image_bytes_to_data_url(
+                raw_bytes, mime=mime, max_edge=1400, quality=78
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
 
     raw_cid = payload.get("conversation_id")
     cid: int | None = None
@@ -153,7 +219,6 @@ def chat_stream():
         surface = "mobile"
     current_route = str(payload.get("current_route") or "").strip()[:120]
 
-    # 快照请求上下文，供流式生成器安全使用
     actor_user = dict(g.current_user)
     owner_id = g.owner_id
 
@@ -166,6 +231,7 @@ def chat_stream():
             client_turn_id=client_turn_id,
             surface=surface,
             current_route=current_route,
+            image_data_url=image_data_url,
         ):
             ev_name = ev["event"]
             ev_data = json.dumps(ev["data"], ensure_ascii=False)

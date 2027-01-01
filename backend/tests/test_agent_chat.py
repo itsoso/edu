@@ -365,3 +365,185 @@ def test_write_intent_lifecycle_confirm_replay_cancel_and_expiry(client, helpers
     helpers.logout(client)
     helpers.register_student(client, username="wi_other", name="其他同学")
     assert client.post(f"/api/agent/write-intents/{wi_other}/confirm").status_code == 403
+
+
+def test_multimodal_photo_qa_add_mistake_and_parent_image_block(client, helpers, monkeypatch):
+    import base64
+    import io
+    from PIL import Image
+    import agent_chat as ac_mod
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(240, 240, 240)).save(buf, format="PNG")
+    png_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    stu = helpers.register_student(client, username="mm_stu", name="拍题同学")
+
+    # 1. 伪造图片魔数被 400 拒绝
+    bad = client.post(
+        "/api/agent/chat/stream",
+        json={"message": "看题", "image_base64": base64.b64encode(b"not-a-png").decode()},
+    )
+    assert bad.status_code == 400
+    assert bad.get_json()["error"] == "unsupported_image_format"
+
+    # 2. 合法图片触发多模态消息与 add_mistake 确认卡，且图片 base64 不落库 SQLite
+    captured_messages: list[list[dict]] = []
+
+    class FakeVisionLLM:
+        model = "fake-vision-brain"
+
+        def configured(self):
+            return True
+
+        def chat_stream_with_tools(self, messages, tools=None, **kwargs):
+            captured_messages.append(list(messages))
+            if len(captured_messages) == 1:
+                yield {
+                    "type": "done",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_m1",
+                            "type": "function",
+                            "function": {
+                                "name": "edu_record_intent",
+                                "arguments": json.dumps({
+                                    "action": "add_mistake",
+                                    "summary": "将这道二次函数题收入数学错题本",
+                                    "subject": "数学",
+                                    "question_text": "已知 $y=x^2-2x-3$，求顶点坐标",
+                                    "reason": "计算错",
+                                    "knowledge_point": "二次函数顶点式",
+                                }),
+                            },
+                        }
+                    ],
+                    "finish_reason": "tool_calls",
+                }
+            else:
+                yield {"type": "delta", "text": "我们先看第一步：把 $x^2-2x$ 配方成 $(x-1)^2-1$。下方确认卡可一键收入错题本。"}
+                yield {
+                    "type": "done",
+                    "content": "我们先看第一步：把 $x^2-2x$ 配方成 $(x-1)^2-1$。下方确认卡可一键收入错题本。",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                }
+
+    monkeypatch.setattr(ac_mod, "get_llm", lambda: FakeVisionLLM())
+
+    resp = client.post(
+        "/api/agent/chat/stream",
+        json={"message": "这道题帮我启发一下，顺便收入错题本", "image_base64": f"data:image/png;base64,{png_b64}"},
+    )
+    assert resp.status_code == 200
+    evs = _parse_sse(resp.get_data(as_text=True))
+    assert any(e["event"] == "stage" and e["data"].get("stage") == "vision" for e in evs)
+    # 验证发给 LLM 的 user 消息包含多模态 image_url
+    user_turn = captured_messages[0][-1]
+    assert isinstance(user_turn["content"], list)
+    assert user_turn["content"][1]["type"] == "image_url"
+    assert user_turn["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+    # 验证 SQLite agent_messages 绝不存储 base64 大图
+    cid = evs[-1]["data"]["conversation_id"]
+    with db() as conn:
+        raw_user = conn.execute(
+            "SELECT content FROM agent_messages WHERE conversation_id = ? AND role = 'user'",
+            (cid,),
+        ).fetchone()["content"]
+        assert "data:image" not in raw_user
+        assert "[附带图片]" in raw_user
+        # 未点确认前 mistakes 表仍为空
+        assert conn.execute("SELECT COUNT(*) FROM mistakes WHERE owner_user_id = ?", (stu["id"],)).fetchone()[0] == 0
+
+    # 点确认执行 add_mistake -> 原子写入 mistakes
+    wi_id = evs[-1]["data"]["cards"][0]["intent_id"]
+    conf = client.post(f"/api/agent/write-intents/{wi_id}/confirm")
+    assert conf.status_code == 200
+    assert conf.get_json()["receipt"]["mistake_id"] > 0
+    with db() as conn:
+        row = conn.execute("SELECT subject, knowledge_point FROM mistakes WHERE owner_user_id = ?", (stu["id"],)).fetchone()
+        assert row["subject"] == "数学" and row["knowledge_point"] == "二次函数顶点式"
+
+    # 3. 重命名会话正常工作
+    ren = client.patch(f"/api/agent/conversations/{cid}", json={"title": "二次函数配方法"})
+    assert ren.status_code == 200 and ren.get_json()["title"] == "二次函数配方法"
+
+    # 4. 家长角色在对话中附带图片被严格拒绝 403
+    helpers.logout(client)
+    helpers.register_parent(client, stu["join_code"], username="mm_mom", name="妈妈")
+    blocked = client.post(
+        "/api/agent/chat/stream",
+        json={"message": "看看图", "image_base64": png_b64},
+    )
+    assert blocked.status_code == 403
+    assert blocked.get_json()["error"] == "parent_image_not_allowed"
+
+
+def test_cross_device_feedback_hydration_and_bootstrap_attention(client, helpers, monkeypatch):
+    import hashlib
+    import agent_chat as ac_mod
+
+    raw_hub_tok = "hub-tok-hydration-test-0123456789abcdef"
+    monkeypatch.setenv("EDU_HUB_ADMIN_TOKEN_SHA256", hashlib.sha256(raw_hub_tok.encode()).hexdigest())
+    helpers.register_student(client, username="hyd_stu", name="跨端同学")
+
+    class FakeDraftLLM:
+        model = "fake-draft"
+        calls = 0
+
+        def configured(self):
+            return True
+
+        def chat_stream_with_tools(self, messages, tools=None, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                yield {
+                    "type": "done",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_dfb",
+                            "type": "function",
+                            "function": {
+                                "name": "draft_dev_feedback",
+                                "arguments": json.dumps({"category": "ui", "route": "/agent", "description": "按钮间距太窄"}),
+                            },
+                        }
+                    ],
+                    "finish_reason": "tool_calls",
+                }
+            else:
+                yield {"type": "delta", "text": "已起草确认卡。"}
+                yield {"type": "done", "content": "已起草确认卡。", "tool_calls": [], "finish_reason": "stop"}
+
+    monkeypatch.setattr(ac_mod, "get_llm", lambda: FakeDraftLLM())
+    evs = _parse_sse(
+        client.post("/api/agent/chat/stream", json={"message": "按钮间距太窄"}).get_data(as_text=True)
+    )
+    cid = evs[-1]["data"]["conversation_id"]
+    draft_id = evs[-1]["data"]["cards"][0]["draft_id"]
+
+    # 提交该草稿并由 hub 推进到 discussing
+    fb = client.post(
+        "/api/dev-feedback",
+        json={"category": "ui", "surface": "mobile", "route": "/agent", "description": "按钮间距太窄", "draft_id": draft_id},
+    ).get_json()
+    anon = client.application.test_client()
+    anon.post(
+        f"/api/admin/dev-feedback/{fb['id']}/status",
+        json={"hub_status": "discussing", "system_reply": "方案：将按钮间距调大至 12px，确认吗？"},
+        headers={"Authorization": f"Bearer {raw_hub_tok}"},
+    )
+
+    # 1. 拉取会话消息时自动跨端水合 submitted_item (无需 localStorage)
+    msgs = client.get(f"/api/agent/conversations/{cid}/messages").get_json()["messages"]
+    card = msgs[1]["cards"][0]
+    assert card["submitted_item"]["id"] == fb["id"]
+    assert card["submitted_item"]["stage"] == "discussing"
+
+    # 2. bootstrap 返回 feedback_attention 待确认提醒
+    boot = client.get("/api/agent/bootstrap").get_json()
+    assert boot["feedback_attention"]["discussing_count"] == 1
+    assert boot["feedback_attention"]["items_needing_reply"][0]["id"] == fb["id"]

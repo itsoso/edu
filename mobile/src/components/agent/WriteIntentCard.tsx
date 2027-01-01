@@ -8,6 +8,7 @@ const ACTION_LABELS: Record<string, string> = {
   create_assignment: '新增我的待办',
   set_weekly_goal: '设定本周目标',
   skip_or_replace_task: '调整本周任务',
+  add_mistake: '收入错题本确认',
 }
 
 export default function WriteIntentCard({ card }: { card: WriteIntentCardData }) {

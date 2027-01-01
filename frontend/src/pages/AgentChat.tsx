@@ -19,9 +19,12 @@ type LocalMessage = {
   key: string
   role: 'user' | 'assistant'
   content: string
+  imagePreview?: string
   cards: AgentCard[]
   streaming?: boolean
 }
+
+const MAX_CHAT_IMAGE_BYTES = 4 * 1024 * 1024
 
 function makeTurnId(): string {
   return `wt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
@@ -34,11 +37,23 @@ export default function AgentChat() {
   const [activeConvId, setActiveConvId] = useState<number | null>(null)
   const [messages, setMessages] = useState<LocalMessage[]>([])
   const [input, setInput] = useState('')
+  const [attachedImage, setAttachedImage] = useState<{ dataUrl: string; name: string } | null>(null)
   const [sending, setSending] = useState(false)
   const [stageLabel, setStageLabel] = useState('')
   const [error, setError] = useState('')
+  const [lastAttempt, setLastAttempt] = useState<{
+    text: string
+    image?: string
+    userKey: string
+    asstKey: string
+  } | null>(null)
+  const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [historyOpen, setHistoryOpen] = useState(false)
+  const [attentionExpanded, setAttentionExpanded] = useState(false)
+  const [attentionItems, setAttentionItems] = useState<DevFeedbackItem[]>([])
   const abortRef = useRef<AbortController | null>(null)
+  const turnGenRef = useRef(0)
+  const fileInputRef = useRef<HTMLInputElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
 
   const loadSidebar = useCallback(async () => {
@@ -48,6 +63,7 @@ export default function AgentChat() {
         api.listAgentConversations(),
       ])
       setBootstrap(boot)
+      setAttentionItems(boot.feedback_attention?.items_needing_reply || [])
       setConversations(convs.items || [])
     } catch (e) {
       setError(e instanceof Error ? e.message : '加载助手失败')
@@ -66,14 +82,18 @@ export default function AgentChat() {
   }, [messages, stageLabel])
 
   async function selectConversation(cid: number) {
+    turnGenRef.current += 1
+    const gen = turnGenRef.current
     abortRef.current?.abort()
     setSending(false)
     setStageLabel('')
     setError('')
+    setLastAttempt(null)
     setActiveConvId(cid)
     setHistoryOpen(false)
     try {
       const res = await api.listAgentMessages(cid)
+      if (gen !== turnGenRef.current) return
       setMessages(
         (res.messages || []).map((m: AgentMessage) => ({
           key: `db_${m.id}`,
@@ -83,15 +103,19 @@ export default function AgentChat() {
         }))
       )
     } catch (e) {
+      if (gen !== turnGenRef.current) return
       setError(e instanceof Error ? e.message : '加载历史对话失败')
     }
   }
 
   function startNewConversation() {
+    turnGenRef.current += 1
     abortRef.current?.abort()
     setSending(false)
     setStageLabel('')
     setError('')
+    setLastAttempt(null)
+    setAttachedImage(null)
     setActiveConvId(null)
     setMessages([])
     setHistoryOpen(false)
@@ -109,23 +133,92 @@ export default function AgentChat() {
     }
   }
 
-  async function handleSend(textOverride?: string) {
-    const text = (textOverride ?? input).trim()
-    if (!text || sending) return
-    setInput('')
-    setError('')
-    setSending(true)
-    setStageLabel('小趋势正在思考…')
+  const allowImageUpload = bootstrap?.capabilities?.allow_image_upload !== false && !bootstrap?.capabilities?.is_parent
 
+  function handleSelectImageFile(file: File | null | undefined) {
+    if (!file || !allowImageUpload) return
+    setError('')
+    if (!file.type.startsWith('image/')) {
+      setError('仅支持 PNG / JPG / WebP 图片')
+      return
+    }
+    if (file.size > MAX_CHAT_IMAGE_BYTES) {
+      setError('单张图片请不超过 4MB')
+      return
+    }
+    const reader = new FileReader()
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : ''
+      if (dataUrl) {
+        setAttachedImage({ dataUrl, name: file.name || '题目照片' })
+      }
+    }
+    reader.readAsDataURL(file)
+  }
+
+  function handleComposerPaste(e: React.ClipboardEvent) {
+    if (!allowImageUpload) return
+    const items = e.clipboardData?.items
+    if (!items) return
+    for (const it of Array.from(items)) {
+      if (it.type.startsWith('image/')) {
+        const f = it.getAsFile()
+        if (f) {
+          e.preventDefault()
+          handleSelectImageFile(f)
+          break
+        }
+      }
+    }
+  }
+
+  async function handleCopyText(key: string, content: string) {
+    try {
+      await navigator.clipboard.writeText(content)
+      setCopiedKey(key)
+      setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1800)
+    } catch {
+      /* ignore clipboard denied */
+    }
+  }
+
+  async function handleSend(
+    textOverride?: string,
+    imageOverride?: string,
+    replaceKeys?: [string, string]
+  ) {
+    const text = (textOverride ?? input).trim()
+    const imgDataUrl = imageOverride !== undefined ? imageOverride : attachedImage?.dataUrl
+    if ((!text && !imgDataUrl) || sending) return
+    turnGenRef.current += 1
+    const gen = turnGenRef.current
     const turnId = makeTurnId()
     const userKey = `u_${turnId}`
     const asstKey = `a_${turnId}`
 
-    setMessages((prev) => [
-      ...prev,
-      { key: userKey, role: 'user', content: text, cards: [] },
-      { key: asstKey, role: 'assistant', content: '', cards: [], streaming: true },
-    ])
+    setInput('')
+    setAttachedImage(null)
+    setError('')
+    setLastAttempt({ text, image: imgDataUrl, userKey, asstKey })
+    setSending(true)
+    setStageLabel(imgDataUrl ? '正在看图分析…' : '小趋势正在思考…')
+
+    setMessages((prev) => {
+      const base = replaceKeys
+        ? prev.filter((m) => m.key !== replaceKeys[0] && m.key !== replaceKeys[1])
+        : prev
+      return [
+        ...base,
+        {
+          key: userKey,
+          role: 'user',
+          content: text || '请帮我看看这道题',
+          imagePreview: imgDataUrl,
+          cards: [],
+        },
+        { key: asstKey, role: 'assistant', content: '', cards: [], streaming: true },
+      ]
+    })
 
     const controller = new AbortController()
     abortRef.current = controller
@@ -137,10 +230,12 @@ export default function AgentChat() {
           conversation_id: activeConvId ?? undefined,
           client_turn_id: turnId,
           message: text,
+          image_base64: imgDataUrl || undefined,
           surface: 'web',
           current_route: sanitizeRoute(location.pathname) || '/agent',
         },
         (ev) => {
+          if (gen !== turnGenRef.current) return
           if (ev.event === 'meta' && ev.data?.conversation_id) {
             resolvedCid = Number(ev.data.conversation_id)
             setActiveConvId(resolvedCid)
@@ -159,6 +254,7 @@ export default function AgentChat() {
             )
           } else if (ev.event === 'done') {
             setStageLabel('')
+            setLastAttempt(null)
             const finalText = typeof ev.data?.content === 'string' ? ev.data.content : undefined
             const finalCards = Array.isArray(ev.data?.cards) ? (ev.data.cards as AgentCard[]) : undefined
             setMessages((prev) =>
@@ -182,10 +278,11 @@ export default function AgentChat() {
         },
         controller.signal
       )
-      // 刷新左侧会话列表
+      if (gen !== turnGenRef.current) return
       const convs = await api.listAgentConversations().catch(() => null)
-      if (convs) setConversations(convs.items || [])
+      if (convs && gen === turnGenRef.current) setConversations(convs.items || [])
     } catch (e) {
+      if (gen !== turnGenRef.current) return
       if ((e as Error)?.name !== 'AbortError') {
         setError(e instanceof Error ? e.message : '发送失败，请重试')
       }
@@ -193,9 +290,11 @@ export default function AgentChat() {
         prev.map((m) => (m.key === asstKey ? { ...m, streaming: false } : m))
       )
     } finally {
-      setSending(false)
-      setStageLabel('')
-      abortRef.current = null
+      if (gen === turnGenRef.current) {
+        setSending(false)
+        setStageLabel('')
+        abortRef.current = null
+      }
     }
   }
 
@@ -285,7 +384,7 @@ export default function AgentChat() {
             <div>
               <div className="text-sm font-bold text-slate-900">小趋势学习助手</div>
               <div className="text-[11px] text-slate-500">
-                查成绩错题 · 找学习方法 · 随时反馈界面 Bug 或功能改进
+                查成绩错题 · 拍题分步启发 · 随时反馈界面 Bug 或功能改进
               </div>
             </div>
           </div>
@@ -294,9 +393,14 @@ export default function AgentChat() {
               type="button"
               onClick={() => void handleSend('我想反馈一个界面问题或功能改进建议')}
               disabled={sending}
-              className="rounded-xl border border-[#D79358]/50 bg-[#FFFBF5] px-3 py-1.5 text-xs font-medium text-[#9A5D24] hover:bg-[#FFF3E3] disabled:opacity-50"
+              className="relative rounded-xl border border-[#D79358]/50 bg-[#FFFBF5] px-3 py-1.5 text-xs font-medium text-[#9A5D24] hover:bg-[#FFF3E3] disabled:opacity-50"
             >
               ✎ 反馈产品问题
+              {attentionItems.length > 0 && (
+                <span className="ml-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#D79358] px-1 text-[10px] font-bold text-white">
+                  {attentionItems.length}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -307,6 +411,41 @@ export default function AgentChat() {
             </button>
           </div>
         </header>
+
+        {/* 共创方案待确认主动横幅 */}
+        {attentionItems.length > 0 && (
+          <div className="border-b border-[#E8CBA8] bg-[#FFFBF5] px-4 py-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-[#9A5D24]">
+                💬 有 {attentionItems.length} 条产品反馈已出改进方案，等你确认推进
+              </div>
+              <button
+                type="button"
+                onClick={() => setAttentionExpanded((v) => !v)}
+                className="rounded-lg bg-[#D79358] px-2.5 py-1 text-[11px] font-semibold text-white"
+              >
+                {attentionExpanded ? '收起' : '立即查看'}
+              </button>
+            </div>
+            {attentionExpanded && (
+              <div className="mt-3 space-y-2.5 max-h-80 overflow-y-auto">
+                {attentionItems.map((it) => (
+                  <DevFeedbackCoCreationPanel
+                    key={it.id}
+                    item={it}
+                    onUpdated={(updated) => {
+                      setAttentionItems((prev) =>
+                        updated.stage === 'discussing'
+                          ? prev.map((x) => (x.id === updated.id ? updated : x))
+                          : prev.filter((x) => x.id !== updated.id)
+                      )
+                    }}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* 移动端历史抽屉 */}
         {historyOpen && (
@@ -386,9 +525,16 @@ export default function AgentChat() {
             <div className="mx-auto max-w-3xl space-y-4">
               {messages.map((m) => (
                 <div key={m.key} className={`flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'}`}>
+                  {m.imagePreview && (
+                    <img
+                      src={m.imagePreview}
+                      alt="附带图片"
+                      className="mb-1.5 max-h-44 rounded-2xl border border-[#DDD7CB] object-contain shadow-sm"
+                    />
+                  )}
                   {m.content && (
                     <div
-                      className={`max-w-[88%] rounded-2xl px-4 py-3 text-sm leading-relaxed shadow-sm ${
+                      className={`group relative max-w-[88%] rounded-2xl px-4 py-3 text-sm leading-relaxed shadow-sm ${
                         m.role === 'user'
                           ? 'bg-[#115738] text-white'
                           : 'border border-[#E5E0D5] bg-white text-slate-800'
@@ -397,7 +543,20 @@ export default function AgentChat() {
                       {m.role === 'user' ? (
                         <div className="whitespace-pre-wrap">{m.content}</div>
                       ) : (
-                        <MarkdownMathContent content={m.content} />
+                        <>
+                          <MarkdownMathContent content={m.content} />
+                          {!m.streaming && (
+                            <div className="mt-1.5 flex justify-end">
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyText(m.key, m.content)}
+                                className="rounded-md px-2 py-0.5 text-[11px] text-slate-400 transition hover:bg-slate-100 hover:text-slate-600"
+                              >
+                                {copiedKey === m.key ? '已复制 ✓' : '复制'}
+                              </button>
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
                   )}
@@ -419,27 +578,85 @@ export default function AgentChat() {
           )}
 
           {error && (
-            <div className="mx-auto max-w-3xl rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700">
-              {error}
+            <div className="mx-auto flex max-w-3xl items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700">
+              <span>{error}</span>
+              {lastAttempt && !sending && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void handleSend(lastAttempt.text, lastAttempt.image, [
+                      lastAttempt.userKey,
+                      lastAttempt.asstKey,
+                    ])
+                  }
+                  className="shrink-0 rounded-lg bg-red-600 px-2.5 py-1 font-semibold text-white hover:bg-red-700"
+                >
+                  重试
+                </button>
+              )}
             </div>
           )}
           <div ref={bottomRef} />
         </div>
 
-        {/* 底部输入框 */}
+        {/* 底部输入框 (支持图片上传/粘贴) */}
         <div className="border-t border-[#E5E0D5] bg-white/95 p-3">
+          {attachedImage && (
+            <div className="mx-auto mb-2 flex max-w-3xl items-center gap-2">
+              <div className="relative h-14 w-14 overflow-hidden rounded-xl border border-[#DDD7CB] bg-[#F7F6F2]">
+                <img src={attachedImage.dataUrl} alt={attachedImage.name} className="h-full w-full object-cover" />
+                <button
+                  type="button"
+                  aria-label="移除图片"
+                  onClick={() => setAttachedImage(null)}
+                  className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-slate-900/70 text-[9px] text-white"
+                >
+                  ✕
+                </button>
+              </div>
+              <span className="text-xs text-slate-500">已附带题目/截图（仅当前轮识图，不落盘存储）</span>
+            </div>
+          )}
           <div className="mx-auto flex max-w-3xl items-end gap-2">
+            {allowImageUpload && (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  className="hidden"
+                  onChange={(e) => {
+                    handleSelectImageFile(e.target.files?.[0])
+                    e.target.value = ''
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={sending}
+                  title="上传或粘贴题目照片/截图"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-[#DDD7CB] bg-[#F7F6F2] text-base text-slate-700 hover:border-[#115738] disabled:opacity-40"
+                >
+                  📷
+                </button>
+              </>
+            )}
             <textarea
               rows={1}
               value={input}
               onChange={(e) => setInput(e.target.value)}
+              onPaste={handleComposerPaste}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault()
                   void handleSend()
                 }
               }}
-              placeholder="问成绩趋势、挑错题重练、查学习方法，或直接反馈界面 Bug / 功能想法…"
+              placeholder={
+                allowImageUpload
+                  ? '问成绩错题、发/粘贴题目照片找思路，或直接反馈界面 Bug / 功能想法…'
+                  : '问成绩趋势、查学习方法，或直接反馈界面 Bug / 功能想法…'
+              }
               className="max-h-32 flex-1 resize-none rounded-2xl border border-[#DDD7CB] bg-[#F7F6F2] px-4 py-2.5 text-sm text-slate-900 outline-none focus:border-[#115738] focus:bg-white"
             />
             {sending ? (
@@ -453,7 +670,7 @@ export default function AgentChat() {
             ) : (
               <button
                 type="button"
-                disabled={!input.trim()}
+                disabled={!input.trim() && !attachedImage}
                 onClick={() => void handleSend()}
                 className="rounded-2xl bg-[#115738] px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-[#0D462D] disabled:opacity-40"
               >

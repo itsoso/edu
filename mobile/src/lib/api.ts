@@ -6,6 +6,7 @@
 import Keychain from 'react-native-keychain'
 import { API_BASE_URL } from './config'
 import { recordMobileNetworkBreadcrumb } from './devFeedbackContext'
+import { SseChunkParser } from './sseParser'
 
 const TOKEN_SERVICE = 'life.executor.edu'
 
@@ -2203,6 +2204,11 @@ export const api = {
     request<{ conversation: AgentConversation; messages: AgentMessage[] }>(
       `/api/agent/conversations/${conversationId}/messages`
     ),
+  renameAgentConversation: (conversationId: number, title: string) =>
+    request<{ ok: boolean; id: number; title: string }>(
+      `/api/agent/conversations/${conversationId}`,
+      { method: 'PATCH', body: JSON.stringify({ title }) }
+    ),
   deleteAgentConversation: (conversationId: number) =>
     request<{ ok: boolean }>(`/api/agent/conversations/${conversationId}`, {
       method: 'DELETE',
@@ -2212,6 +2218,7 @@ export const api = {
       conversation_id?: number
       client_turn_id?: string
       message: string
+      image_base64?: string
       surface?: 'mobile' | 'web'
       current_route?: string
     },
@@ -2223,8 +2230,8 @@ export const api = {
     return new Promise<void>((resolve, reject) => {
       const xhr = new XMLHttpRequest()
       let cursor = 0
-      let pending = ''
       let settled = false
+      const parser = new SseChunkParser(onEvent)
 
       const finish = (err?: Error) => {
         if (settled) return
@@ -2234,41 +2241,14 @@ export const api = {
         else resolve()
       }
 
-      const dispatchBlock = (block: string) => {
-        let evName = 'message'
-        const dataLines: string[] = []
-        for (const rawLine of block.split(/\r?\n/)) {
-          const line = rawLine.trimEnd()
-          if (!line || line.startsWith(':')) continue
-          if (line.startsWith('event:')) {
-            evName = line.slice(6).trim() || 'message'
-          } else if (line.startsWith('data:')) {
-            dataLines.push(line.slice(5).trimStart())
-          }
-        }
-        if (!dataLines.length) return
-        const joined = dataLines.join('\n')
-        try {
-          onEvent({ event: evName, data: JSON.parse(joined) })
-        } catch {
-          onEvent({ event: evName, data: { text: joined } })
-        }
-      }
-
       const drain = (flushAll: boolean) => {
         const full = xhr.responseText || ''
         if (full.length > cursor) {
-          pending += full.slice(cursor)
+          parser.feed(full.slice(cursor))
           cursor = full.length
         }
-        const blocks = pending.split(/\r?\n\r?\n/)
-        pending = blocks.pop() ?? ''
-        for (const b of blocks) {
-          if (b.trim()) dispatchBlock(b)
-        }
-        if (flushAll && pending.trim()) {
-          dispatchBlock(pending)
-          pending = ''
+        if (flushAll) {
+          parser.flush()
         }
       }
 
@@ -2367,12 +2347,18 @@ export type AgentBootstrap = {
     weekly_goal: string | null
     my_open_feedback_count: number
   }
+  feedback_attention?: {
+    discussing_count: number
+    recent_shipped_count: number
+    items_needing_reply: DevFeedbackItem[]
+  }
   starter_chips: { label: string; prompt: string }[]
   capabilities: {
     is_parent: boolean
     is_admin: boolean
     is_review_demo: boolean
     allow_write_intents: boolean
+    allow_image_upload?: boolean
     allow_antigravity_remote: boolean
   }
 }
@@ -2446,6 +2432,7 @@ export type DevFeedbackDraftCardData = {
   allow_diagnostics: boolean
   is_review_demo?: boolean
   status: string
+  submitted_item?: DevFeedbackItem | null
 }
 
 export type StudyActionCardData = {

@@ -190,6 +190,7 @@ VIEWER_READ_ENDPOINTS = frozenset({
 # to their own product feedback (scoped strictly to actor_user_id; never mutating student learning data).
 VIEWER_SELF_INTERACTION_ENDPOINTS = frozenset({
     'agent_chat.chat_stream',
+    'agent_chat.rename_conversation',
     'agent_chat.delete_conversation',
     'dev_feedback.create_dev_feedback',
     'dev_feedback.reply_dev_feedback',

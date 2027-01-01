@@ -1,5 +1,6 @@
 // Fetch wrapper for edu backend - multi-tenant session auth
 import { recordNetworkBreadcrumb } from './lib/devFeedbackContext'
+import { SseChunkParser } from './lib/sseParser'
 
 const BASE = '/api'
 
@@ -1788,6 +1789,11 @@ export const api = {
     request<{ conversation: AgentConversation; messages: AgentMessage[] }>(
       `/agent/conversations/${conversationId}/messages`
     ),
+  renameAgentConversation: (conversationId: number, title: string) =>
+    request<{ ok: boolean; id: number; title: string }>(
+      `/agent/conversations/${conversationId}`,
+      { method: 'PATCH', body: JSON.stringify({ title }) }
+    ),
   deleteAgentConversation: (conversationId: number) =>
     request<{ ok: boolean }>(`/agent/conversations/${conversationId}`, {
       method: 'DELETE',
@@ -1797,6 +1803,7 @@ export const api = {
       conversation_id?: number
       client_turn_id?: string
       message: string
+      image_base64?: string
       surface?: 'web' | 'mobile'
       current_route?: string
     },
@@ -1829,39 +1836,14 @@ export const api = {
       throw new Error('浏览器不支持流式响应读取')
     }
     const decoder = new TextDecoder('utf-8')
-    let buf = ''
-    const dispatchBlock = (block: string) => {
-      let evName = 'message'
-      const dataLines: string[] = []
-      for (const rawLine of block.split(/\r?\n/)) {
-        const line = rawLine.trimEnd()
-        if (!line || line.startsWith(':')) continue
-        if (line.startsWith('event:')) {
-          evName = line.slice(6).trim() || 'message'
-        } else if (line.startsWith('data:')) {
-          dataLines.push(line.slice(5).trimStart())
-        }
-      }
-      if (!dataLines.length) return
-      const joined = dataLines.join('\n')
-      try {
-        onEvent({ event: evName, data: JSON.parse(joined) })
-      } catch {
-        onEvent({ event: evName, data: { text: joined } })
-      }
-    }
+    const parser = new SseChunkParser(onEvent)
     while (true) {
       const { value, done } = await reader.read()
       if (done) break
-      buf += decoder.decode(value, { stream: true })
-      const blocks = buf.split(/\r?\n\r?\n/)
-      buf = blocks.pop() ?? ''
-      for (const b of blocks) {
-        if (b.trim()) dispatchBlock(b)
-      }
+      parser.feed(decoder.decode(value, { stream: true }))
     }
-    buf += decoder.decode()
-    if (buf.trim()) dispatchBlock(buf)
+    parser.feed(decoder.decode())
+    parser.flush()
   },
   confirmWriteIntent: (intentId: string) =>
     request<{ ok: boolean; intent_id: string; status: 'confirmed'; receipt: Record<string, any> }>(
@@ -1906,12 +1888,18 @@ export type AgentBootstrap = {
     weekly_goal: string | null
     my_open_feedback_count: number
   }
+  feedback_attention?: {
+    discussing_count: number
+    recent_shipped_count: number
+    items_needing_reply: DevFeedbackItem[]
+  }
   starter_chips: { label: string; prompt: string }[]
   capabilities: {
     is_parent: boolean
     is_admin: boolean
     is_review_demo: boolean
     allow_write_intents: boolean
+    allow_image_upload?: boolean
     allow_antigravity_remote: boolean
   }
 }
@@ -1985,6 +1973,7 @@ export type DevFeedbackDraftCardData = {
   allow_diagnostics: boolean
   is_review_demo?: boolean
   status: string
+  submitted_item?: DevFeedbackItem | null
 }
 
 export type StudyActionCardData = {

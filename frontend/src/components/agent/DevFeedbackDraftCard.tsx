@@ -50,11 +50,17 @@ export default function DevFeedbackDraftCard({
   const [images, setImages] = useState<{ dataUrl: string; name: string }[]>([])
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
-  const [submittedItem, setSubmittedItem] = useState<DevFeedbackItem | null>(null)
+  const [submittedItem, setSubmittedItem] = useState<DevFeedbackItem | null>(
+    draft.submitted_item ?? null
+  )
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  // 若本地已记录同一 draft_id 的提交，自动恢复实时共创进度面板
+  // 优先使用服务端跨端水合的 submitted_item；否则兜底查本地 draft_id 缓存
   useEffect(() => {
+    if (draft.submitted_item) {
+      setSubmittedItem(draft.submitted_item)
+      return
+    }
     const existingId = getSubmittedFeedbackId(draft.draft_id)
     if (!existingId) return
     let active = true
@@ -71,7 +77,7 @@ export default function DevFeedbackDraftCard({
     return () => {
       active = false
     }
-  }, [draft.draft_id])
+  }, [draft.draft_id, draft.submitted_item])
 
   function handleAddFiles(fileList: FileList | null) {
     if (!fileList || !draft.allow_screenshot) return

@@ -65,6 +65,7 @@ if [[ -n "${RUN_ON_STUDIO:-}" && "$(hostname -s)" != "holism-MS" ]]; then
         --exclude='mobile/ios/build-archive' \
         --exclude='mobile/android/app/.cxx' \
         --exclude='backend/.venv' \
+        --exclude='.pytest-venv' \
         --exclude='backend/data/.env*' \
         --exclude='backend/data/*.db*' \
         "$PROJ_ROOT/" "$STUDIO_HOST:$STUDIO_REPO/"

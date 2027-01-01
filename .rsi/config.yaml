@@ -53,6 +53,8 @@ router:
   - backend/app.py
   - backend/db.py
   - backend/agent_chat.py
+  - backend/agent_tools_schema.py
+  - backend/agent_write_intents.py
   - backend/dev_feedback_service.py
   - backend/routes/agent_chat.py
   - backend/routes/dev_feedback.py

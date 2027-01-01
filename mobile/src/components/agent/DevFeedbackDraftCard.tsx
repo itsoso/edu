@@ -44,9 +44,15 @@ export default function DevFeedbackDraftCard({
   const [images, setImages] = useState<{ uri: string; base64: string; mime: string }[]>([])
   const [submitting, setSubmitting] = useState(false)
   const [err, setErr] = useState('')
-  const [submittedItem, setSubmittedItem] = useState<DevFeedbackItem | null>(null)
+  const [submittedItem, setSubmittedItem] = useState<DevFeedbackItem | null>(
+    draft.submitted_item ?? null
+  )
 
   useEffect(() => {
+    if (draft.submitted_item) {
+      setSubmittedItem(draft.submitted_item)
+      return
+    }
     let active = true
     void (async () => {
       const existingId = await getSubmittedFeedbackId(draft.draft_id)
@@ -63,7 +69,7 @@ export default function DevFeedbackDraftCard({
     return () => {
       active = false
     }
-  }, [draft.draft_id])
+  }, [draft.draft_id, draft.submitted_item])
 
   async function handlePickImage() {
     if (!draft.allow_screenshot || images.length >= MAX_IMAGES) return
