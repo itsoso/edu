@@ -283,7 +283,17 @@ export default function Practice() {
             <>
               <div className="bg-white border border-slate-200 rounded-lg p-4 flex items-start justify-between gap-3">
                 <div className="flex-1 min-w-0">
-                  <div className="font-semibold">{active.title}</div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="font-semibold">{active.title}</div>
+                    <Link
+                      to={`/agent?route=/practice&autosend=1&prompt=${encodeURIComponent(
+                        `我正在做「${active.title}」（${active.subject || ''} · ${active.knowledge_point || '综合'}），请帮我梳理这类题的核心突破口和常见易错陷阱（先讲思路，不要直接剧透答案）`
+                      )}`}
+                      className="inline-flex items-center gap-1 rounded-full border border-[#115738]/25 bg-[#F7F6F2] px-2.5 py-0.5 text-[11px] font-semibold text-[#115738] hover:border-[#115738]"
+                    >
+                      ✨ 问小趋势讲思路
+                    </Link>
+                  </div>
                   <div className="text-xs text-slate-500">
                     {active.subject} · {active.knowledge_point}
                   </div>

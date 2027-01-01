@@ -42,6 +42,19 @@ def _is_iso_date(val: Any) -> bool:
         return False
 
 
+def is_iso_past(ts: Any) -> bool:
+    """将 ISO-8601 时间戳归一化为 UTC datetime 后判断是否已过期，兼容 Z 与时区偏移."""
+    if not ts or not isinstance(ts, str):
+        return False
+    try:
+        parsed = dt.datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed < dt.datetime.now(dt.timezone.utc)
+
+
 def compute_plan_hash(action_type: str, payload: dict[str, Any]) -> str:
     canonical = json.dumps(
         {"action_type": action_type, "payload": payload},
@@ -271,7 +284,7 @@ def confirm_write_intent(
             return {"error": "already_confirmed", "receipt": json.loads(rd.get("receipt_json") or "{}")}, 409
         if rd["status"] != "pending":
             return {"error": f"intent_{rd['status']}"}, 409
-        if str(rd["expires_at"]) < now_ts:
+        if is_iso_past(rd["expires_at"]):
             conn.execute(
                 "UPDATE edu_write_intents SET status = 'expired' WHERE id = ? AND status = 'pending'",
                 (intent_id,),
@@ -286,6 +299,20 @@ def confirm_write_intent(
         if compute_plan_hash(action, payload) != rd["plan_hash"]:
             return {"error": "plan_hash_mismatch"}, 409
 
+        # 先核验目标记录仍存在，避免目标在草稿后被删除导致标记 confirmed 或抛出 500
+        if action in ("checkin_task", "skip_or_replace_task"):
+            tid_check = int(payload["task_id"])
+            if not conn.execute(
+                "SELECT id FROM tasks WHERE id = ? AND owner_user_id = ?", (tid_check, owner_id)
+            ).fetchone():
+                return {"error": "task_not_found"}, 404
+        elif action == "mark_mistake_mastered":
+            mid_check = int(payload["mistake_id"])
+            if not conn.execute(
+                "SELECT id FROM mistakes WHERE id = ? AND owner_user_id = ?", (mid_check, owner_id)
+            ).fetchone():
+                return {"error": "mistake_not_found"}, 404
+
         cur = conn.execute(
             "UPDATE edu_write_intents SET status = 'confirmed', confirmed_at = ? WHERE id = ? AND status = 'pending'",
             (now_ts, intent_id),
@@ -297,9 +324,6 @@ def confirm_write_intent(
         if action == "checkin_task":
             tid = int(payload["task_id"])
             cdate = str(payload["checkin_date"])
-            own = conn.execute("SELECT id FROM tasks WHERE id = ? AND owner_user_id = ?", (tid, owner_id)).fetchone()
-            if not own:
-                raise ValueError("task_not_found")
             conn.execute(
                 """INSERT INTO checkins (task_id, checkin_date, completed, duration_minutes, note)
                    VALUES (?, ?, 1, ?, ?)
@@ -311,13 +335,13 @@ def confirm_write_intent(
         elif action == "mark_mistake_mastered":
             mid = int(payload["mistake_id"])
             mastered = 1 if payload.get("mastered", True) else 0
-            own = conn.execute("SELECT id FROM mistakes WHERE id = ? AND owner_user_id = ?", (mid, owner_id)).fetchone()
-            if not own:
-                raise ValueError("mistake_not_found")
-            conn.execute(
+            m_cur = conn.execute(
                 "UPDATE mistakes SET mastered = ?, mastered_at = ? WHERE id = ? AND owner_user_id = ?",
                 (mastered, now_ts if mastered else None, mid, owner_id),
             )
+            if m_cur.rowcount != 1:
+                conn.rollback()
+                return {"error": "mistake_not_found"}, 404
             receipt.update({"mistake_id": mid, "mastered": bool(mastered), "message": "已更新错题掌握状态"})
         elif action == "create_assignment":
             ins = conn.execute(
@@ -344,9 +368,6 @@ def confirm_write_intent(
             receipt.update({"week_start": payload["week_start"], "message": "已保存本周学习目标"})
         elif action == "skip_or_replace_task":
             tid = int(payload["task_id"])
-            own = conn.execute("SELECT id FROM tasks WHERE id = ? AND owner_user_id = ?", (tid, owner_id)).fetchone()
-            if not own:
-                raise ValueError("task_not_found")
             ov = payload["override_action"]
             if ov == "skip":
                 conn.execute(

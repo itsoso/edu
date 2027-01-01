@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { api, type WriteIntentCardData } from '../../api'
 
 const ACTION_LABELS: Record<string, string> = {
@@ -10,13 +10,49 @@ const ACTION_LABELS: Record<string, string> = {
   add_mistake: '收入错题本确认',
 }
 
+function isExpiredIso(expiresAt?: string): boolean {
+  if (!expiresAt) return false
+  const ms = Date.parse(expiresAt)
+  return Number.isFinite(ms) && ms < Date.now()
+}
+
 export default function WriteIntentCard({ card }: { card: WriteIntentCardData }) {
-  const [status, setStatus] = useState(card.status || 'pending')
+  const initialStatus =
+    (card.status || 'pending') === 'pending' && isExpiredIso(card.expires_at)
+      ? 'expired'
+      : card.status || 'pending'
+
+  const [status, setStatus] = useState(initialStatus)
   const [receiptMsg, setReceiptMsg] = useState<string>(card.receipt?.message || '')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
 
+  useEffect(() => {
+    const next =
+      (card.status || 'pending') === 'pending' && isExpiredIso(card.expires_at)
+        ? 'expired'
+        : card.status || 'pending'
+    setStatus(next)
+    setReceiptMsg(card.receipt?.message || '')
+  }, [card.intent_id, card.status, card.expires_at, card.receipt?.message])
+
+  const detailChips = useMemo(() => {
+    const p = card.payload || {}
+    const chips: string[] = []
+    if (typeof p.subject === 'string' && p.subject) chips.push(p.subject)
+    if (typeof p.knowledge_point === 'string' && p.knowledge_point) chips.push(p.knowledge_point)
+    if (typeof p.reason === 'string' && p.reason) chips.push(`错因：${p.reason}`)
+    if (typeof p.checkin_date === 'string' && p.checkin_date) chips.push(p.checkin_date)
+    if (typeof p.due_date === 'string' && p.due_date) chips.push(`截止 ${p.due_date}`)
+    return chips.slice(0, 4)
+  }, [card.payload])
+
   async function handleConfirm() {
+    if (isExpiredIso(card.expires_at)) {
+      setStatus('expired')
+      setErr('')
+      return
+    }
     setBusy(true)
     setErr('')
     try {
@@ -24,7 +60,13 @@ export default function WriteIntentCard({ card }: { card: WriteIntentCardData })
       setStatus(res.status)
       setReceiptMsg(res.receipt?.message || '已执行并保存')
     } catch (e) {
-      setErr(e instanceof Error ? e.message : '确认失败，请稍后重试')
+      const msg = e instanceof Error ? e.message : '确认失败，请稍后重试'
+      if (/expired|410/i.test(msg)) {
+        setStatus('expired')
+        setErr('')
+      } else {
+        setErr(msg)
+      }
     } finally {
       setBusy(false)
     }
@@ -70,9 +112,28 @@ export default function WriteIntentCard({ card }: { card: WriteIntentCardData })
 
       <p className="mt-2 text-slate-700 leading-relaxed">{card.summary}</p>
 
+      {detailChips.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          {detailChips.map((chip) => (
+            <span
+              key={chip}
+              className="rounded-full border border-[#E5D3BF] bg-white px-2.5 py-0.5 text-[11px] text-slate-600"
+            >
+              {chip}
+            </span>
+          ))}
+        </div>
+      )}
+
       {receiptMsg && status === 'confirmed' && (
         <div className="mt-2 rounded-xl bg-white/80 px-3 py-1.5 text-xs font-medium text-[#115738] border border-[#115738]/20">
           回执：{receiptMsg}
+        </div>
+      )}
+
+      {status === 'expired' && (
+        <div className="mt-2 text-xs text-slate-500">
+          该确认卡已超过 10 分钟有效期，如需执行请重新告诉我即可。
         </div>
       )}
 

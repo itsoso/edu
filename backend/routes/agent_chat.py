@@ -12,7 +12,10 @@
 """
 from __future__ import annotations
 
+from collections import deque
 import json
+import threading
+import time
 from typing import Any
 
 from flask import Blueprint, Response, g, jsonify, request, stream_with_context
@@ -24,6 +27,7 @@ from agent_chat import (
     confirm_write_intent,
     run_agent_turn_stream,
 )
+from agent_write_intents import is_iso_past
 from auth import login_required, student_only
 from db import db, row_to_dict, rows_to_dicts
 from dev_feedback_service import (
@@ -35,6 +39,46 @@ from http_utils import json_body
 from llm import LLMClient
 
 bp = Blueprint("agent_chat", __name__)
+
+_CHAT_RATE_WINDOW_SEC = 60.0
+_CHAT_RATE_MAX_TURNS = 20
+_CHAT_REPLAY_MAX_TURNS = 60
+_chat_rate_lock = threading.Lock()
+_chat_rate_buckets: dict[int, deque[float]] = {}
+_chat_replay_buckets: dict[int, deque[float]] = {}
+
+
+def reset_agent_chat_rate_limit() -> None:
+    with _chat_rate_lock:
+        _chat_rate_buckets.clear()
+        _chat_replay_buckets.clear()
+
+
+def _check_bucket(buckets: dict[int, deque[float]], actor_uid: int, max_count: int) -> bool:
+    now = time.monotonic()
+    cutoff = now - _CHAT_RATE_WINDOW_SEC
+    with _chat_rate_lock:
+        # 顺手淘汰过期空桶，防止字典长期增长
+        if len(buckets) > 256:
+            stale = [uid for uid, dq in buckets.items() if not dq or dq[-1] < cutoff]
+            for uid in stale:
+                buckets.pop(uid, None)
+        q = buckets.get(actor_uid)
+        if q is None:
+            q = deque()
+            buckets[actor_uid] = q
+        while q and q[0] < cutoff:
+            q.popleft()
+        if len(q) >= max_count:
+            return False
+        q.append(now)
+        return True
+
+
+def _check_and_record_chat_rate_limit(actor_uid: int, *, is_replay: bool = False) -> bool:
+    if is_replay:
+        return _check_bucket(_chat_replay_buckets, actor_uid, _CHAT_REPLAY_MAX_TURNS)
+    return _check_bucket(_chat_rate_buckets, actor_uid, _CHAT_RATE_MAX_TURNS)
 
 
 @bp.get("/api/agent/bootstrap")
@@ -88,7 +132,7 @@ def list_messages(cid: int):
         ).fetchall()
 
         wi_rows = conn.execute(
-            "SELECT id, status, receipt_json FROM edu_write_intents WHERE conversation_id = ? AND actor_user_id = ?",
+            "SELECT id, status, receipt_json, expires_at FROM edu_write_intents WHERE conversation_id = ? AND actor_user_id = ?",
             (cid, actor_uid),
         ).fetchall()
         wi_map = {r["id"]: row_to_dict(r) for r in wi_rows}
@@ -123,7 +167,10 @@ def list_messages(cid: int):
                 if c.get("card_type") == "write_intent":
                     live = wi_map.get(c.get("intent_id"))
                     if live:
-                        c["status"] = live["status"]
+                        live_status = live["status"]
+                        if live_status == "pending" and is_iso_past(live.get("expires_at")):
+                            live_status = "expired"
+                        c["status"] = live_status
                         if live.get("receipt_json"):
                             try:
                                 c["receipt"] = json.loads(live["receipt_json"])
@@ -221,6 +268,26 @@ def chat_stream():
 
     actor_user = dict(g.current_user)
     owner_id = g.owner_id
+    actor_uid = int(actor_user["id"])
+
+    # 幂等重放不消耗限流配额，防止弱网重试误触 429
+    is_replay = False
+    if cid is not None and client_turn_id:
+        with db() as conn:
+            is_replay = bool(
+                conn.execute(
+                    """SELECT 1 FROM agent_messages m
+                       JOIN agent_conversations c ON c.id = m.conversation_id
+                       WHERE m.conversation_id = ? AND c.actor_user_id = ?
+                         AND m.client_turn_id = ? AND m.role = 'assistant'
+                       LIMIT 1""",
+                    (cid, actor_uid, client_turn_id),
+                ).fetchone()
+            )
+    if not _check_and_record_chat_rate_limit(actor_uid, is_replay=is_replay):
+        resp = jsonify({"error": "rate_limited", "message": "提问太频繁啦，休息 1 分钟再继续吧"})
+        resp.headers["Retry-After"] = "60"
+        return resp, 429
 
     def _sse():
         for ev in run_agent_turn_stream(

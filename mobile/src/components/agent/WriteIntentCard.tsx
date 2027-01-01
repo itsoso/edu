@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { Pressable, StyleSheet, Text, View } from 'react-native'
 import { api, type WriteIntentCardData } from '../../lib/api'
 
@@ -11,13 +11,49 @@ const ACTION_LABELS: Record<string, string> = {
   add_mistake: '收入错题本确认',
 }
 
+function isExpiredIso(expiresAt?: string): boolean {
+  if (!expiresAt) return false
+  const ms = Date.parse(expiresAt)
+  return Number.isFinite(ms) && ms < Date.now()
+}
+
 export default function WriteIntentCard({ card }: { card: WriteIntentCardData }) {
-  const [status, setStatus] = useState(card.status || 'pending')
+  const initialStatus =
+    (card.status || 'pending') === 'pending' && isExpiredIso(card.expires_at)
+      ? 'expired'
+      : card.status || 'pending'
+
+  const [status, setStatus] = useState(initialStatus)
   const [receiptMsg, setReceiptMsg] = useState<string>(card.receipt?.message || '')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
 
+  useEffect(() => {
+    const next =
+      (card.status || 'pending') === 'pending' && isExpiredIso(card.expires_at)
+        ? 'expired'
+        : card.status || 'pending'
+    setStatus(next)
+    setReceiptMsg(card.receipt?.message || '')
+  }, [card.intent_id, card.status, card.expires_at, card.receipt?.message])
+
+  const detailChips = useMemo(() => {
+    const p = card.payload || {}
+    const chips: string[] = []
+    if (typeof p.subject === 'string' && p.subject) chips.push(p.subject)
+    if (typeof p.knowledge_point === 'string' && p.knowledge_point) chips.push(p.knowledge_point)
+    if (typeof p.reason === 'string' && p.reason) chips.push(`错因：${p.reason}`)
+    if (typeof p.checkin_date === 'string' && p.checkin_date) chips.push(p.checkin_date)
+    if (typeof p.due_date === 'string' && p.due_date) chips.push(`截止 ${p.due_date}`)
+    return chips.slice(0, 4)
+  }, [card.payload])
+
   async function handleConfirm() {
+    if (isExpiredIso(card.expires_at)) {
+      setStatus('expired')
+      setErr('')
+      return
+    }
     setBusy(true)
     setErr('')
     try {
@@ -25,7 +61,13 @@ export default function WriteIntentCard({ card }: { card: WriteIntentCardData })
       setStatus(res.status)
       setReceiptMsg(res.receipt?.message || '已执行并保存')
     } catch (e) {
-      setErr(e instanceof Error ? e.message : '确认失败，请稍后重试')
+      const msg = e instanceof Error ? e.message : '确认失败，请稍后重试'
+      if (/expired|410/i.test(msg)) {
+        setStatus('expired')
+        setErr('')
+      } else {
+        setErr(msg)
+      }
     } finally {
       setBusy(false)
     }
@@ -73,10 +115,24 @@ export default function WriteIntentCard({ card }: { card: WriteIntentCardData })
 
       <Text style={styles.summary}>{card.summary}</Text>
 
+      {detailChips.length > 0 && (
+        <View style={styles.chipsRow}>
+          {detailChips.map((chip) => (
+            <Text key={chip} style={styles.detailChip}>
+              {chip}
+            </Text>
+          ))}
+        </View>
+      )}
+
       {status === 'confirmed' && !!receiptMsg && (
         <View style={styles.receiptBox}>
           <Text style={styles.receiptText}>回执：{receiptMsg}</Text>
         </View>
+      )}
+
+      {status === 'expired' && (
+        <Text style={styles.expiredHint}>该确认卡已超过 10 分钟有效期，如需执行请重新告诉我即可。</Text>
       )}
 
       {!!err && <Text style={styles.errText}>{err}</Text>}
@@ -126,6 +182,18 @@ const styles = StyleSheet.create({
   badgeDone: { backgroundColor: '#E8F3EC', color: '#115738' },
   badgeMuted: { backgroundColor: '#F1F5F9', color: '#64748B' },
   summary: { marginTop: 8, fontSize: 13, lineHeight: 19, color: '#334155' },
+  chipsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 7 },
+  detailChip: {
+    fontSize: 11,
+    color: '#475569',
+    backgroundColor: '#FFFFFF',
+    borderColor: '#E5D3BF',
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    overflow: 'hidden',
+  },
   receiptBox: {
     marginTop: 8,
     backgroundColor: '#FFFFFF',
@@ -136,6 +204,7 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
   },
   receiptText: { fontSize: 12, color: '#115738', fontWeight: '600' },
+  expiredHint: { marginTop: 6, fontSize: 11.5, color: '#64748B' },
   errText: { marginTop: 6, fontSize: 12, color: '#DC2626' },
   btnRow: {
     marginTop: 10,

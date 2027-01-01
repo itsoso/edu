@@ -305,6 +305,7 @@ function PracticeDetailView({
   hPadding: number
   showBack: boolean
 }) {
+  const navigation = useNavigation<any>()
   return (
     <View style={{ flex: 1 }}>
       <View style={styles.detailHeader}>
@@ -330,6 +331,19 @@ function PracticeDetailView({
         <Text style={styles.setMeta}>
           {set.subject} · {set.knowledge_point}
         </Text>
+        <Pressable
+          onPress={() =>
+            navigation.navigate('AskTrend', {
+              sourceRoute: '/practice',
+              autoSend: true,
+              promptNonce: Date.now(),
+              initialPrompt: `我正在做「${set.title}」（${set.subject || ''} · ${set.knowledge_point || '综合'}），请帮我梳理这类题的核心突破口和常见易错陷阱（先讲思路，不要直接剧透答案）`,
+            })
+          }
+          style={styles.askAgentBtn}
+        >
+          <Text style={styles.askAgentBtnText}>✨ 问小趋势讲思路</Text>
+        </Pressable>
 
         {set.status === 'generating' && (
           <View style={styles.genBox}>
@@ -796,4 +810,16 @@ const styles = StyleSheet.create({
     marginBottom: 2,
   },
   feedbackText: { fontSize: 13, color: colors.slate700, lineHeight: 20 },
+  askAgentBtn: {
+    alignSelf: 'flex-start',
+    marginTop: 8,
+    marginBottom: 4,
+    backgroundColor: '#F7F6F2',
+    borderWidth: 1,
+    borderColor: '#BBD8C7',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  askAgentBtnText: { fontSize: 12, fontWeight: '600', color: '#115738' },
 })

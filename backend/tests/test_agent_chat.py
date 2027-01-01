@@ -667,3 +667,92 @@ def test_cjk_compound_method_search_and_idempotent_retry_replay(client, helpers,
     assert done3.get("replayed") is True
     assert done3.get("followups") == done2["followups"]
 
+
+def test_expired_write_intent_hydration_deleted_target_404_and_chat_rate_limit(client, helpers, monkeypatch):
+    import agent_chat as ac_mod
+
+    stu = helpers.register_student(client, username="wi_edge_stu", name="边界同学")
+    with db() as conn:
+        m_cur = conn.execute(
+            "INSERT INTO mistakes (owner_user_id, subject, question_text, reason, knowledge_point, mastered) "
+            "VALUES (?, '数学', '待删错题', '计算错', '圆周角', 0)",
+            (stu["id"],),
+        )
+        mid = m_cur.lastrowid
+        c_cur = conn.execute(
+            "INSERT INTO agent_conversations (actor_user_id, owner_user_id, title) VALUES (?, ?, '确认卡边界')",
+            (stu["id"], stu["id"]),
+        )
+        cid = c_cur.lastrowid
+
+    gw = ac_mod.ToolGateway(
+        actor_user=stu,
+        owner_id=stu["id"],
+        conversation_id=cid,
+        surface="web",
+        current_route="/agent",
+    )
+    res_del = gw.execute(
+        "edu_record_intent",
+        {"action": "mark_mistake_mastered", "mistake_id": mid, "summary": "标记圆周角错题掌握"},
+    )
+    wi_del_id = res_del["intent_id"]
+
+    res_exp = gw.execute(
+        "edu_record_intent",
+        {"action": "create_assignment", "title": "旧待办", "summary": "添加旧待办"},
+    )
+    wi_exp_id = res_exp["intent_id"]
+    with db() as conn:
+        # 删除目标错题，验证 confirm 优雅返回 404 而非 500
+        conn.execute("DELETE FROM mistakes WHERE id = ?", (mid,))
+        # 将另一张卡设为已过期并写入消息卡片，验证 list_messages 自动水合为 expired
+        conn.execute("UPDATE edu_write_intents SET expires_at = '2020-01-01T00:00:00+00:00' WHERE id = ?", (wi_exp_id,))
+        conn.execute(
+            "INSERT INTO agent_messages (conversation_id, role, content, cards_json) VALUES (?, 'assistant', '请确认', ?)",
+            (cid, json.dumps([gw.emitted_cards[1]], ensure_ascii=False)),
+        )
+
+    conf_missing = client.post(f"/api/agent/write-intents/{wi_del_id}/confirm")
+    assert conf_missing.status_code == 404
+    assert conf_missing.get_json()["error"] == "mistake_not_found"
+
+    msgs = client.get(f"/api/agent/conversations/{cid}/messages").get_json()["messages"]
+    assert msgs[0]["cards"][0]["status"] == "expired"
+
+    # 验证聊天流限流：前 20 次正常，第 21 次 429，但已完成的 client_turn_id 重放不受限流拦截
+    class QuickLLM:
+        model = "fake-quick"
+
+        def configured(self):
+            return True
+
+        def chat_stream_with_tools(self, messages, tools=None, **kwargs):
+            yield {"type": "delta", "text": "ok"}
+            yield {"type": "done", "content": "ok", "tool_calls": [], "finish_reason": "stop"}
+
+    monkeypatch.setattr(ac_mod, "get_llm", lambda: QuickLLM())
+    for i in range(20):
+        r = client.post(
+            "/api/agent/chat/stream",
+            json={"conversation_id": cid, "message": f"ping {i}", "client_turn_id": f"turn_{i}"},
+        )
+        assert r.status_code == 200
+        _ = r.get_data(as_text=True)
+
+    r21 = client.post(
+        "/api/agent/chat/stream",
+        json={"conversation_id": cid, "message": "ping 20", "client_turn_id": "turn_20"},
+    )
+    assert r21.status_code == 429
+    assert r21.get_json()["error"] == "rate_limited"
+
+    replay = client.post(
+        "/api/agent/chat/stream",
+        json={"conversation_id": cid, "message": "ping 0", "client_turn_id": "turn_0"},
+    )
+    assert replay.status_code == 200
+    evs = _parse_sse(replay.get_data(as_text=True))
+    assert any(e["event"] == "done" and e["data"].get("replayed") for e in evs)
+
+

@@ -295,6 +295,7 @@ class LLMClient:
         for attempt in range(max(0, max_retries) + 1):
             content_parts: list[str] = []
             tc_acc: dict[int, dict[str, Any]] = {}
+            last_tc_idx = 0
             finish_reason: str | None = None
             retry_without_thinking = False
             retry_transient = False
@@ -363,6 +364,12 @@ class LLMClient:
                             if not isinstance(delta, dict):
                                 continue
                             delta_text = delta.get("content")
+                            if isinstance(delta_text, list):
+                                delta_text = "".join(
+                                    str(part.get("text") or "")
+                                    for part in delta_text
+                                    if isinstance(part, dict)
+                                )
                             if isinstance(delta_text, str) and delta_text:
                                 emitted_any = True
                                 content_parts.append(delta_text)
@@ -372,7 +379,15 @@ class LLMClient:
                                 for tc in delta_tcs:
                                     if not isinstance(tc, dict):
                                         continue
-                                    idx = int(tc.get("index", len(tc_acc)))
+                                    raw_idx = tc.get("index")
+                                    if raw_idx is not None:
+                                        idx = int(raw_idx)
+                                        last_tc_idx = idx
+                                    elif tc.get("id"):
+                                        idx = len(tc_acc)
+                                        last_tc_idx = idx
+                                    else:
+                                        idx = last_tc_idx
                                     slot = tc_acc.setdefault(
                                         idx,
                                         {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},

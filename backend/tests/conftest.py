@@ -47,10 +47,12 @@ def client(test_db_path, monkeypatch):
     monkeypatch.setattr(cleanup, "start_cleanup_daemon", lambda: None)
 
     # 每个测试重置认证限流计数，防止跨用例误伤
+    from routes.agent_chat import reset_agent_chat_rate_limit
     from routes.auth_routes import reset_auth_rate_limit
     from routes.dev_feedback import reset_dev_feedback_rate_limit
     reset_auth_rate_limit()
     reset_dev_feedback_rate_limit()
+    reset_agent_chat_rate_limit()
 
     # 必须在 DB 替换之后 import app
     from app import create_app

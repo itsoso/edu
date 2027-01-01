@@ -64,6 +64,7 @@ export default function AgentChat() {
     asstKey: string
   } | null>(null)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const [draggingImage, setDraggingImage] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [attentionExpanded, setAttentionExpanded] = useState(false)
   const [attentionItems, setAttentionItems] = useState<DevFeedbackItem[]>([])
@@ -425,8 +426,36 @@ export default function AgentChat() {
         onDelete={(cid) => void handleDeleteConversation(cid)}
       />
 
-      {/* 主对话区域 */}
-      <section className="flex min-w-0 flex-1 flex-col">
+      {/* 主对话区域（支持拖拽题目照片或截图上传） */}
+      <section
+        className="relative flex min-w-0 flex-1 flex-col"
+        onDragOver={(e) => {
+          if (!allowImageUpload || sending) return
+          if (e.dataTransfer?.types?.includes('Files')) {
+            e.preventDefault()
+            setDraggingImage(true)
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDraggingImage(false)
+          }
+        }}
+        onDrop={(e) => {
+          setDraggingImage(false)
+          if (!allowImageUpload || sending) return
+          const file = e.dataTransfer?.files?.[0]
+          if (file && file.type.startsWith('image/')) {
+            e.preventDefault()
+            handleSelectImageFile(file)
+          }
+        }}
+      >
+        {draggingImage && (
+          <div className="pointer-events-none absolute inset-3 z-20 flex items-center justify-center rounded-2xl border-2 border-dashed border-[#115738] bg-[#F7F6F2]/92 text-sm font-semibold text-[#115738]">
+            📷 松开鼠标，附带题目照片/截图给小趋势分析
+          </div>
+        )}
         <header className="flex items-center justify-between border-b border-[#E5E0D5] bg-white/90 px-4 py-3">
           <div className="flex items-center gap-2">
             <button
