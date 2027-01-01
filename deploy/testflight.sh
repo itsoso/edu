@@ -76,6 +76,10 @@ if [[ -n "${RUN_ON_STUDIO:-}" && "$(hostname -s)" != "holism-MS" ]]; then
       export PATH=\"/opt/homebrew/opt/ruby@3.3/bin:/opt/homebrew/bin:\$HOME/.volta/bin:\$PATH\"
       export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
       cd $STUDIO_REPO
+      STUDIO_NODE=\$(command -v node || true)
+      if [ -n \"\$STUDIO_NODE\" ]; then
+        printf 'export NODE_BINARY=%s\n' \"\$STUDIO_NODE\" > mobile/ios/.xcode.env.local
+      fi
       if [ ! -d mobile/node_modules ]; then
         (cd mobile && npm ci --registry=https://registry.npmjs.org)
       fi
