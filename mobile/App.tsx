@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   AppState,
@@ -46,6 +46,11 @@ import ScheduleScreen from './src/screens/ScheduleScreen'
 import DeskScreen from './src/screens/DeskScreen'
 import DeskCameraScreen from './src/screens/DeskCameraScreen'
 import { colors } from './src/lib/theme'
+import { api } from './src/lib/api'
+import {
+  setFeedbackAttentionCount,
+  subscribeFeedbackAttention,
+} from './src/lib/feedbackAttentionBus'
 
 const Stack = createNativeStackNavigator()
 const Tab = createBottomTabNavigator()
@@ -57,6 +62,30 @@ function tabIcon(label: string) {
 }
 
 function MainTabs() {
+  const [attentionCount, setAttentionCount] = useState(0)
+
+  useEffect(() => {
+    const unsub = subscribeFeedbackAttention(setAttentionCount)
+    const refreshAttention = () => {
+      if (typeof api.agentBootstrap !== 'function') return
+      void api
+        .agentBootstrap()
+        .then((boot) => {
+          setFeedbackAttentionCount(boot.feedback_attention?.discussing_count || 0)
+        })
+        .catch(() => {})
+    }
+    refreshAttention()
+    const sub = AppState.addEventListener('change', (next) => {
+      if (next === 'active') refreshAttention()
+    })
+    return () => {
+      unsub()
+      sub.remove()
+      setFeedbackAttentionCount(0)
+    }
+  }, [])
+
   return (
     <Tab.Navigator
       screenOptions={{
@@ -74,7 +103,12 @@ function MainTabs() {
       <Tab.Screen
         name="AskTrend"
         component={AgentChatScreen}
-        options={{ title: '问趋势', tabBarIcon: tabIcon('✨') }}
+        options={{
+          title: '问趋势',
+          tabBarIcon: tabIcon('✨'),
+          tabBarBadge: attentionCount > 0 ? attentionCount : undefined,
+          tabBarBadgeStyle: { backgroundColor: '#D79358', color: '#FFFFFF', fontSize: 10 },
+        }}
       />
       <Tab.Screen
         name="Home"

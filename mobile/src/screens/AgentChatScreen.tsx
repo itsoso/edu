@@ -4,17 +4,17 @@ import {
   Alert,
   Image,
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
-import { useNavigation, useRoute } from '@react-navigation/native'
+import { useFocusEffect, useNavigation, useRoute } from '@react-navigation/native'
 import { launchCamera, launchImageLibrary } from 'react-native-image-picker'
 import {
   api,
@@ -25,11 +25,14 @@ import {
   type DevFeedbackItem,
 } from '../lib/api'
 import MathText from '../components/MathText'
+import AgentEmptyState from '../components/agent/AgentEmptyState'
+import AgentHistoryModal from '../components/agent/AgentHistoryModal'
 import DevFeedbackDraftCard from '../components/agent/DevFeedbackDraftCard'
 import DevFeedbackCoCreationPanel from '../components/agent/DevFeedbackCoCreationPanel'
 import StudyActionCard from '../components/agent/StudyActionCard'
 import WriteIntentCard from '../components/agent/WriteIntentCard'
 import { sanitizeMobileRoute } from '../lib/devFeedbackContext'
+import { setFeedbackAttentionCount } from '../lib/feedbackAttentionBus'
 
 type LocalMsg = {
   key: string
@@ -62,6 +65,7 @@ export default function AgentChatScreen() {
   const [stageLabel, setStageLabel] = useState('')
   const [err, setErr] = useState('')
   const [lastAttempt, setLastAttempt] = useState<{
+    turnId: string
     text: string
     photo?: { uri: string; dataUrl: string } | null
     uKey: string
@@ -70,31 +74,44 @@ export default function AgentChatScreen() {
   const [historyVisible, setHistoryVisible] = useState(false)
   const [attentionExpanded, setAttentionExpanded] = useState(false)
   const [attentionItems, setAttentionItems] = useState<DevFeedbackItem[]>([])
+  const [discussingCount, setDiscussingCount] = useState(0)
   const abortBox = useRef<{ abort?: () => void }>({})
   const turnGenRef = useRef(0)
   const handledNonceRef = useRef<number | string | null>(null)
   const scrollRef = useRef<ScrollView>(null)
 
-  const loadInitial = useCallback(async () => {
+  const loadInitial = useCallback(async (silent = false) => {
     try {
       const [boot, convs] = await Promise.all([
         api.agentBootstrap(),
         api.listAgentConversations(25),
       ])
       setBootstrap(boot)
-      setAttentionItems(boot.feedback_attention?.items_needing_reply || [])
+      const items = boot.feedback_attention?.items_needing_reply || []
+      const count = boot.feedback_attention?.discussing_count ?? items.length
+      setAttentionItems(items)
+      setDiscussingCount(count)
+      setFeedbackAttentionCount(count)
       setConversations(convs.items || [])
     } catch (e) {
-      setErr(e instanceof Error ? e.message : '加载小趋势助手失败')
+      if (!silent) {
+        setErr(e instanceof Error ? e.message : '加载小趋势助手失败')
+      }
     }
   }, [])
 
   useEffect(() => {
-    void loadInitial()
+    void loadInitial(false)
     return () => {
       abortBox.current.abort?.()
     }
   }, [loadInitial])
+
+  useFocusEffect(
+    useCallback(() => {
+      void loadInitial(true)
+    }, [loadInitial])
+  )
 
   useEffect(() => {
     const prefill = route?.params?.initialPrompt
@@ -103,7 +120,7 @@ export default function AgentChatScreen() {
     if (handledNonceRef.current === nonce) return
     handledNonceRef.current = nonce
     if (route?.params?.autoSend) {
-      void handleSend(prefill.trim())
+      void handleSend(prefill.trim(), undefined, undefined, { forceNewConversation: true })
     } else {
       setInput(prefill.trim())
     }
@@ -220,32 +237,51 @@ export default function AgentChatScreen() {
     }
   }
 
+  async function handleShareAssistantText(content: string) {
+    try {
+      await Share.share({ message: content })
+    } catch {
+      /* ignore user cancel */
+    }
+  }
+
   async function handleSend(
     textOverride?: string,
     photoOverride?: { uri: string; dataUrl: string } | null,
-    replaceKeys?: [string, string]
+    replaceKeys?: [string, string],
+    opts?: { retryTurnId?: string; forceNewConversation?: boolean }
   ) {
     const text = (textOverride ?? input).trim()
     const photo = photoOverride !== undefined ? photoOverride : attachedPhoto
-    if ((!text && !photo) || sending) return
+    if (!text && !photo) return
+    if (sending && !opts?.forceNewConversation) return
+    if (opts?.forceNewConversation) {
+      abortBox.current.abort?.()
+    }
     turnGenRef.current += 1
     const gen = turnGenRef.current
-    const turnId = makeTurnId()
+    const turnId = opts?.retryTurnId || makeTurnId()
     const uKey = `u_${turnId}`
     const aKey = `a_${turnId}`
+    const targetConvId = opts?.forceNewConversation ? null : activeConvId
+    if (opts?.forceNewConversation) {
+      setActiveConvId(null)
+    }
 
     setInput('')
     setAttachedPhoto(null)
     setErr('')
     setFollowups([])
-    setLastAttempt({ text, photo, uKey, aKey })
+    setLastAttempt({ turnId, text, photo, uKey, aKey })
     setSending(true)
     setStageLabel(photo ? '正在看图分析…' : '小趋势正在思考…')
 
     setMessages((prev) => {
-      const base = replaceKeys
-        ? prev.filter((m) => m.key !== replaceKeys[0] && m.key !== replaceKeys[1])
-        : prev
+      const base = opts?.forceNewConversation
+        ? []
+        : replaceKeys
+          ? prev.filter((m) => m.key !== replaceKeys[0] && m.key !== replaceKeys[1])
+          : prev
       return [
         ...base,
         {
@@ -260,10 +296,13 @@ export default function AgentChatScreen() {
     })
     setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 80)
 
+    const turnAbort: { abort?: () => void } = {}
+    abortBox.current = turnAbort
+
     try {
       await api.streamAgentChat(
         {
-          conversation_id: activeConvId ?? undefined,
+          conversation_id: targetConvId ?? undefined,
           client_turn_id: turnId,
           message: text,
           image_base64: photo?.dataUrl,
@@ -315,7 +354,7 @@ export default function AgentChatScreen() {
           }
           scrollRef.current?.scrollToEnd({ animated: false })
         },
-        { abortRef: abortBox.current }
+        { abortRef: turnAbort }
       )
       if (gen !== turnGenRef.current) return
       const convs = await api.listAgentConversations(25).catch(() => null)
@@ -362,8 +401,6 @@ export default function AgentChatScreen() {
     return null
   }
 
-  const focus = bootstrap?.focus_summary
-
   return (
     <SafeAreaView style={styles.safe} edges={['top', 'left', 'right']}>
       {/* 顶部 ChatHeader */}
@@ -381,7 +418,7 @@ export default function AgentChatScreen() {
             style={styles.feedbackIconBtn}
           >
             <Text style={styles.feedbackIconText}>✎</Text>
-            {attentionItems.length > 0 && <View style={styles.attentionDot} />}
+            {discussingCount > 0 && <View style={styles.attentionDot} />}
           </Pressable>
           <Pressable onPress={startNewConversation} style={styles.headerBtn}>
             <Text style={styles.headerBtnText}>+ 新对话</Text>
@@ -394,7 +431,7 @@ export default function AgentChatScreen() {
         <View style={styles.attentionBanner}>
           <View style={styles.attentionRow}>
             <Text style={styles.attentionText} numberOfLines={1}>
-              💬 有 {attentionItems.length} 条改进方案待你确认推进
+              💬 有 {Math.max(discussingCount, attentionItems.length)} 条改进方案待你确认推进
             </Text>
             <Pressable
               onPress={() => setAttentionExpanded((v) => !v)}
@@ -413,11 +450,20 @@ export default function AgentChatScreen() {
                     key={it.id}
                     item={it}
                     onUpdated={(updated) => {
+                      const wasDiscussing = it.stage === 'discussing'
+                      const isStillDiscussing = updated.stage === 'discussing'
                       setAttentionItems((prev) =>
-                        updated.stage === 'discussing'
+                        isStillDiscussing
                           ? prev.map((x) => (x.id === updated.id ? updated : x))
                           : prev.filter((x) => x.id !== updated.id)
                       )
+                      if (wasDiscussing && !isStillDiscussing) {
+                        setDiscussingCount((c) => {
+                          const nextCount = Math.max(0, c - 1)
+                          setFeedbackAttentionCount(nextCount)
+                          return nextCount
+                        })
+                      }
                     }}
                   />
                 ))}
@@ -439,75 +485,11 @@ export default function AgentChatScreen() {
           keyboardShouldPersistTaps="handled"
         >
           {messages.length === 0 ? (
-            <View style={styles.emptyWrap}>
-              <View style={styles.heroCard}>
-                <Text style={styles.heroEyebrow}>✨ 问小趋势</Text>
-                <Text style={styles.heroGreeting}>
-                  {bootstrap?.greeting || '查成绩走势、拍题找思路、挑错题重练，或随手反馈界面 Bug 与功能想法。'}
-                </Text>
-                {focus && (
-                  <View style={styles.metricsGrid}>
-                    <View style={styles.metricItem}>
-                      <Text style={styles.metricLabel}>未掌握错题</Text>
-                      <Text style={[styles.metricValue, { color: '#115738' }]}>
-                        {focus.unmastered_mistakes}
-                      </Text>
-                    </View>
-                    <View style={styles.metricItem}>
-                      <Text style={styles.metricLabel}>今日打卡</Text>
-                      <Text style={styles.metricValue}>
-                        {focus.today_tasks_done}/{focus.today_tasks_total}
-                      </Text>
-                    </View>
-                    <View style={styles.metricItem}>
-                      <Text style={styles.metricLabel}>待办任务</Text>
-                      <Text style={[styles.metricValue, { color: '#D79358' }]}>
-                        {focus.pending_assignments}
-                      </Text>
-                    </View>
-                    <View style={styles.metricItem}>
-                      <Text style={styles.metricLabel}>连打天数</Text>
-                      <Text style={styles.metricValue}>{focus.streak_days}天</Text>
-                    </View>
-                  </View>
-                )}
-
-                {/* 高频快捷直达胶囊 */}
-                <View style={styles.quickNavRow}>
-                  {!bootstrap?.capabilities?.is_parent && (
-                    <Pressable onPress={() => navigation.navigate('Desk')} style={styles.quickNavPill}>
-                      <Text style={styles.quickNavText}>🖋️ 下一笔</Text>
-                    </Pressable>
-                  )}
-                  <Pressable onPress={() => navigation.navigate('Essays')} style={styles.quickNavPill}>
-                    <Text style={styles.quickNavText}>✍️ 作文</Text>
-                  </Pressable>
-                  <Pressable onPress={() => navigation.navigate('Trends')} style={styles.quickNavPill}>
-                    <Text style={styles.quickNavText}>📈 成绩趋势</Text>
-                  </Pressable>
-                  <Pressable onPress={() => navigation.navigate('DevFeedback')} style={styles.quickNavPill}>
-                    <Text style={styles.quickNavText}>💬 反馈进度</Text>
-                  </Pressable>
-                </View>
-              </View>
-
-              {bootstrap?.starter_chips && bootstrap.starter_chips.length > 0 && (
-                <View style={styles.chipsWrap}>
-                  {bootstrap.starter_chips.map((chip) => (
-                    <Pressable
-                      key={chip.label}
-                      onPress={() => void handleSend(chip.prompt)}
-                      style={({ pressed }) => [styles.starterChip, pressed && { opacity: 0.78 }]}
-                    >
-                      <Text style={styles.starterTitle}>{chip.label}</Text>
-                      <Text style={styles.starterPrompt} numberOfLines={2}>
-                        {chip.prompt}
-                      </Text>
-                    </Pressable>
-                  ))}
-                </View>
-              )}
-            </View>
+            <AgentEmptyState
+              bootstrap={bootstrap}
+              onNavigate={(routeName) => navigation.navigate(routeName)}
+              onSelectPrompt={(prompt) => void handleSend(prompt)}
+            />
           ) : (
             <View style={styles.msgList}>
               {messages.map((m) => (
@@ -528,7 +510,20 @@ export default function AgentChatScreen() {
                       {m.role === 'user' ? (
                         <Text style={styles.userText}>{m.content}</Text>
                       ) : (
-                        <MathText text={m.content} markdown style={styles.asstText} />
+                        <>
+                          <MathText text={m.content} markdown style={styles.asstText} />
+                          {!m.streaming && (
+                            <View style={styles.asstFooter}>
+                              <Pressable
+                                onPress={() => void handleShareAssistantText(m.content)}
+                                hitSlop={8}
+                                style={styles.copyActionBtn}
+                              >
+                                <Text style={styles.copyActionText}>分享 / 复制</Text>
+                              </Pressable>
+                            </View>
+                          )}
+                        </>
                       )}
                     </View>
                   )}
@@ -569,10 +564,12 @@ export default function AgentChatScreen() {
               {lastAttempt && !sending && (
                 <Pressable
                   onPress={() =>
-                    void handleSend(lastAttempt.text, lastAttempt.photo, [
-                      lastAttempt.uKey,
-                      lastAttempt.aKey,
-                    ])
+                    void handleSend(
+                      lastAttempt.text,
+                      lastAttempt.photo,
+                      [lastAttempt.uKey, lastAttempt.aKey],
+                      { retryTurnId: lastAttempt.turnId }
+                    )
                   }
                   style={styles.retryPill}
                 >
@@ -643,81 +640,22 @@ export default function AgentChatScreen() {
         </View>
       </KeyboardAvoidingView>
 
-      {/* 历史对话抽屉弹窗 */}
-      <Modal
+      <AgentHistoryModal
         visible={historyVisible}
-        animationType="slide"
-        transparent
-        onRequestClose={() => setHistoryVisible(false)}
-      >
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>历史对话</Text>
-              <Pressable onPress={() => setHistoryVisible(false)}>
-                <Text style={styles.modalClose}>关闭</Text>
-              </Pressable>
-            </View>
-            <ScrollView style={{ maxHeight: 380 }}>
-              {conversations.length === 0 ? (
-                <Text style={styles.modalEmpty}>暂无历史对话</Text>
-              ) : (
-                conversations.map((c) => (
-                  <View key={c.id} style={styles.convRow}>
-                    {renamingId === c.id ? (
-                      <View style={styles.renameRow}>
-                        <TextInput
-                          autoFocus
-                          value={renameText}
-                          onChangeText={setRenameText}
-                          onSubmitEditing={() => void commitRename(c.id)}
-                          style={styles.renameInput}
-                          maxLength={40}
-                        />
-                        <Pressable onPress={() => void commitRename(c.id)} style={styles.renameSaveBtn}>
-                          <Text style={styles.renameSaveText}>保存</Text>
-                        </Pressable>
-                      </View>
-                    ) : (
-                      <>
-                        <Pressable
-                          onPress={() => void selectConversation(c.id)}
-                          style={styles.convMain}
-                        >
-                          <Text
-                            style={[
-                              styles.convTitle,
-                              activeConvId === c.id && { color: '#115738', fontWeight: '700' },
-                            ]}
-                            numberOfLines={1}
-                          >
-                            {c.title}
-                          </Text>
-                        </Pressable>
-                        <Pressable
-                          onPress={() => {
-                            setRenamingId(c.id)
-                            setRenameText(c.title)
-                          }}
-                          style={styles.convRename}
-                        >
-                          <Text style={styles.convRenameText}>重命名</Text>
-                        </Pressable>
-                        <Pressable
-                          onPress={() => void handleDeleteConversation(c.id)}
-                          style={styles.convDel}
-                        >
-                          <Text style={styles.convDelText}>删除</Text>
-                        </Pressable>
-                      </>
-                    )}
-                  </View>
-                ))
-              )}
-            </ScrollView>
-          </View>
-        </View>
-      </Modal>
+        conversations={conversations}
+        activeConvId={activeConvId}
+        renamingId={renamingId}
+        renameText={renameText}
+        onRenameTextChange={setRenameText}
+        onStartRename={(c) => {
+          setRenamingId(c.id)
+          setRenameText(c.title)
+        }}
+        onCommitRename={(cid) => void commitRename(cid)}
+        onSelect={(cid) => void selectConversation(cid)}
+        onDelete={(cid) => void handleDeleteConversation(cid)}
+        onClose={() => setHistoryVisible(false)}
+      />
     </SafeAreaView>
   )
 }
@@ -791,60 +729,6 @@ const styles = StyleSheet.create({
   },
   attentionToggleText: { fontSize: 11.5, fontWeight: '700', color: '#FFFFFF' },
   scrollContent: { padding: 14, paddingBottom: 24 },
-  emptyWrap: { gap: 14 },
-  heroCard: {
-    backgroundColor: '#FFFFFF',
-    borderColor: '#DFD8CA',
-    borderWidth: 1,
-    borderRadius: 20,
-    padding: 16,
-  },
-  heroEyebrow: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#115738',
-    marginBottom: 6,
-  },
-  heroGreeting: { fontSize: 15, lineHeight: 22, color: '#0F172A', fontWeight: '500' },
-  metricsGrid: { flexDirection: 'row', gap: 8, marginTop: 14 },
-  metricItem: {
-    flex: 1,
-    backgroundColor: '#F7F6F2',
-    borderRadius: 12,
-    paddingVertical: 9,
-    paddingHorizontal: 6,
-    alignItems: 'center',
-  },
-  metricLabel: { fontSize: 10.5, color: '#64748B' },
-  metricValue: { fontSize: 15, fontWeight: '700', color: '#0F172A', marginTop: 2 },
-  quickNavRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-    marginTop: 12,
-    paddingTop: 12,
-    borderTopWidth: 1,
-    borderTopColor: '#F1EFE9',
-  },
-  quickNavPill: {
-    backgroundColor: '#F7F6F2',
-    borderColor: '#E2DDD1',
-    borderWidth: 1,
-    borderRadius: 999,
-    paddingHorizontal: 11,
-    paddingVertical: 5,
-  },
-  quickNavText: { fontSize: 12, color: '#334155', fontWeight: '500' },
-  chipsWrap: { gap: 10 },
-  starterChip: {
-    backgroundColor: '#FFFFFF',
-    borderColor: '#DFD8CA',
-    borderWidth: 1,
-    borderRadius: 14,
-    padding: 13,
-  },
-  starterTitle: { fontSize: 13.5, fontWeight: '700', color: '#115738' },
-  starterPrompt: { fontSize: 12, color: '#64748B', marginTop: 3, lineHeight: 17 },
   msgList: { gap: 14 },
   msgGroup: { gap: 8 },
   alignEnd: { alignItems: 'flex-end' },
@@ -867,6 +751,18 @@ const styles = StyleSheet.create({
   },
   userText: { fontSize: 14, lineHeight: 20, color: '#FFFFFF' },
   asstText: { fontSize: 14, lineHeight: 21, color: '#1E293B' },
+  asstFooter: {
+    marginTop: 6,
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+  },
+  copyActionBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 6,
+    backgroundColor: '#F8FAFC',
+  },
+  copyActionText: { fontSize: 11, color: '#64748B', fontWeight: '500' },
   cardsWrap: { width: '100%', gap: 10 },
   stagePill: {
     flexDirection: 'row',
@@ -992,58 +888,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   stopBtnText: { fontSize: 13, fontWeight: '600', color: '#B91C1C' },
-  modalBackdrop: {
-    flex: 1,
-    backgroundColor: 'rgba(15,23,42,0.35)',
-    justifyContent: 'flex-end',
-  },
-  modalSheet: {
-    backgroundColor: '#FFFFFF',
-    borderTopLeftRadius: 22,
-    borderTopRightRadius: 22,
-    padding: 18,
-    paddingBottom: 32,
-  },
-  modalHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 12,
-  },
-  modalTitle: { fontSize: 16, fontWeight: '700', color: '#0F172A' },
-  modalClose: { fontSize: 14, color: '#115738', fontWeight: '600' },
-  modalEmpty: { textAlign: 'center', color: '#94A3B8', paddingVertical: 24, fontSize: 13 },
-  convRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    borderBottomWidth: 1,
-    borderBottomColor: '#F1F5F9',
-    paddingVertical: 11,
-  },
-  convMain: { flex: 1, paddingRight: 10 },
-  convTitle: { fontSize: 14, color: '#334155' },
-  convRename: { paddingHorizontal: 8, paddingVertical: 4 },
-  convRenameText: { fontSize: 12, color: '#115738', fontWeight: '600' },
-  convDel: { paddingHorizontal: 8, paddingVertical: 4 },
-  convDelText: { fontSize: 12, color: '#DC2626' },
-  renameRow: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 },
-  renameInput: {
-    flex: 1,
-    borderWidth: 1,
-    borderColor: '#115738',
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    fontSize: 13,
-    color: '#0F172A',
-  },
-  renameSaveBtn: {
-    backgroundColor: '#115738',
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-  },
-  renameSaveText: { fontSize: 12, fontWeight: '700', color: '#FFFFFF' },
   followupRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingTop: 4 },
   followupChip: {
     backgroundColor: '#FFFFFF',

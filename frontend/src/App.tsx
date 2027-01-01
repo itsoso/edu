@@ -5,6 +5,7 @@ import { useAuth } from './auth'
 import { sanitizeNextPath } from './healthAuth'
 import { useIsDesktop } from './hooks/useMediaQuery'
 import { useInstallPrompt } from './hooks/useInstallPrompt'
+import { api } from './api'
 import signals from './lib/signals'
 import { recordErrorBreadcrumb } from './lib/devFeedbackContext'
 
@@ -263,7 +264,38 @@ function Shell() {
   const location = useLocation()
   const [menuOpen, setMenuOpen] = useState(false)
   const [feedbackOpen, setFeedbackOpen] = useState(false)
+  const [feedbackAttentionCount, setFeedbackAttentionCount] = useState(0)
   const installPrompt = useInstallPrompt()
+
+  useEffect(() => {
+    if (!user?.id || typeof api.agentBootstrap !== 'function') return
+    let active = true
+    const syncAttention = () => {
+      void api
+        .agentBootstrap()
+        .then((boot) => {
+          if (active) {
+            setFeedbackAttentionCount(boot.feedback_attention?.discussing_count || 0)
+          }
+        })
+        .catch(() => {})
+    }
+    syncAttention()
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') syncAttention()
+    }
+    const onCustom = (ev: Event) => {
+      const count = (ev as CustomEvent<{ count?: number }>).detail?.count
+      if (typeof count === 'number') setFeedbackAttentionCount(count)
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('edu:feedback-attention', onCustom)
+    return () => {
+      active = false
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('edu:feedback-attention', onCustom)
+    }
+  }, [user?.id])
 
   const primaryItems = useMemo(
     () => navItems.filter((item) => primaryNavItems.includes(item.to)),
@@ -291,9 +323,14 @@ function Shell() {
               <button
                 type="button"
                 onClick={() => setFeedbackOpen(true)}
-                className="inline-flex min-h-10 items-center justify-center rounded-full border border-[#D79358]/50 bg-[#FFFBF5] px-3 text-xs font-medium text-[#9A5D24]"
+                className="relative inline-flex min-h-10 items-center justify-center rounded-full border border-[#D79358]/50 bg-[#FFFBF5] px-3 text-xs font-medium text-[#9A5D24]"
               >
                 ✎ 反馈
+                {feedbackAttentionCount > 0 && (
+                  <span className="ml-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#D79358] px-1 text-[10px] font-bold text-white">
+                    {feedbackAttentionCount}
+                  </span>
+                )}
               </button>
               <button
                 type="button"
@@ -335,7 +372,12 @@ function Shell() {
             <div className="flex-1 overflow-y-auto py-3">
               <nav aria-label="主导航" className="flex flex-col">
                 {primaryItems.map((item) => (
-                  <ShellNavLink key={item.to} item={item} desktop />
+                  <ShellNavLink
+                    key={item.to}
+                    item={item}
+                    desktop
+                    badge={item.to === '/agent' ? feedbackAttentionCount : 0}
+                  />
                 ))}
               </nav>
               <div className="px-5 pt-4 pb-2 text-[11px] font-semibold uppercase tracking-[0.2em] text-slate-400">
@@ -351,9 +393,14 @@ function Shell() {
               <button
                 type="button"
                 onClick={() => setFeedbackOpen(true)}
-                className="w-full rounded-xl border border-[#D79358]/50 bg-[#FFFBF5] px-4 py-2.5 text-center text-xs font-medium text-[#9A5D24] transition hover:bg-[#FFF3E3]"
+                className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[#D79358]/50 bg-[#FFFBF5] px-4 py-2.5 text-center text-xs font-medium text-[#9A5D24] transition hover:bg-[#FFF3E3]"
               >
-                ✎ 产品反馈 / 提想法
+                <span>✎ 产品反馈 / 提想法</span>
+                {feedbackAttentionCount > 0 && (
+                  <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#D79358] px-1 text-[10px] font-bold text-white">
+                    {feedbackAttentionCount}
+                  </span>
+                )}
               </button>
               {authProvider === 'health' && healthIssuer && (
                 <a
@@ -469,7 +516,13 @@ function Shell() {
           >
             <div className="mx-auto grid max-w-5xl grid-cols-6 gap-1 px-2 py-2">
               {primaryItems.map((item) => (
-                <ShellNavLink key={item.to} item={item} compact onNavigate={() => setMenuOpen(false)} />
+                <ShellNavLink
+                  key={item.to}
+                  item={item}
+                  compact
+                  badge={item.to === '/agent' ? feedbackAttentionCount : 0}
+                  onNavigate={() => setMenuOpen(false)}
+                />
               ))}
               <button
                 type="button"
@@ -497,11 +550,13 @@ function ShellNavLink({
   item,
   desktop = false,
   compact = false,
+  badge = 0,
   onNavigate,
 }: {
   item: { to: string; label: string; icon: string; end?: boolean }
   desktop?: boolean
   compact?: boolean
+  badge?: number
   onNavigate?: () => void
 }) {
   return (
@@ -512,7 +567,7 @@ function ShellNavLink({
       className={({ isActive }) =>
         clsx(
           compact
-            ? 'flex min-h-14 flex-col items-center justify-center rounded-2xl text-[11px] font-medium'
+            ? 'relative flex min-h-14 flex-col items-center justify-center rounded-2xl text-[11px] font-medium'
             : 'flex items-center gap-3 px-5 py-3 text-sm whitespace-nowrap transition',
           compact
             ? isActive
@@ -528,6 +583,17 @@ function ShellNavLink({
     >
       <span className={compact ? 'text-lg leading-none' : ''}>{item.icon}</span>
       <span>{item.label}</span>
+      {badge > 0 && (
+        <span
+          className={
+            compact
+              ? 'absolute right-2 top-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#D79358] px-1 text-[9px] font-bold text-white'
+              : 'ml-auto inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#D79358] px-1 text-[10px] font-bold text-white'
+          }
+        >
+          {badge}
+        </span>
+      )}
     </NavLink>
   )
 }

@@ -5,6 +5,7 @@ import { api, type DevFeedbackDraftCardData, type DevFeedbackItem } from '../lib
 import { useAuth } from '../lib/auth'
 import DevFeedbackDraftCard from '../components/agent/DevFeedbackDraftCard'
 import DevFeedbackCoCreationPanel from '../components/agent/DevFeedbackCoCreationPanel'
+import { setFeedbackAttentionCount } from '../lib/feedbackAttentionBus'
 
 export default function DevFeedbackScreen() {
   const { user } = useAuth()
@@ -23,7 +24,9 @@ export default function DevFeedbackScreen() {
         api.listMyDevFeedback(25),
         api.agentBootstrap().catch(() => null),
       ])
-      setItems(mineRes.items || [])
+      const list = mineRes.items || []
+      setItems(list)
+      setFeedbackAttentionCount(list.filter((x) => x.stage === 'discussing').length)
       if (bootRes) {
         setAllowAdmin(Boolean(bootRes.capabilities?.allow_antigravity_remote))
       }
@@ -113,7 +116,11 @@ export default function DevFeedbackScreen() {
                 key={item.id}
                 item={item}
                 onUpdated={(updated) =>
-                  setItems((prev) => prev.map((x) => (x.id === updated.id ? updated : x)))
+                  setItems((prev) => {
+                    const next = prev.map((x) => (x.id === updated.id ? updated : x))
+                    setFeedbackAttentionCount(next.filter((x) => x.stage === 'discussing').length)
+                    return next
+                  })
                 }
               />
             ))}

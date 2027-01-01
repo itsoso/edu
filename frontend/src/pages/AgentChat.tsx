@@ -9,6 +9,8 @@ import {
   type DevFeedbackItem,
 } from '../api'
 import { MarkdownMathContent } from '../components/MdViewer'
+import AgentConversationSidebar from '../components/agent/AgentConversationSidebar'
+import AgentEmptyState from '../components/agent/AgentEmptyState'
 import DevFeedbackDraftCard from '../components/agent/DevFeedbackDraftCard'
 import DevFeedbackCoCreationPanel from '../components/agent/DevFeedbackCoCreationPanel'
 import StudyActionCard from '../components/agent/StudyActionCard'
@@ -30,6 +32,14 @@ function makeTurnId(): string {
   return `wt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
 }
 
+function broadcastAttentionCount(count: number) {
+  try {
+    window.dispatchEvent(new CustomEvent('edu:feedback-attention', { detail: { count } }))
+  } catch {
+    /* ignore */
+  }
+}
+
 export default function AgentChat() {
   const location = useLocation()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -47,6 +57,7 @@ export default function AgentChat() {
   const [stageLabel, setStageLabel] = useState('')
   const [error, setError] = useState('')
   const [lastAttempt, setLastAttempt] = useState<{
+    turnId: string
     text: string
     image?: string
     userKey: string
@@ -56,10 +67,11 @@ export default function AgentChat() {
   const [historyOpen, setHistoryOpen] = useState(false)
   const [attentionExpanded, setAttentionExpanded] = useState(false)
   const [attentionItems, setAttentionItems] = useState<DevFeedbackItem[]>([])
+  const [discussingCount, setDiscussingCount] = useState(0)
   const abortRef = useRef<AbortController | null>(null)
   const turnGenRef = useRef(0)
   const sourceRouteRef = useRef(sanitizeRoute(searchParams.get('route') || '') || '/agent')
-  const consumedQueryPromptRef = useRef(false)
+  const lastConsumedQueryRef = useRef<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
 
@@ -70,7 +82,11 @@ export default function AgentChat() {
         api.listAgentConversations(),
       ])
       setBootstrap(boot)
-      setAttentionItems(boot.feedback_attention?.items_needing_reply || [])
+      const items = boot.feedback_attention?.items_needing_reply || []
+      const count = boot.feedback_attention?.discussing_count ?? items.length
+      setAttentionItems(items)
+      setDiscussingCount(count)
+      broadcastAttentionCount(count)
       setConversations(convs.items || [])
     } catch (e) {
       setError(e instanceof Error ? e.message : '加载助手失败')
@@ -90,16 +106,20 @@ export default function AgentChat() {
 
   // 消费来自错题本/成绩趋势/首页的深链 ?prompt=...&route=...&autosend=1
   useEffect(() => {
-    if (consumedQueryPromptRef.current) return
     const qRoute = sanitizeRoute(searchParams.get('route') || '')
-    if (qRoute) sourceRouteRef.current = qRoute
     const qPrompt = (searchParams.get('prompt') || '').trim()
     const autoSend = searchParams.get('autosend') === '1'
-    if (!qPrompt) return
-    consumedQueryPromptRef.current = true
+    if (!qPrompt) {
+      lastConsumedQueryRef.current = null
+      return
+    }
+    const sig = `${qRoute}|${autoSend ? '1' : '0'}|${qPrompt}`
+    if (lastConsumedQueryRef.current === sig) return
+    lastConsumedQueryRef.current = sig
+    if (qRoute) sourceRouteRef.current = qRoute
     setSearchParams({}, { replace: true })
     if (autoSend) {
-      void handleSend(qPrompt)
+      void handleSend(qPrompt, undefined, undefined, { forceNewConversation: true })
     } else {
       setInput(qPrompt)
     }
@@ -233,29 +253,40 @@ export default function AgentChat() {
   async function handleSend(
     textOverride?: string,
     imageOverride?: string,
-    replaceKeys?: [string, string]
+    replaceKeys?: [string, string],
+    opts?: { retryTurnId?: string; forceNewConversation?: boolean }
   ) {
     const text = (textOverride ?? input).trim()
     const imgDataUrl = imageOverride !== undefined ? imageOverride : attachedImage?.dataUrl
-    if ((!text && !imgDataUrl) || sending) return
+    if (!text && !imgDataUrl) return
+    if (sending && !opts?.forceNewConversation) return
+    if (opts?.forceNewConversation) {
+      abortRef.current?.abort()
+    }
     turnGenRef.current += 1
     const gen = turnGenRef.current
-    const turnId = makeTurnId()
+    const turnId = opts?.retryTurnId || makeTurnId()
     const userKey = `u_${turnId}`
     const asstKey = `a_${turnId}`
+    const targetConvId = opts?.forceNewConversation ? null : activeConvId
+    if (opts?.forceNewConversation) {
+      setActiveConvId(null)
+    }
 
     setInput('')
     setAttachedImage(null)
     setError('')
     setFollowups([])
-    setLastAttempt({ text, image: imgDataUrl, userKey, asstKey })
+    setLastAttempt({ turnId, text, image: imgDataUrl, userKey, asstKey })
     setSending(true)
     setStageLabel(imgDataUrl ? '正在看图分析…' : '小趋势正在思考…')
 
     setMessages((prev) => {
-      const base = replaceKeys
-        ? prev.filter((m) => m.key !== replaceKeys[0] && m.key !== replaceKeys[1])
-        : prev
+      const base = opts?.forceNewConversation
+        ? []
+        : replaceKeys
+          ? prev.filter((m) => m.key !== replaceKeys[0] && m.key !== replaceKeys[1])
+          : prev
       return [
         ...base,
         {
@@ -273,10 +304,10 @@ export default function AgentChat() {
     abortRef.current = controller
 
     try {
-      let resolvedCid = activeConvId
+      let resolvedCid = targetConvId
       await api.streamAgentChat(
         {
-          conversation_id: activeConvId ?? undefined,
+          conversation_id: targetConvId ?? undefined,
           client_turn_id: turnId,
           message: text,
           image_base64: imgDataUrl || undefined,
@@ -372,97 +403,27 @@ export default function AgentChat() {
     return null
   }
 
-  const focus = bootstrap?.focus_summary
-
   return (
     <div className="mx-auto flex h-[calc(100vh-8rem)] max-w-6xl overflow-hidden rounded-3xl border border-[#E5E0D5] bg-[#F7F6F2] shadow-sm">
-      {/* 桌面左侧会话列表 */}
-      <aside className="hidden w-64 shrink-0 flex-col border-r border-[#E5E0D5] bg-white/80 lg:flex">
-        <div className="flex items-center justify-between border-b border-[#EFECE4] px-4 py-3.5">
-          <span className="text-sm font-bold text-[#115738]">✨ 问小趋势</span>
-          <button
-            type="button"
-            onClick={startNewConversation}
-            className="rounded-xl bg-[#115738] px-2.5 py-1 text-xs font-medium text-white hover:bg-[#0D462D]"
-          >
-            + 新对话
-          </button>
-        </div>
-        <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {conversations.length > 4 && (
-            <div className="px-1 pb-1.5">
-              <input
-                type="text"
-                value={convSearch}
-                onChange={(e) => setConvSearch(e.target.value)}
-                placeholder="筛选历史对话…"
-                className="w-full rounded-lg border border-[#E5E0D5] bg-[#F7F6F2] px-2.5 py-1 text-xs text-slate-700 outline-none focus:border-[#115738] focus:bg-white"
-              />
-            </div>
-          )}
-          {filteredConversations.length === 0 ? (
-            <div className="px-3 py-6 text-center text-xs text-slate-400">
-              {conversations.length === 0 ? '暂无历史对话' : '没有匹配的对话'}
-            </div>
-          ) : (
-            filteredConversations.map((c) => (
-              <div
-                key={c.id}
-                className={`group flex items-center justify-between rounded-xl px-3 py-2 text-xs transition ${
-                  activeConvId === c.id
-                    ? 'bg-[#115738]/10 font-semibold text-[#115738]'
-                    : 'text-slate-600 hover:bg-slate-100'
-                }`}
-              >
-                {renamingId === c.id ? (
-                  <input
-                    autoFocus
-                    type="text"
-                    maxLength={40}
-                    value={renameText}
-                    onChange={(e) => setRenameText(e.target.value)}
-                    onBlur={() => void commitRename(c.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') void commitRename(c.id)
-                      if (e.key === 'Escape') setRenamingId(null)
-                    }}
-                    className="min-w-0 flex-1 rounded border border-[#115738] bg-white px-1.5 py-0.5 text-xs text-slate-800 outline-none"
-                  />
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => void selectConversation(c.id)}
-                      className="min-w-0 flex-1 truncate text-left"
-                    >
-                      {c.title}
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="重命名对话"
-                      onClick={() => {
-                        setRenamingId(c.id)
-                        setRenameText(c.title)
-                      }}
-                      className="ml-1 hidden rounded px-1 text-slate-400 hover:text-[#115738] group-hover:inline-block"
-                    >
-                      ✎
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="删除对话"
-                      onClick={() => void handleDeleteConversation(c.id)}
-                      className="ml-0.5 hidden rounded px-1 text-slate-400 hover:text-red-600 group-hover:inline-block"
-                    >
-                      ✕
-                    </button>
-                  </>
-                )}
-              </div>
-            ))
-          )}
-        </div>
-      </aside>
+      <AgentConversationSidebar
+        conversations={filteredConversations}
+        totalCount={conversations.length}
+        activeConvId={activeConvId}
+        convSearch={convSearch}
+        onConvSearchChange={setConvSearch}
+        renamingId={renamingId}
+        renameText={renameText}
+        onRenameTextChange={setRenameText}
+        onStartRename={(c) => {
+          setRenamingId(c.id)
+          setRenameText(c.title)
+        }}
+        onCommitRename={(cid) => void commitRename(cid)}
+        onCancelRename={() => setRenamingId(null)}
+        onSelect={(cid) => void selectConversation(cid)}
+        onNew={startNewConversation}
+        onDelete={(cid) => void handleDeleteConversation(cid)}
+      />
 
       {/* 主对话区域 */}
       <section className="flex min-w-0 flex-1 flex-col">
@@ -490,9 +451,9 @@ export default function AgentChat() {
               className="relative rounded-xl border border-[#D79358]/50 bg-[#FFFBF5] px-3 py-1.5 text-xs font-medium text-[#9A5D24] hover:bg-[#FFF3E3] disabled:opacity-50"
             >
               ✎ 反馈产品问题
-              {attentionItems.length > 0 && (
+              {discussingCount > 0 && (
                 <span className="ml-1.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-[#D79358] px-1 text-[10px] font-bold text-white">
-                  {attentionItems.length}
+                  {discussingCount}
                 </span>
               )}
             </button>
@@ -511,7 +472,7 @@ export default function AgentChat() {
           <div className="border-b border-[#E8CBA8] bg-[#FFFBF5] px-4 py-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="text-xs font-semibold text-[#9A5D24]">
-                💬 有 {attentionItems.length} 条产品反馈已出改进方案，等你确认推进
+                💬 有 {Math.max(discussingCount, attentionItems.length)} 条产品反馈已出改进方案，等你确认推进
               </div>
               <button
                 type="button"
@@ -522,17 +483,26 @@ export default function AgentChat() {
               </button>
             </div>
             {attentionExpanded && (
-              <div className="mt-3 space-y-2.5 max-h-80 overflow-y-auto">
+              <div className="mt-3 max-h-80 space-y-2.5 overflow-y-auto">
                 {attentionItems.map((it) => (
                   <DevFeedbackCoCreationPanel
                     key={it.id}
                     item={it}
                     onUpdated={(updated) => {
+                      const wasDiscussing = it.stage === 'discussing'
+                      const isStillDiscussing = updated.stage === 'discussing'
                       setAttentionItems((prev) =>
-                        updated.stage === 'discussing'
+                        isStillDiscussing
                           ? prev.map((x) => (x.id === updated.id ? updated : x))
                           : prev.filter((x) => x.id !== updated.id)
                       )
+                      if (wasDiscussing && !isStillDiscussing) {
+                        setDiscussingCount((c) => {
+                          const nextCount = Math.max(0, c - 1)
+                          broadcastAttentionCount(nextCount)
+                          return nextCount
+                        })
+                      }
                     }}
                   />
                 ))}
@@ -564,57 +534,9 @@ export default function AgentChat() {
         )}
 
         {/* 消息流 */}
-        <div className="flex-1 overflow-y-auto px-4 py-5 space-y-4">
+        <div className="flex-1 space-y-4 overflow-y-auto px-4 py-5">
           {messages.length === 0 ? (
-            <div className="mx-auto max-w-2xl space-y-5 py-4">
-              <div className="rounded-3xl border border-[#DFD8CA] bg-white p-6 shadow-sm">
-                <div className="inline-flex items-center gap-1.5 rounded-full bg-[#115738]/10 px-3 py-1 text-xs font-semibold text-[#115738]">
-                  ✨ 小趋势 · 智能伴学与共创
-                </div>
-                <p className="mt-3 text-base font-medium leading-relaxed text-slate-900">
-                  {bootstrap?.greeting || '你好！直接问我学习数据、错题方法，或者随手反馈界面问题与功能建议。'}
-                </p>
-
-                {focus && (
-                  <div className="mt-4 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                    <div className="rounded-2xl bg-[#F7F6F2] p-3">
-                      <div className="text-[11px] text-slate-500">未掌握错题</div>
-                      <div className="mt-0.5 text-lg font-bold text-[#115738]">{focus.unmastered_mistakes}</div>
-                    </div>
-                    <div className="rounded-2xl bg-[#F7F6F2] p-3">
-                      <div className="text-[11px] text-slate-500">今日打卡</div>
-                      <div className="mt-0.5 text-lg font-bold text-slate-800">
-                        {focus.today_tasks_done}/{focus.today_tasks_total}
-                      </div>
-                    </div>
-                    <div className="rounded-2xl bg-[#F7F6F2] p-3">
-                      <div className="text-[11px] text-slate-500">待办任务</div>
-                      <div className="mt-0.5 text-lg font-bold text-[#D79358]">{focus.pending_assignments}</div>
-                    </div>
-                    <div className="rounded-2xl bg-[#F7F6F2] p-3">
-                      <div className="text-[11px] text-slate-500">连续打卡</div>
-                      <div className="mt-0.5 text-lg font-bold text-slate-800">{focus.streak_days} 天</div>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {bootstrap?.starter_chips && bootstrap.starter_chips.length > 0 && (
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                  {bootstrap.starter_chips.map((chip) => (
-                    <button
-                      key={chip.label}
-                      type="button"
-                      onClick={() => void handleSend(chip.prompt)}
-                      className="rounded-2xl border border-[#DFD8CA] bg-white px-4 py-3 text-left transition hover:border-[#115738] hover:shadow-sm"
-                    >
-                      <div className="text-sm font-semibold text-[#115738]">{chip.label}</div>
-                      <div className="mt-1 line-clamp-2 text-xs text-slate-500">{chip.prompt}</div>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+            <AgentEmptyState bootstrap={bootstrap} onSelectPrompt={(prompt) => void handleSend(prompt)} />
           ) : (
             <div className="mx-auto max-w-3xl space-y-4">
               {messages.map((m) => (
@@ -693,10 +615,12 @@ export default function AgentChat() {
                 <button
                   type="button"
                   onClick={() =>
-                    void handleSend(lastAttempt.text, lastAttempt.image, [
-                      lastAttempt.userKey,
-                      lastAttempt.asstKey,
-                    ])
+                    void handleSend(
+                      lastAttempt.text,
+                      lastAttempt.image,
+                      [lastAttempt.userKey, lastAttempt.asstKey],
+                      { retryTurnId: lastAttempt.turnId }
+                    )
                   }
                   className="shrink-0 rounded-lg bg-red-600 px-2.5 py-1 font-semibold text-white hover:bg-red-700"
                 >

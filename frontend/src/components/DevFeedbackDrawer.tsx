@@ -30,7 +30,17 @@ export default function DevFeedbackDrawer({
         api.listMyDevFeedback(25),
         api.agentBootstrap().catch(() => null),
       ])
-      setItems(mineRes.items || [])
+      const list = mineRes.items || []
+      setItems(list)
+      const discussingCount = list.filter((x) => x.stage === 'discussing').length
+      try {
+        window.dispatchEvent(new CustomEvent('edu:feedback-attention', { detail: { count: discussingCount } }))
+      } catch {
+        /* ignore */
+      }
+      if (discussingCount > 0) {
+        setTab('mine')
+      }
       if (bootRes) {
         setAllowAdmin(Boolean(bootRes.capabilities?.allow_antigravity_remote))
       }
@@ -144,7 +154,18 @@ export default function DevFeedbackDrawer({
                 key={item.id}
                 item={item}
                 onUpdated={(updated) =>
-                  setItems((prev) => prev.map((x) => (x.id === updated.id ? updated : x)))
+                  setItems((prev) => {
+                    const next = prev.map((x) => (x.id === updated.id ? updated : x))
+                    const discussingCount = next.filter((x) => x.stage === 'discussing').length
+                    try {
+                      window.dispatchEvent(
+                        new CustomEvent('edu:feedback-attention', { detail: { count: discussingCount } })
+                      )
+                    } catch {
+                      /* ignore */
+                    }
+                    return next
+                  })
                 }
               />
             ))

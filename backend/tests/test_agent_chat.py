@@ -544,7 +544,126 @@ def test_cross_device_feedback_hydration_and_bootstrap_attention(client, helpers
     assert card["submitted_item"]["id"] == fb["id"]
     assert card["submitted_item"]["stage"] == "discussing"
 
-    # 2. bootstrap 返回 feedback_attention 待确认提醒
+    # 2. bootstrap 返回 feedback_attention 待确认提醒（并验证超过 3 条时 discussing_count 不被 [:3] 截断）
+    for idx in range(3):
+        extra_fb = client.post(
+            "/api/dev-feedback",
+            json={"category": "ux", "surface": "web", "route": "/agent", "description": f"额外讨论项 {idx}"},
+        ).get_json()
+        anon.post(
+            f"/api/admin/dev-feedback/{extra_fb['id']}/status",
+            json={"hub_status": "discussing", "system_reply": f"方案 {idx}"},
+            headers={"Authorization": f"Bearer {raw_hub_tok}"},
+        )
     boot = client.get("/api/agent/bootstrap").get_json()
-    assert boot["feedback_attention"]["discussing_count"] == 1
-    assert boot["feedback_attention"]["items_needing_reply"][0]["id"] == fb["id"]
+    assert boot["feedback_attention"]["discussing_count"] == 4
+    assert len(boot["feedback_attention"]["items_needing_reply"]) == 3
+    assert all(it["stage"] == "discussing" for it in boot["feedback_attention"]["items_needing_reply"])
+
+
+def test_cjk_compound_method_search_and_idempotent_retry_replay(client, helpers, monkeypatch, tmp_path):
+    import agent_chat as ac_mod
+    import constants
+    from llm import LLMError
+
+    stu = helpers.register_student(client, username="cjk_retry_stu", name="检索重试同学")
+    fake_content_dir = tmp_path / "content"
+    fake_content_dir.mkdir()
+    (fake_content_dir / "math_tips.md").write_text(
+        "# 数学技巧\n\n## 二次函数大题思路\n遇到二次函数求最值时，先看对称轴位置，再结合含参区间分类讨论。\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(constants, "CONTENT_DIR", fake_content_dir)
+
+    gw = ac_mod.ToolGateway(
+        actor_user=stu,
+        owner_id=stu["id"],
+        conversation_id=1,
+        surface="web",
+        current_route="/agent",
+    )
+    # 无空格中文复合词检索：通过 CJK 二元组依然能命中对应章节
+    res = gw.execute("edu_search_methods", {"query": "二次函数含参最值", "subject": "数学"})
+    assert res["ok"] is True
+    assert res["count"] >= 1
+    assert "二次函数大题思路" in res["matches"][0]["title"]
+
+    # 模拟第 1 次失败，第 2 次携带相同 client_turn_id 重试成功，第 3 次幂等重放仍带 followups
+    class FlakyThenSuccessLLM:
+        model = "fake-flaky"
+        attempt = 0
+
+        def configured(self):
+            return True
+
+        def chat_stream_with_tools(self, messages, tools=None, **kwargs):
+            self.attempt += 1
+            if self.attempt == 1:
+                raise LLMError("upstream timeout")
+            if self.attempt == 2:
+                yield {
+                    "type": "done",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_m1",
+                            "type": "function",
+                            "function": {
+                                "name": "edu_query",
+                                "arguments": json.dumps({"dimension": "mistakes"}),
+                            },
+                        }
+                    ],
+                    "finish_reason": "tool_calls",
+                }
+            else:
+                yield {"type": "delta", "text": "重试成功，已帮你看过错题分布。"}
+                yield {
+                    "type": "done",
+                    "content": "重试成功，已帮你看过错题分布。",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                }
+
+    fake_llm = FlakyThenSuccessLLM()
+    monkeypatch.setattr(ac_mod, "get_llm", lambda: fake_llm)
+    turn_id = "retry_turn_001"
+
+    evs1 = _parse_sse(
+        client.post(
+            "/api/agent/chat/stream",
+            json={"message": "看看我的错题", "client_turn_id": turn_id},
+        ).get_data(as_text=True)
+    )
+    assert any(e["event"] == "error" for e in evs1)
+    cid = next(e["data"]["conversation_id"] for e in evs1 if e["event"] == "meta")
+
+    evs2 = _parse_sse(
+        client.post(
+            "/api/agent/chat/stream",
+            json={"conversation_id": cid, "message": "看看我的错题", "client_turn_id": turn_id},
+        ).get_data(as_text=True)
+    )
+    done2 = [e["data"] for e in evs2 if e["event"] == "done"][-1]
+    assert "重试成功" in done2["content"]
+    assert len(done2["followups"]) >= 1
+
+    # 验证重试没有重复插入 user 消息
+    with db() as conn:
+        u_cnt = conn.execute(
+            "SELECT COUNT(*) FROM agent_messages WHERE conversation_id = ? AND role = 'user'",
+            (cid,),
+        ).fetchone()[0]
+        assert u_cnt == 1
+
+    # 幂等重放也返回 followups
+    evs3 = _parse_sse(
+        client.post(
+            "/api/agent/chat/stream",
+            json={"conversation_id": cid, "message": "看看我的错题", "client_turn_id": turn_id},
+        ).get_data(as_text=True)
+    )
+    done3 = [e["data"] for e in evs3 if e["event"] == "done"][-1]
+    assert done3.get("replayed") is True
+    assert done3.get("followups") == done2["followups"]
+
