@@ -310,3 +310,57 @@ def test_feedback_rate_limit_enforced(client, helpers):
     )
     assert r6.status_code == 429
     assert r6.get_json()["error"] == "rate_limited"
+
+
+def test_single_feedback_refresh_isolation_and_idempotent_retry_free_of_rate_limit(client, helpers):
+    stu_a = helpers.register_student(client, username="ref_stu_a", name="刷新同学A")
+    # 同一 draft_id 连续重传 6 次应幂等返回 200 且不触发 429 限流
+    first = client.post(
+        "/api/dev-feedback",
+        json={
+            "category": "bug",
+            "surface": "web",
+            "route": "/agent",
+            "description": "幂等重传测试描述",
+            "draft_id": "dfb_idem_free_001",
+        },
+    )
+    assert first.status_code == 201
+    fid = first.get_json()["id"]
+    for _ in range(6):
+        dup = client.post(
+            "/api/dev-feedback",
+            json={
+                "category": "bug",
+                "surface": "web",
+                "route": "/agent",
+                "description": "幂等重传测试描述",
+                "draft_id": "dfb_idem_free_001",
+            },
+        )
+        assert dup.status_code == 200
+        assert dup.get_json()["id"] == fid
+
+    # 本人可单条刷新最新状态
+    got = client.get(f"/api/dev-feedback/{fid}")
+    assert got.status_code == 200
+    assert got.get_json()["id"] == fid
+    assert client.get("/api/dev-feedback/999999").status_code == 404
+
+    # 切到其他账号（哪怕绑定家长）禁止越权读取他人反馈单条详情（统一返回 404 防 ID 枚举）
+    helpers.logout(client)
+    helpers.register_parent(client, stu_a["join_code"], username="ref_mom_a", name="妈妈A")
+    assert client.get(f"/api/dev-feedback/{fid}").status_code == 404
+
+    # 验证 /reply 限流生效 (15 次后第 16 次 429)
+    parent_fb = client.post(
+        "/api/dev-feedback",
+        json={"category": "ux", "surface": "mobile", "description": "家长本人提交的建议"},
+    ).get_json()["id"]
+    for i in range(15):
+        r = client.post(f"/api/dev-feedback/{parent_fb}/reply", json={"action": "reply", "text": f"补充 {i}"})
+        assert r.status_code == 200
+    r16 = client.post(f"/api/dev-feedback/{parent_fb}/reply", json={"action": "reply", "text": "超限回复"})
+    assert r16.status_code == 429
+    assert r16.get_json()["error"] == "rate_limited"
+

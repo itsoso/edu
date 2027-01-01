@@ -23,6 +23,7 @@ import {
   Platform,
 } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
+import { useNavigation } from '@react-navigation/native'
 import { api, Task, Checkin } from '../lib/api'
 import { signals } from '../lib/signals'
 import { colors } from '../lib/theme'
@@ -61,6 +62,7 @@ function currentWeekStart(): string {
 
 export default function PlanScreen() {
   const toast = useToast()
+  const navigation = useNavigation<any>()
   const { hPadding } = useResponsive()
   const [week, setWeek] = useState(1)
   const [tasks, setTasks] = useState<Task[]>([])
@@ -228,6 +230,22 @@ export default function PlanScreen() {
           <Text style={styles.subtitle}>
             这是一份建议模板. 任何任务你都可以跳过 / 换成自己的话.
           </Text>
+          <Pressable
+            onPress={() =>
+              navigation.navigate('MainTabs', {
+                screen: 'AskTrend',
+                params: {
+                  sourceRoute: '/plan',
+                  autoSend: true,
+                  promptNonce: Date.now(),
+                  initialPrompt: `帮我看看本周（第${week}周）的学习计划和未完成任务，结合我最近的错题情况给个优先级排序或调整建议`,
+                },
+              })
+            }
+            style={styles.askAgentBtn}
+          >
+            <Text style={styles.askAgentBtnText}>✨ 让小趋势帮你排本周计划</Text>
+          </Pressable>
         </View>
 
         {/* 周选择 */}
@@ -718,4 +736,15 @@ const styles = StyleSheet.create({
   btnGhostText: { color: colors.slate700, fontSize: 14, fontWeight: '500' },
   btnPrimary: { backgroundColor: colors.brand },
   btnPrimaryText: { color: '#fff', fontSize: 14, fontWeight: '600' },
+  askAgentBtn: {
+    alignSelf: 'flex-start',
+    marginTop: 10,
+    backgroundColor: '#F7F6F2',
+    borderWidth: 1,
+    borderColor: '#BBD8C7',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  askAgentBtnText: { fontSize: 12.5, fontWeight: '600', color: '#115738' },
 })

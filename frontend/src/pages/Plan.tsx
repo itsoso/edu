@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { Link, useInRouterContext } from 'react-router-dom'
 import { api, Task, Checkin } from '../api'
 import { useToast } from '../components/Toast'
 import signals from '../lib/signals'
@@ -28,6 +29,7 @@ function currentWeekStart(): string {
 
 export default function Plan() {
   const toast = useToast()
+  const inRouter = useInRouterContext()
   const [week, setWeek] = useState(1)
   const [tasks, setTasks] = useState<Task[]>([])
   const [checkins, setCheckins] = useState<Checkin[]>([])
@@ -137,15 +139,35 @@ export default function Plan() {
   }
 
   const theme = WEEK_THEMES[week]
+  const agentPlanHref = `/agent?route=/plan&autosend=1&prompt=${encodeURIComponent(
+    `帮我看看本周（第${week}周）的学习计划和未完成任务，结合我最近的错题情况给个优先级排序或调整建议`
+  )}`
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold">4 周执行计划</h1>
-        <p className="text-slate-500 mt-1 text-sm">
-          这是一份<b className="text-slate-700">建议模板</b>. 任何任务你都可以
-          跳过 / 换成自己的话. 默认是空的, 你填什么它就是什么.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold">4 周执行计划</h1>
+          <p className="text-slate-500 mt-1 text-sm">
+            这是一份<b className="text-slate-700">建议模板</b>. 任何任务你都可以
+            跳过 / 换成自己的话. 默认是空的, 你填什么它就是什么.
+          </p>
+        </div>
+        {inRouter ? (
+          <Link
+            to={agentPlanHref}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#115738]/25 bg-[#F7F6F2] px-3.5 py-2 text-xs font-semibold text-[#115738] hover:border-[#115738]"
+          >
+            ✨ 让小趋势帮你排本周计划
+          </Link>
+        ) : (
+          <a
+            href={agentPlanHref}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#115738]/25 bg-[#F7F6F2] px-3.5 py-2 text-xs font-semibold text-[#115738] hover:border-[#115738]"
+          >
+            ✨ 让小趋势帮你排本周计划
+          </a>
+        )}
       </div>
 
       {/* 周选择 */}

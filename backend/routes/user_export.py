@@ -132,6 +132,36 @@ def export_user_data():
                     (student_id,),
                 )
 
+        # 严格按当前操作人 (actor_user_id == me["id"]) 导出其本人的 Agent 对话与产品反馈元数据，
+        # 绝不将学生的对话或反馈暴露给家长导出，亦不反向暴露。
+        actor_uid = int(me["id"])
+        out["tables"]["agent_conversations"] = _rows(
+            conn,
+            """SELECT id, title, last_message_at, created_at
+               FROM agent_conversations
+               WHERE actor_user_id = ?
+               ORDER BY id DESC""",
+            (actor_uid,),
+        )
+        out["tables"]["agent_messages"] = _rows(
+            conn,
+            """SELECT m.id, m.conversation_id, m.role, m.content, m.cards_json, m.created_at
+               FROM agent_messages m
+               JOIN agent_conversations c ON c.id = m.conversation_id
+               WHERE c.actor_user_id = ?
+               ORDER BY m.id ASC""",
+            (actor_uid,),
+        )
+        out["tables"]["dev_feedback_items"] = _rows(
+            conn,
+            """SELECT id, category, surface, route, description, feedback_status,
+                      hub_request_id, created_at, updated_at
+               FROM dev_feedback_items
+               WHERE actor_user_id = ?
+               ORDER BY id DESC""",
+            (actor_uid,),
+        )
+
     json_bytes = json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8")
     fname = f"edu-export-{me['username']}-{datetime.date.today().isoformat()}.json"
     resp = send_file(

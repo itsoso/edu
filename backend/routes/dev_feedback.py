@@ -56,16 +56,19 @@ from http_utils import json_body
 
 bp = Blueprint("dev_feedback", __name__)
 
-# 每账号每分钟最多 5 次提交
+# 每账号每分钟最多 5 次提交 / 15 次共创回复
 _RATE_WINDOW_SEC = 60.0
 _RATE_MAX_SUBMISSIONS = 5
+_REPLY_RATE_MAX = 15
 _rate_lock = threading.Lock()
 _rate_buckets: dict[int, deque[float]] = defaultdict(deque)
+_reply_rate_buckets: dict[int, deque[float]] = defaultdict(deque)
 
 
 def reset_dev_feedback_rate_limit() -> None:
     with _rate_lock:
         _rate_buckets.clear()
+        _reply_rate_buckets.clear()
 
 
 def _check_and_record_rate_limit(actor_uid: int) -> bool:
@@ -76,6 +79,19 @@ def _check_and_record_rate_limit(actor_uid: int) -> bool:
         while q and q[0] < cutoff:
             q.popleft()
         if len(q) >= _RATE_MAX_SUBMISSIONS:
+            return False
+        q.append(now)
+        return True
+
+
+def _check_and_record_reply_rate_limit(actor_uid: int) -> bool:
+    now = time.monotonic()
+    with _rate_lock:
+        q = _reply_rate_buckets[actor_uid]
+        cutoff = now - _RATE_WINDOW_SEC
+        while q and q[0] < cutoff:
+            q.popleft()
+        if len(q) >= _REPLY_RATE_MAX:
             return False
         q.append(now)
         return True
@@ -109,6 +125,7 @@ def admin_or_hub_required(fn):
 VIEWER_FEEDBACK_ENDPOINTS = frozenset({
     "dev_feedback.create_dev_feedback",
     "dev_feedback.list_my_dev_feedback",
+    "dev_feedback.get_my_dev_feedback",
     "dev_feedback.reply_dev_feedback",
 })
 
@@ -132,12 +149,32 @@ def create_dev_feedback():
     is_admin = is_admin_user(user)
     is_demo = is_review_demo_user(user)
 
+    payload = json_body()
+    # 幂等去重优先于限流，避免网络抖动重传同一 draft_id 误触 429（优先级与 sanitize_extra_context 保持一致）
+    raw_extra_obj = payload.get("extra_context") if isinstance(payload.get("extra_context"), dict) else {}
+    early_draft_id = redact_feedback_text(raw_extra_obj.get("draft_id") or payload.get("draft_id"), max_len=48)
+    if early_draft_id:
+        with db() as conn:
+            recent_rows = conn.execute(
+                """SELECT * FROM dev_feedback_items
+                   WHERE actor_user_id = ?
+                   ORDER BY id DESC LIMIT 20""",
+                (actor_uid,),
+            ).fetchall()
+        for r in recent_rows:
+            rd = row_to_dict(r)
+            try:
+                rc = json.loads(rd.get("extra_context") or "{}")
+            except ValueError:
+                rc = {}
+            if rc.get("draft_id") == early_draft_id:
+                return jsonify(serialize_feedback_for_user(rd)), 200
+
     if not _check_and_record_rate_limit(actor_uid):
         resp = jsonify({"error": "rate_limited", "message": "提交太频繁，请 1 分钟后再试"})
         resp.headers["Retry-After"] = "60"
         return resp, 429
 
-    payload = json_body()
     category = str(payload.get("category") or "bug").strip().lower()
     if category not in VALID_CATEGORIES:
         return jsonify({"error": "invalid_category"}), 400
@@ -199,31 +236,14 @@ def create_dev_feedback():
             merged_extra[k] = payload.get(k)
     extra_ctx = sanitize_extra_context(merged_extra, is_admin=is_admin, is_parent=is_parent)
 
-    # 幂等去重: 若同一账号短时间内用同一个 draft_id 重复提交，直接返回已有记录
-    draft_id = extra_ctx.get("draft_id")
-    if draft_id:
-        with db() as conn:
-            recent_rows = conn.execute(
-                """SELECT * FROM dev_feedback_items
-                   WHERE actor_user_id = ?
-                   ORDER BY id DESC LIMIT 20""",
-                (actor_uid,),
-            ).fetchall()
-        for r in recent_rows:
-            rd = row_to_dict(r)
-            try:
-                rc = json.loads(rd.get("extra_context") or "{}")
-            except ValueError:
-                rc = {}
-            if rc.get("draft_id") == draft_id:
-                return jsonify(serialize_feedback_for_user(rd)), 200
-
-    # 保存图片至私有目录
+    # 保存图片至私有目录（若后续 DB 写入失败则清理孤儿文件）
     screenshot_mime: str | None = None
     screenshot_path: str | None = None
     extra_image_paths: list[dict[str, str]] = []
+    saved_rel_paths: list[str] = []
     for idx, (raw_bytes, mime, ext) in enumerate(decoded_images):
         rel = save_feedback_image(actor_uid, raw_bytes, ext)
+        saved_rel_paths.append(rel)
         if idx == 0:
             screenshot_mime = mime
             screenshot_path = rel
@@ -244,39 +264,50 @@ def create_dev_feedback():
         hub_req_id = "DEMO-SANDBOX"
         acked_at = now_ts
 
-    with db() as conn:
-        cur = conn.execute(
-            """INSERT INTO dev_feedback_items
-               (actor_user_id, actor_role, category, surface, route, description,
-                screenshot_mime, screenshot_path, extra_images_json,
-                app_diagnostics, network_breadcrumbs, error_breadcrumbs,
-                extra_context, feedback_status, hub_request_id, acked_at,
-                created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                actor_uid,
-                actor_role,
-                category,
-                surface,
-                route,
-                description,
-                screenshot_mime,
-                screenshot_path,
-                json.dumps(extra_image_paths, ensure_ascii=False) if extra_image_paths else None,
-                json.dumps(diagnostics, ensure_ascii=False),
-                json.dumps(net_crumbs, ensure_ascii=False),
-                json.dumps(err_crumbs, ensure_ascii=False),
-                json.dumps(extra_ctx, ensure_ascii=False),
-                fb_status,
-                hub_req_id,
-                acked_at,
-                now_ts,
-                now_ts,
-            ),
-        )
-        new_row = conn.execute(
-            "SELECT * FROM dev_feedback_items WHERE id = ?", (cur.lastrowid,)
-        ).fetchone()
+    try:
+        with db() as conn:
+            cur = conn.execute(
+                """INSERT INTO dev_feedback_items
+                   (actor_user_id, actor_role, category, surface, route, description,
+                    screenshot_mime, screenshot_path, extra_images_json,
+                    app_diagnostics, network_breadcrumbs, error_breadcrumbs,
+                    extra_context, feedback_status, hub_request_id, acked_at,
+                    created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    actor_uid,
+                    actor_role,
+                    category,
+                    surface,
+                    route,
+                    description,
+                    screenshot_mime,
+                    screenshot_path,
+                    json.dumps(extra_image_paths, ensure_ascii=False) if extra_image_paths else None,
+                    json.dumps(diagnostics, ensure_ascii=False),
+                    json.dumps(net_crumbs, ensure_ascii=False),
+                    json.dumps(err_crumbs, ensure_ascii=False),
+                    json.dumps(extra_ctx, ensure_ascii=False),
+                    fb_status,
+                    hub_req_id,
+                    acked_at,
+                    now_ts,
+                    now_ts,
+                ),
+            )
+            new_row = conn.execute(
+                "SELECT * FROM dev_feedback_items WHERE id = ?", (cur.lastrowid,)
+            ).fetchone()
+    except Exception:
+        base_dir = constants.DEV_FEEDBACK_UPLOAD_DIR.resolve()
+        for rel in saved_rel_paths:
+            try:
+                p = (constants.DEV_FEEDBACK_UPLOAD_DIR / rel).resolve()
+                if base_dir in p.parents and p.is_file():
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
     if not is_demo:
         notify_feedback_event()
@@ -303,6 +334,21 @@ def list_my_dev_feedback():
     return jsonify({"items": items})
 
 
+@bp.get("/api/dev-feedback/<int:fid>")
+@login_required
+def get_my_dev_feedback(fid: int):
+    """查询本人单条反馈的最新实时进度与共创线程（供对话内卡片一键刷新，按 actor_user_id 隔离防 ID 枚举）."""
+    actor_uid = int(g.current_user["id"])
+    with db() as conn:
+        row = conn.execute(
+            "SELECT * FROM dev_feedback_items WHERE id = ? AND actor_user_id = ?",
+            (fid, actor_uid),
+        ).fetchone()
+    if not row:
+        return jsonify({"error": "not_found"}), 404
+    return jsonify(serialize_feedback_for_user(row_to_dict(row)))
+
+
 @bp.post("/api/dev-feedback/<int:fid>/reply")
 @login_required
 def reply_dev_feedback(fid: int):
@@ -323,6 +369,11 @@ def reply_dev_feedback(fid: int):
             return jsonify({"error": "not_found"}), 404
         if int(row["actor_user_id"]) != actor_uid:
             return jsonify({"error": "forbidden"}), 403
+
+        if not _check_and_record_reply_rate_limit(actor_uid):
+            resp = jsonify({"error": "rate_limited", "message": "回复太频繁，请稍后再试"})
+            resp.headers["Retry-After"] = "60"
+            return resp, 429
 
         rd = row_to_dict(row)
         try:

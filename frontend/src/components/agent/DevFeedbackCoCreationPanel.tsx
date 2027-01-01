@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api, type DevFeedbackItem } from '../../api'
 
 const STAGE_STYLES: Record<string, { bg: string; text: string; dot: string }> = {
@@ -31,27 +31,65 @@ export default function DevFeedbackCoCreationPanel({
   item: DevFeedbackItem
   onUpdated?: (updated: DevFeedbackItem) => void
 }) {
+  const [liveItem, setLiveItem] = useState<DevFeedbackItem>(item)
   const [replyText, setReplyText] = useState('')
   const [busy, setBusy] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
   const [err, setErr] = useState('')
+  const reqGenRef = useRef(0)
+  const mountedRef = useRef(true)
 
-  const style = STAGE_STYLES[item.stage] || STAGE_STYLES.queued
-  const curRank = stepRank(item.stage)
-  const quickOptions = item.pending_interaction?.quick_options || []
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    setLiveItem(item)
+  }, [item])
+
+  const style = STAGE_STYLES[liveItem.stage] || STAGE_STYLES.queued
+  const curRank = stepRank(liveItem.stage)
+  const quickOptions = liveItem.pending_interaction?.quick_options || []
+
+  async function refreshStatus() {
+    if (refreshing || busy || typeof api.getMyDevFeedback !== 'function') return
+    const gen = ++reqGenRef.current
+    setRefreshing(true)
+    setErr('')
+    try {
+      const fresh = await api.getMyDevFeedback(liveItem.id)
+      if (!mountedRef.current || gen !== reqGenRef.current) return
+      setLiveItem(fresh)
+      onUpdated?.(fresh)
+    } catch (e) {
+      if (!mountedRef.current || gen !== reqGenRef.current) return
+      setErr(e instanceof Error ? e.message : '刷新进度失败，请稍后重试')
+    } finally {
+      if (mountedRef.current && gen === reqGenRef.current) setRefreshing(false)
+    }
+  }
 
   async function sendAction(action: 'reply' | 'confirm_plan' | 'reopen', textOverride?: string) {
     const text = (textOverride ?? replyText).trim()
     if (action === 'reply' && !text) return
+    const gen = ++reqGenRef.current
     setBusy(true)
+    setRefreshing(false)
     setErr('')
     try {
-      const updated = await api.replyDevFeedback(item.id, { action, text })
+      const updated = await api.replyDevFeedback(liveItem.id, { action, text })
+      if (!mountedRef.current || gen !== reqGenRef.current) return
       setReplyText('')
+      setLiveItem(updated)
       onUpdated?.(updated)
     } catch (e) {
+      if (!mountedRef.current || gen !== reqGenRef.current) return
       setErr(e instanceof Error ? e.message : '发送失败，请稍后重试')
     } finally {
-      setBusy(false)
+      if (mountedRef.current && gen === reqGenRef.current) setBusy(false)
     }
   }
 
@@ -61,22 +99,32 @@ export default function DevFeedbackCoCreationPanel({
         <div className="flex items-center gap-2">
           <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${style.bg} ${style.text}`}>
             <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
-            {item.stage_label || item.stage}
+            {liveItem.stage_label || liveItem.stage}
           </span>
           <span className="text-xs text-slate-500">
-            #{item.id}
-            {item.hub_request_id ? ` · ${item.hub_request_id}` : ''}
+            #{liveItem.id}
+            {liveItem.hub_request_id ? ` · ${liveItem.hub_request_id}` : ''}
           </span>
         </div>
-        {item.route && (
-          <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-mono text-slate-500 border border-slate-200">
-            {item.route}
-          </span>
-        )}
+        <div className="flex items-center gap-1.5">
+          {liveItem.route && (
+            <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-mono text-slate-500 border border-slate-200">
+              {liveItem.route}
+            </span>
+          )}
+          <button
+            type="button"
+            disabled={refreshing || busy}
+            onClick={() => void refreshStatus()}
+            className="rounded-full border border-[#DDD7CB] bg-white px-2 py-0.5 text-[11px] text-slate-600 hover:border-[#115738] hover:text-[#115738] disabled:opacity-50"
+          >
+            {refreshing ? '刷新中…' : '↻ 刷新'}
+          </button>
+        </div>
       </div>
 
       {/* 进度条 */}
-      {item.stage !== 'archived' && (
+      {liveItem.stage !== 'archived' && (
         <div className="mt-3 grid grid-cols-4 gap-1.5">
           {STEPS.map((st, idx) => {
             const active = idx <= curRank
@@ -92,19 +140,19 @@ export default function DevFeedbackCoCreationPanel({
         </div>
       )}
 
-      <p className="mt-3 whitespace-pre-wrap text-slate-800 leading-relaxed">{item.description}</p>
+      <p className="mt-3 whitespace-pre-wrap text-slate-800 leading-relaxed">{liveItem.description}</p>
 
-      {item.release_ref && (
+      {liveItem.release_ref && (
         <div className="mt-2 rounded-xl bg-white/80 px-3 py-1.5 text-xs text-[#115738] border border-[#115738]/20">
-          发布版本 / 变更：{item.release_ref}
+          发布版本 / 变更：{liveItem.release_ref}
         </div>
       )}
 
       {/* 共创讨论线程 */}
-      {item.cocreation_thread && item.cocreation_thread.length > 0 && (
+      {liveItem.cocreation_thread && liveItem.cocreation_thread.length > 0 && (
         <div className="mt-3 space-y-2 border-t border-[#E5E0D5] pt-3">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">共创进度与讨论</div>
-          {item.cocreation_thread.map((turn, idx) => (
+          {liveItem.cocreation_thread.map((turn, idx) => (
             <div
               key={`${turn.created_at || idx}-${idx}`}
               className={`rounded-xl px-3 py-2 text-xs leading-relaxed ${
@@ -167,7 +215,7 @@ export default function DevFeedbackCoCreationPanel({
           </button>
         </div>
         <div className="flex flex-wrap gap-2">
-          {item.stage === 'discussing' && (
+          {liveItem.stage === 'discussing' && (
             <button
               type="button"
               disabled={busy}
@@ -177,7 +225,7 @@ export default function DevFeedbackCoCreationPanel({
               ✓ 确认方案并推进实现
             </button>
           )}
-          {(item.stage === 'shipped' || item.stage === 'archived') && (
+          {(liveItem.stage === 'shipped' || liveItem.stage === 'archived') && (
             <button
               type="button"
               disabled={busy}

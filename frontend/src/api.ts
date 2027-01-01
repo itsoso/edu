@@ -1862,6 +1862,8 @@ export const api = {
     }),
   listMyDevFeedback: (limit = 20) =>
     request<{ items: DevFeedbackItem[] }>(`/dev-feedback/mine?limit=${limit}`),
+  getMyDevFeedback: (feedbackId: number) =>
+    request<DevFeedbackItem>(`/dev-feedback/${feedbackId}`),
   replyDevFeedback: (
     feedbackId: number,
     payload: { action: 'reply' | 'confirm_plan' | 'reopen'; text?: string }

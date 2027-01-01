@@ -2,7 +2,7 @@
  * 更多入口 — 把不常用的功能塞一个网格页.
  * Dashboard 的 quick-links 也指向这些, 二者可并存.
  */
-import React from 'react'
+import React, { useEffect, useState } from 'react'
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { useNavigation } from '@react-navigation/native'
@@ -10,6 +10,7 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack'
 import { colors } from '../lib/theme'
 import { useAuth } from '../lib/auth'
 import { useResponsive } from '../lib/responsive'
+import { subscribeFeedbackAttention } from '../lib/feedbackAttentionBus'
 
 type NavProp = NativeStackNavigationProp<Record<string, undefined>>
 
@@ -20,7 +21,7 @@ const ITEMS: { route: string; icon: string; title: string; desc: string }[] = [
   { route: 'DeskCamera', icon: '📷', title: '下一笔观察眼', desc: 'iPhone 俯拍采集端 (Vision 10fps)' },
   { route: 'Assignments', icon: '📋', title: '任务', desc: '家长布置 / 学生待办' },
   { route: 'Plan', icon: '📅', title: '周计划', desc: '编辑本周任务 / 跳过 / 替换' },
-  { route: 'Schedule', icon: '🗓️', title: '课程日历', desc: '周末接送安排 · 潘立言 / 潘友闻' },
+  { route: 'Schedule', icon: '🗓️', title: '课程日历', desc: '课程与周末接送安排' },
   { route: 'Scan', icon: '📸', title: '扫试卷', desc: '拍照 → OCR → 错题本' },
   { route: 'Trends', icon: '📈', title: '成绩趋势', desc: '考试数据和走势' },
   { route: 'Journal', icon: '🕊️', title: '日记', desc: '写给自己 · 不分析' },
@@ -37,6 +38,10 @@ export default function MoreScreen() {
   const navigation = useNavigation<NavProp>()
   const { user } = useAuth()
   const { hPadding, isTablet, gridCols } = useResponsive()
+  const [attentionCount, setAttentionCount] = useState(0)
+
+  useEffect(() => subscribeFeedbackAttention(setAttentionCount), [])
+
   const cardWidth = isTablet ? (gridCols === 4 ? '23%' : gridCols === 3 ? '31%' : '48%') : '48%'
   return (
     <SafeAreaView style={styles.container} edges={['top', 'left', 'right']}>
@@ -54,7 +59,14 @@ export default function MoreScreen() {
               onPress={() => navigation.navigate(it.route as never)}
               style={[styles.card, { width: cardWidth }]}
             >
-              <Text style={styles.icon}>{it.icon}</Text>
+              <View style={styles.cardTop}>
+                <Text style={styles.icon}>{it.icon}</Text>
+                {it.route === 'DevFeedback' && attentionCount > 0 && (
+                  <View style={styles.badge}>
+                    <Text style={styles.badgeText}>{attentionCount} 待确认</Text>
+                  </View>
+                )}
+              </View>
               <Text style={styles.cardTitle}>{it.title}</Text>
               <Text style={styles.cardDesc}>{it.desc}</Text>
             </Pressable>
@@ -79,7 +91,15 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     padding: 14,
   },
-  icon: { fontSize: 24, marginBottom: 6 },
+  cardTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 },
+  icon: { fontSize: 24 },
+  badge: {
+    backgroundColor: '#D79358',
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  badgeText: { fontSize: 10, fontWeight: '700', color: '#FFFFFF' },
   cardTitle: { fontSize: 15, fontWeight: '600', color: colors.slate900 },
   cardDesc: { fontSize: 11, color: colors.slate500, marginTop: 2 },
 })

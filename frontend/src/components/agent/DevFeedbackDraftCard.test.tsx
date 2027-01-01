@@ -73,6 +73,36 @@ describe('DevFeedbackDraftCard & context sanitization', () => {
     await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(screen.getByText(/#42/)).toBeInTheDocument())
     expect(screen.getAllByText('已排队').length).toBeGreaterThanOrEqual(1)
+
+    const refreshSpy = vi.spyOn(api, 'getMyDevFeedback').mockResolvedValue({
+      id: 42,
+      category: 'ui',
+      surface: 'web',
+      route: '/mistakes',
+      description: '横屏下公式被裁切',
+      repro_steps: '',
+      expected_behavior: '',
+      actual_behavior: '',
+      target_mode: 'issue',
+      draft_id: 'dfb_test_1',
+      image_count: 0,
+      feedback_status: 'acked',
+      stage: 'shipped',
+      stage_label: '已上线',
+      hub_status: 'shipped',
+      hub_request_id: 'REQ-42',
+      release_ref: 'Build 71',
+      system_reply: null,
+      pending_interaction: null,
+      cocreation_thread: [],
+      user_resolution: 'none',
+      sandbox_demo: false,
+      created_at: '2026-12-31T10:00:00Z',
+      updated_at: '2026-12-31T10:15:00Z',
+    })
+    fireEvent.click(screen.getByRole('button', { name: '↻ 刷新' }))
+    await waitFor(() => expect(refreshSpy).toHaveBeenCalledWith(42))
+    await waitFor(() => expect(screen.getByText(/Build 71/)).toBeInTheDocument())
   })
 
   it('shows Antigravity remote option only for admin and hides screenshot for parents', () => {

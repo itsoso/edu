@@ -79,6 +79,50 @@ def test_export_student_includes_desk_tables_but_parent_cannot_see_them(client, 
     assert "desk_vocab" not in parent_tables
 
 
+def test_export_scopes_agent_conversations_and_feedback_to_actor_only(client, helpers):
+    """Agent 对话与产品反馈严格按 actor_user_id 导出，学生与家长互不越权."""
+    from db import db
+
+    student = helpers.register_student(client, username="exp_stu")
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO agent_conversations (actor_user_id, owner_user_id, title) VALUES (?, ?, '学生私聊')",
+            (student["id"], student["id"]),
+        )
+        scid = cur.lastrowid
+        conn.execute(
+            "INSERT INTO agent_messages (conversation_id, role, content) VALUES (?, 'user', '学生提问内容')",
+            (scid,),
+        )
+        conn.execute(
+            """INSERT INTO dev_feedback_items
+               (actor_user_id, actor_role, category, surface, route, description)
+               VALUES (?, 'student', 'bug', 'mobile', '/mistakes', '学生提交的Bug')""",
+            (student["id"],),
+        )
+
+    stu_tables = client.get("/api/user/export").get_json()["tables"]
+    assert len(stu_tables["agent_conversations"]) == 1
+    assert stu_tables["agent_messages"][0]["content"] == "学生提问内容"
+    assert stu_tables["dev_feedback_items"][0]["description"] == "学生提交的Bug"
+
+    helpers.logout(client)
+    parent = helpers.register_parent(client, student["join_code"], username="exp_mom").get_json()["user"]
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO dev_feedback_items
+               (actor_user_id, actor_role, category, surface, route, description)
+               VALUES (?, 'parent', 'idea', 'web', '/trends', '家长提交的建议')""",
+            (parent["id"],),
+        )
+
+    parent_tables = client.get("/api/user/export").get_json()["tables"]
+    assert parent_tables["agent_conversations"] == []
+    assert parent_tables["agent_messages"] == []
+    assert len(parent_tables["dev_feedback_items"]) == 1
+    assert parent_tables["dev_feedback_items"][0]["description"] == "家长提交的建议"
+
+
 def test_export_surfaces_schema_errors(client, helpers, monkeypatch):
     helpers.register_student(client, username="alice")
     import routes.user_export as user_export

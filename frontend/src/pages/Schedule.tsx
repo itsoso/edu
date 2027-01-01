@@ -374,7 +374,7 @@ function EditModal({
               value={draft.child_name}
               onChange={(e) => update({ child_name: e.target.value })}
               className="w-full rounded border border-slate-300 px-2 py-1.5"
-              placeholder="潘立言 / 潘友闻"
+              placeholder="例：小明 / 妹妹"
             />
             <datalist id="known-children">
               {knownChildren.map((n) => <option key={n} value={n} />)}
@@ -385,7 +385,7 @@ function EditModal({
               value={draft.course_name}
               onChange={(e) => update({ course_name: e.target.value })}
               className="w-full rounded border border-slate-300 px-2 py-1.5"
-              placeholder="例: 黄语文"
+              placeholder="例：数学拓展课"
             />
           </Field>
           <Field label="周几">

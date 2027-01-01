@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native'
 import { api, type DevFeedbackItem } from '../../lib/api'
 
@@ -24,26 +24,64 @@ export default function DevFeedbackCoCreationPanel({
   item: DevFeedbackItem
   onUpdated?: (updated: DevFeedbackItem) => void
 }) {
+  const [liveItem, setLiveItem] = useState<DevFeedbackItem>(item)
   const [replyText, setReplyText] = useState('')
   const [busy, setBusy] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
   const [err, setErr] = useState('')
+  const reqGenRef = useRef(0)
+  const mountedRef = useRef(true)
 
-  const curRank = stepRank(item.stage)
-  const quickOptions = item.pending_interaction?.quick_options || []
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  useEffect(() => {
+    setLiveItem(item)
+  }, [item])
+
+  const curRank = stepRank(liveItem.stage)
+  const quickOptions = liveItem.pending_interaction?.quick_options || []
+
+  async function refreshStatus() {
+    if (refreshing || busy || typeof api.getMyDevFeedback !== 'function') return
+    const gen = ++reqGenRef.current
+    setRefreshing(true)
+    setErr('')
+    try {
+      const fresh = await api.getMyDevFeedback(liveItem.id)
+      if (!mountedRef.current || gen !== reqGenRef.current) return
+      setLiveItem(fresh)
+      onUpdated?.(fresh)
+    } catch (e) {
+      if (!mountedRef.current || gen !== reqGenRef.current) return
+      setErr(e instanceof Error ? e.message : '刷新进度失败，请稍后重试')
+    } finally {
+      if (mountedRef.current && gen === reqGenRef.current) setRefreshing(false)
+    }
+  }
 
   async function sendAction(action: 'reply' | 'confirm_plan' | 'reopen', textOverride?: string) {
     const text = (textOverride ?? replyText).trim()
     if (action === 'reply' && !text) return
+    const gen = ++reqGenRef.current
     setBusy(true)
+    setRefreshing(false)
     setErr('')
     try {
-      const updated = await api.replyDevFeedback(item.id, { action, text })
+      const updated = await api.replyDevFeedback(liveItem.id, { action, text })
+      if (!mountedRef.current || gen !== reqGenRef.current) return
       setReplyText('')
+      setLiveItem(updated)
       onUpdated?.(updated)
     } catch (e) {
+      if (!mountedRef.current || gen !== reqGenRef.current) return
       setErr(e instanceof Error ? e.message : '发送失败，请重试')
     } finally {
-      setBusy(false)
+      if (mountedRef.current && gen === reqGenRef.current) setBusy(false)
     }
   }
 
@@ -53,17 +91,26 @@ export default function DevFeedbackCoCreationPanel({
         <View style={styles.badgeRow}>
           <View style={styles.stagePill}>
             <View style={styles.stageDot} />
-            <Text style={styles.stageText}>{item.stage_label || item.stage}</Text>
+            <Text style={styles.stageText}>{liveItem.stage_label || liveItem.stage}</Text>
           </View>
           <Text style={styles.idText}>
-            #{item.id}
-            {item.hub_request_id ? ` · ${item.hub_request_id}` : ''}
+            #{liveItem.id}
+            {liveItem.hub_request_id ? ` · ${liveItem.hub_request_id}` : ''}
           </Text>
         </View>
-        {!!item.route && <Text style={styles.routeTag}>{item.route}</Text>}
+        <View style={styles.headerRight}>
+          {!!liveItem.route && <Text style={styles.routeTag}>{liveItem.route}</Text>}
+          <Pressable
+            disabled={refreshing || busy}
+            onPress={() => void refreshStatus()}
+            style={[styles.refreshBtn, (refreshing || busy) && styles.disabledBtn]}
+          >
+            <Text style={styles.refreshBtnText}>{refreshing ? '刷新中' : '↻ 刷新'}</Text>
+          </Pressable>
+        </View>
       </View>
 
-      {item.stage !== 'archived' && (
+      {liveItem.stage !== 'archived' && (
         <View style={styles.stepsRow}>
           {STEPS.map((st, idx) => {
             const active = idx <= curRank
@@ -77,18 +124,18 @@ export default function DevFeedbackCoCreationPanel({
         </View>
       )}
 
-      <Text style={styles.descText}>{item.description}</Text>
+      <Text style={styles.descText}>{liveItem.description}</Text>
 
-      {!!item.release_ref && (
+      {!!liveItem.release_ref && (
         <View style={styles.releaseBox}>
-          <Text style={styles.releaseText}>发布版本 / 变更：{item.release_ref}</Text>
+          <Text style={styles.releaseText}>发布版本 / 变更：{liveItem.release_ref}</Text>
         </View>
       )}
 
-      {item.cocreation_thread && item.cocreation_thread.length > 0 && (
+      {liveItem.cocreation_thread && liveItem.cocreation_thread.length > 0 && (
         <View style={styles.threadBox}>
           <Text style={styles.threadHeading}>共创进度与讨论</Text>
-          {item.cocreation_thread.map((turn, idx) => (
+          {liveItem.cocreation_thread.map((turn, idx) => (
             <View
               key={`${turn.created_at || idx}-${idx}`}
               style={[
@@ -148,7 +195,7 @@ export default function DevFeedbackCoCreationPanel({
         </View>
 
         <View style={styles.actionRow}>
-          {item.stage === 'discussing' && (
+          {liveItem.stage === 'discussing' && (
             <Pressable
               disabled={busy}
               onPress={() => void sendAction('confirm_plan')}
@@ -157,7 +204,7 @@ export default function DevFeedbackCoCreationPanel({
               <Text style={styles.confirmPlanText}>✓ 确认方案并推进</Text>
             </Pressable>
           )}
-          {(item.stage === 'shipped' || item.stage === 'archived') && (
+          {(liveItem.stage === 'shipped' || liveItem.stage === 'archived') && (
             <Pressable
               disabled={busy}
               onPress={() => void sendAction('reopen')}
@@ -188,6 +235,16 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   badgeRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  headerRight: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  refreshBtn: {
+    backgroundColor: '#FFFFFF',
+    borderColor: '#DDD7CB',
+    borderWidth: 1,
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  refreshBtnText: { fontSize: 11, color: '#115738', fontWeight: '600' },
   stagePill: {
     flexDirection: 'row',
     alignItems: 'center',

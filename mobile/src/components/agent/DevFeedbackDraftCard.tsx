@@ -17,6 +17,7 @@ const CATEGORIES: { value: 'bug' | 'ui' | 'ux' | 'idea'; label: string }[] = [
 ]
 
 const MAX_IMAGES = 3
+const MAX_IMAGE_BYTES = 2 * 1024 * 1024
 
 export default function DevFeedbackDraftCard({
   draft,
@@ -31,7 +32,11 @@ export default function DevFeedbackDraftCard({
   const [route, setRoute] = useState(draft.route || '')
   const [description, setDescription] = useState(draft.description || '')
   const [reproSteps, setReproSteps] = useState(draft.repro_steps || '')
-  const [showDetails, setShowDetails] = useState(Boolean(draft.repro_steps))
+  const [expectedBehavior, setExpectedBehavior] = useState(draft.expected_behavior || '')
+  const [actualBehavior, setActualBehavior] = useState(draft.actual_behavior || '')
+  const [showDetails, setShowDetails] = useState(
+    Boolean(draft.repro_steps || draft.expected_behavior || draft.actual_behavior)
+  )
   const [includeDiagnostics, setIncludeDiagnostics] = useState(draft.allow_diagnostics !== false)
   const [targetMode, setTargetMode] = useState<'issue' | 'idea' | 'antigravity'>(
     draft.allow_antigravity_remote && draft.target_mode === 'antigravity'
@@ -41,6 +46,9 @@ export default function DevFeedbackDraftCard({
         : 'issue'
   )
   const [slashCmd, setSlashCmd] = useState(draft.antigravity_remote?.slash_command || '')
+  const [workspaceMode, setWorkspaceMode] = useState<'worktree' | 'main' | 'sandbox'>(
+    draft.antigravity_remote?.workspace_mode || 'worktree'
+  )
   const [images, setImages] = useState<{ uri: string; base64: string; mime: string }[]>([])
   const [submitting, setSubmitting] = useState(false)
   const [err, setErr] = useState('')
@@ -85,14 +93,33 @@ export default function DevFeedbackDraftCard({
       })
       if (res.didCancel || !res.assets) return
       const added: { uri: string; base64: string; mime: string }[] = []
+      const rejectReasons: string[] = []
       for (const asset of res.assets) {
         if (!asset.base64 || !asset.uri) continue
-        const mime = asset.type && asset.type.startsWith('image/') ? asset.type : 'image/jpeg'
+        const cleanB64 = asset.base64.replace(/\s+/g, '')
+        const pad = cleanB64.endsWith('==') ? 2 : cleanB64.endsWith('=') ? 1 : 0
+        const exactBytes = Math.floor((cleanB64.length * 3) / 4) - pad
+        if (exactBytes > MAX_IMAGE_BYTES) {
+          if (!rejectReasons.includes('size')) rejectReasons.push('size')
+          continue
+        }
+        const rawType = (asset.type || '').toLowerCase()
+        if (rawType && !/^image\/(png|jpeg|jpg|webp)$/.test(rawType)) {
+          if (!rejectReasons.includes('type')) rejectReasons.push('type')
+          continue
+        }
+        const mime = rawType ? rawType.replace(/jpg$/, 'jpeg') : 'image/jpeg'
         added.push({
           uri: asset.uri,
-          base64: `data:${mime};base64,${asset.base64}`,
+          base64: `data:${mime};base64,${cleanB64}`,
           mime,
         })
+      }
+      if (rejectReasons.length > 0) {
+        const msgs = []
+        if (rejectReasons.includes('size')) msgs.push('单张截图不能超过 2MB')
+        if (rejectReasons.includes('type')) msgs.push('仅支持 PNG / JPG / WebP 格式')
+        setErr(msgs.join('；'))
       }
       if (added.length > 0) {
         setImages((prev) => [...prev, ...added].slice(0, MAX_IMAGES))
@@ -119,12 +146,14 @@ export default function DevFeedbackDraftCard({
         route: route || ctx.route,
         description: cleanDesc,
         repro_steps: reproSteps.trim() || undefined,
+        expected_behavior: expectedBehavior.trim() || undefined,
+        actual_behavior: actualBehavior.trim() || undefined,
         target_mode: targetMode,
         antigravity_remote:
           draft.allow_antigravity_remote && targetMode === 'antigravity'
             ? {
                 slash_command: slashCmd.trim() || undefined,
-                workspace_mode: 'worktree',
+                workspace_mode: workspaceMode,
               }
             : undefined,
         screenshot_base64: draft.allow_screenshot && first ? first.base64 : undefined,
@@ -201,13 +230,34 @@ export default function DevFeedbackDraftCard({
             ))}
           </View>
           {targetMode === 'antigravity' && (
-            <TextInput
-              value={slashCmd}
-              onChangeText={setSlashCmd}
-              placeholder="可选指令，如 /plan 或 /boost"
-              placeholderTextColor="#94A3B8"
-              style={styles.smallInput}
-            />
+            <View style={{ gap: 6 }}>
+              <TextInput
+                value={slashCmd}
+                onChangeText={setSlashCmd}
+                placeholder="可选指令，如 /plan 或 /boost"
+                placeholderTextColor="#94A3B8"
+                style={styles.smallInput}
+              />
+              <View style={styles.catRow}>
+                {(
+                  [
+                    ['worktree', '隔离 worktree'],
+                    ['main', 'main 分支'],
+                    ['sandbox', '只读 sandbox'],
+                  ] as const
+                ).map(([wm, label]) => (
+                  <Pressable
+                    key={wm}
+                    onPress={() => setWorkspaceMode(wm)}
+                    style={[styles.modeChip, workspaceMode === wm && styles.modeChipActive]}
+                  >
+                    <Text style={[styles.modeText, workspaceMode === wm && styles.modeTextActive]}>
+                      {label}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            </View>
           )}
         </View>
       )}
@@ -242,6 +292,20 @@ export default function DevFeedbackDraftCard({
             value={reproSteps}
             onChangeText={setReproSteps}
             placeholder="复现步骤（可选）"
+            placeholderTextColor="#94A3B8"
+            style={styles.smallInput}
+          />
+          <TextInput
+            value={expectedBehavior}
+            onChangeText={setExpectedBehavior}
+            placeholder="预期表现（可选）"
+            placeholderTextColor="#94A3B8"
+            style={styles.smallInput}
+          />
+          <TextInput
+            value={actualBehavior}
+            onChangeText={setActualBehavior}
+            placeholder="实际表现（可选）"
             placeholderTextColor="#94A3B8"
             style={styles.smallInput}
           />

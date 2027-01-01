@@ -183,7 +183,7 @@ VIEWER_READ_ENDPOINTS = frozenset({
     'assignments.list_assignments', 'profile.get_my_profile',
     'profile.get_my_profile_history', 'profile.get_profile_version',
     'agent_chat.bootstrap', 'agent_chat.list_conversations', 'agent_chat.list_messages',
-    'dev_feedback.list_my_dev_feedback',
+    'dev_feedback.list_my_dev_feedback', 'dev_feedback.get_my_dev_feedback',
 })
 
 # Viewers (parents under Health SSO) may chat read-only with the learning agent and submit/reply

@@ -1,7 +1,7 @@
 /**
  * ScheduleScreen — 课程日历.
  *
- * 展示潘立言 / 潘友闻的周末课程, 方便家长接送.
+ * 展示家庭周末与课外课程安排, 方便家长接送.
  * 查看为主, 简单的添加/删除; 详细编辑走 web 端.
  */
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
@@ -201,7 +201,7 @@ export default function ScheduleScreen() {
               </Text>
             </Pressable>
             <Text style={styles.hint}>
-              （包含潘立言、潘友闻的周末课）
+              （一键导入示例周末课程安排）
             </Text>
           </View>
         ) : filtered.length === 0 ? (
